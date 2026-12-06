@@ -1562,6 +1562,15 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
         self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
 
+    def test_silent_stall_retry_reports_confirmed_same_turn_compaction(self):
+        self.stall("stalled-1")
+        self.now += 5
+        with patch.object(windows, "compact_session", return_value={"action": "compacted"}):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED)
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+
     def test_cancelled_compact_turn_retries_without_claiming_success(self):
         self.stall("stalled-1")
         self.now += 5
@@ -1744,6 +1753,36 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.state(), ("retried", 1, 0, None))
         self.send.assert_called_once()
         self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+        self.open.assert_not_called()
+
+    def test_silent_recovery_reports_uncertainty_if_compact_stays_queued(self):
+        self.stall("stalled-1")
+        self.now += 5
+        message = {
+            "itemId": "compact-message",
+            "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+        }
+
+        def queue_compact(session, **kwargs):
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with (
+            patch.object(windows, "compact_session", side_effect=queue_compact) as compact,
+            patch.object(windows.orca_runtime, "mutate_session") as mutate,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+            self.now += 10
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 50
+            bridge.quiet_updates(self.db, self.activity)
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.UPSTREAM_UNCERTAIN)
+        compact.assert_called_once()
+        mutate.assert_not_called()
+        self.send.assert_not_called()
         self.open.assert_not_called()
 
     def test_intervening_owner_turn_prevents_compaction_and_automatic_retry(self):

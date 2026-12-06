@@ -1944,12 +1944,14 @@ def _inspect_subworkers(
     depth=2,
     detailed=False,
     ticket="",
+    parent_task=None,
+    tasks_by_run=None,
 ):
     seen = seen_sessions if seen_sessions is not None else set()
     if parent_session:
         seen.add(parent_session)
     ticket_ref = re.compile(rf"(?<![a-zA-Z0-9_]){re.escape(ticket)}(?![a-zA-Z0-9_])") if ticket else None
-    tasks_by_run = {}
+    tasks_by_run = {} if tasks_by_run is None else tasks_by_run
     children = []
     for record in reversed(spawned[-_MAX_CHILD_WORKERS:]):
         title = record.get("title")
@@ -1962,9 +1964,8 @@ def _inspect_subworkers(
                 info = _inspect_dispatch(record["dispatch_id"], deadline)
             except _READ_ERRORS:
                 pass
-        verified = bool(
-            ticket_ref and info.get("is_active") and _worker_matches_ticket(info, ticket_ref, tasks_by_run, deadline)
-        )
+        if ticket_ref and not _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task):
+            continue
         terminal = info.get("terminal_state")
         current = {key: record[key] for key in ("model", "effort") if record.get(key)}
         current.update(info.get("launch_options") or {})
@@ -1979,7 +1980,7 @@ def _inspect_subworkers(
             "plan": "",
             "milestone": "",
             "dispatch_id": info.get("dispatch_id") or record.get("dispatch_id", ""),
-            "ticket_verified": verified,
+            "ticket_verified": bool(ticket_ref and info.get("is_active")),
             "terminal_state": terminal or "",
             "is_active": info.get("is_active") is True,
             "session_cycle": False,
@@ -2015,6 +2016,9 @@ def _inspect_subworkers(
                     seen_sessions=seen,
                     depth=depth + 1,
                     detailed=detailed,
+                    ticket=ticket,
+                    parent_task=(info.get("run_id"), info.get("task_id")),
+                    tasks_by_run=tasks_by_run,
                 )
             active = _active_subworker(nested)
             if running and max_steps > 0:
@@ -2077,7 +2081,7 @@ def _format_subworker_plan(subworkers, *, extra_plan="", detailed=False):
     return "\n".join(lines) + ("\n\n" + extra_plan if extra_plan else "")
 
 
-def _worker_matches_ticket(info, ticket_ref, tasks_by_run, deadline):
+def _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task):
     dispatch_id, run_id, task_id = (info.get(key) for key in ("dispatch_id", "run_id", "task_id"))
     if not (dispatch_id and run_id and task_id):
         return False
@@ -2092,8 +2096,10 @@ def _worker_matches_ticket(info, ticket_ref, tasks_by_run, deadline):
         isinstance(task, dict)
         and task.get("id") == task_id
         and (task.get("dispatchId") or task.get("dispatch_id")) == dispatch_id
-        and isinstance(task.get("spec"), str)
-        and ticket_ref.search(task["spec"])
+        and (
+            (parent_task and parent_task[1] and parent_task == (run_id, task.get("parentId") or task.get("parent_id")))
+            or (isinstance(task.get("spec"), str) and ticket_ref.search(task["spec"]))
+        )
         for task in tasks_by_run[run_id]
     )
 
@@ -2240,6 +2246,8 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             parent_session=child,
             seen_sessions={session, child} - {"", None},
             detailed=detailed,
+            ticket=ticket,
+            parent_task=(dispatch_info.get("run_id"), dispatch_info.get("task_id")),
         )
     active_child = _active_subworker(subworkers)
     if active_child:

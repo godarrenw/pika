@@ -781,8 +781,16 @@ class TaskProgressTotemTest(unittest.TestCase):
                 telemetry,
                 "_inspect_dispatch",
                 side_effect=lambda dispatch, deadline: {
+                    "dispatch_id": dispatch,
                     "session": dispatch.removeprefix("ctx_"),
+                    "run_id": "run_example",
+                    "task_id": dispatch.removeprefix("ctx_"),
                 },
+            ),
+            patch.object(
+                telemetry,
+                "_cli",
+                return_value={"tasks": [{"id": "coding", "dispatchId": "ctx_coding", "parentId": "waiting"}]},
             ),
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
             patch.object(bridge, "_progress_translations", cache),

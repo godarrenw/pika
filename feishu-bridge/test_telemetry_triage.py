@@ -284,7 +284,7 @@ class TelemetryTest(unittest.TestCase):
         clock = 100.0
         records = {
             "ctx_example": {
-                "dispatch": {"sessionId": CHILD},
+                "dispatch": {"sessionId": CHILD, "runId": "run_example", "taskId": "task_parent"},
                 "projection": {
                     "provider": {
                         "model": "gemini-pro-orchestrator-neon",
@@ -292,12 +292,23 @@ class TelemetryTest(unittest.TestCase):
                     }
                 },
             },
-            "ctx_finished": {"worker": {"state": "released"}, "projection": {"outcome": "SUCCEEDED"}},
-            "ctx_running": {"dispatch": {"sessionId": "active"}},
+            "ctx_finished": {
+                "dispatch": {"runId": "run_example", "taskId": "task_finished"},
+                "worker": {"state": "released"},
+                "projection": {"outcome": "SUCCEEDED"},
+            },
+            "ctx_running": {"dispatch": {"sessionId": "active", "runId": "run_example", "taskId": "task_running"}},
         }
 
         def cli(*args, deadline):
             nonlocal clock
+            if args[1] == "task-list":
+                return {
+                    "tasks": [
+                        {"id": "task_finished", "dispatchId": "ctx_finished", "parentId": "task_parent"},
+                        {"id": "task_running", "dispatchId": "ctx_running", "parentId": "task_parent"},
+                    ],
+                }
             calls.append(args[3])
             self.assertGreater(deadline, time.monotonic())
             if args[3] == "ctx_finished":
@@ -355,9 +366,23 @@ class TelemetryTest(unittest.TestCase):
                             telemetry,
                             "_inspect_dispatch",
                             side_effect=lambda dispatch, deadline: {
+                                "dispatch_id": dispatch,
                                 "session": dispatch.removeprefix("ctx_"),
+                                "run_id": "run_example",
+                                "task_id": dispatch.removeprefix("ctx_"),
+                                "is_active": True,
                             },
                         ) as dispatches,
+                        patch.object(
+                            telemetry,
+                            "_cli",
+                            return_value={
+                                "tasks": [
+                                    {"id": "first", "dispatchId": "ctx_first", "spec": f"Handle {TICKET}."},
+                                    {"id": "second", "dispatchId": "ctx_second", "parentId": "first"},
+                                ],
+                            },
+                        ),
                     ):
                         live = telemetry.inspect_live(OWNER, TICKET)
                     if ticket != TICKET:
@@ -420,7 +445,18 @@ class TelemetryTest(unittest.TestCase):
                         telemetry,
                         "_inspect_dispatch",
                         side_effect=lambda dispatch, deadline: {
+                            "dispatch_id": dispatch,
                             "session": dispatch.removeprefix("ctx_"),
+                            "run_id": "run_example",
+                            "task_id": "task_example",
+                            "is_active": True,
+                        },
+                    ),
+                    patch.object(
+                        telemetry,
+                        "_cli",
+                        return_value={
+                            "tasks": [{"id": "task_example", "dispatchId": "ctx_w1", "spec": f"Handle {TICKET}."}]
                         },
                     ),
                 ):
@@ -1176,12 +1212,19 @@ class TelemetryTest(unittest.TestCase):
         ):
             self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
 
-        with (
-            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
-            patch.dict(task, spec="An unrelated request"),
-        ):
-            self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
+        for worker in (None, "dispatch:ctx_old"):
+            calls.clear()
+            with (
+                self.subTest(worker=worker or "unbound"),
+                patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+                patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
+                patch.dict(task, spec="An unrelated request"),
+            ):
+                live = telemetry.inspect_live(OWNER, TICKET, worker=worker, detailed=True)
+            self.assertEqual(calls, ["task-list"])
+            self.assertEqual(live["discovered_worker"], "")
+            self.assertTrue(all(action["label"] == "运行命令" for action in live["actions"]))
+            self.assertEqual((live["action"], live["plan"], live["milestone"]), ("", "", ""))
 
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),

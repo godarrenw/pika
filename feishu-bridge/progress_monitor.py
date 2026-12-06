@@ -41,6 +41,7 @@ def write_bridge_health(bridge, *, ready=None, warning=None, **fields):
 UPSTREAM_RETRY_BACKOFF_SECONDS = 10.0
 SILENT_STALL_RETRY_BACKOFF_SECONDS = 5.0
 SILENT_STALL_COMPACT_TIMEOUT_SECONDS = 25.0
+SILENT_STALL_COMPACT_RECONCILE_SECONDS = 60.0
 UPSTREAM_RETRY_WAITING = "上游出现临时网络波动，将在 10 秒后自动续跑重试（1/2）"
 UPSTREAM_RETRIED = "已自动续跑原窗口，正在继续处理"
 UPSTREAM_FALLBACK = "上游持续波动，已自动切换 Codex / Magpie 兜底链路继续处理"
@@ -501,12 +502,11 @@ def _fallback_delivery(bridge, session, history, prompt):
 
 def _wait_for_compaction(bridge, db, ticket, history, *, queued=False):
     cursor = json.dumps(bridge.telemetry.history_turn_identity(history))
-    now = time.time()
     with db:
+        # Keep updated_at at the attempt reservation so polling cannot extend the deadline.
         db.execute(
-            """UPDATE upstream_recoveries SET owner_turn=?,compacted=?,next_retry_at=?,
-            updated_at=? WHERE ticket=?""",
-            (cursor, 5 if queued else 2, now + UPSTREAM_RETRY_BACKOFF_SECONDS, now, ticket),
+            """UPDATE upstream_recoveries SET owner_turn=?,compacted=?,next_retry_at=? WHERE ticket=?""",
+            (cursor, 5 if queued else 2, time.time() + UPSTREAM_RETRY_BACKOFF_SECONDS, ticket),
         )
 
 
@@ -518,12 +518,12 @@ def dispatch_recovery(bridge, db, ticket):
     event = json.loads(raw)
     row = db.execute(
         """SELECT stage,fallback_session,request_id,prompt,delivery_generation,
-        failed_turn,owner_turn,reason,compacted FROM upstream_recoveries WHERE ticket=?""",
+        failed_turn,owner_turn,reason,compacted,updated_at FROM upstream_recoveries WHERE ticket=?""",
         (ticket,),
     ).fetchone()
     if not row or row[0] not in _RECOVERY_PENDING:
         return
-    stage, session, request_id, prompt, generation, failure_key, cursor, reason, compacted = row
+    stage, session, request_id, prompt, generation, failure_key, cursor, reason, compacted, updated_at = row
     reason = reason or "network_error"
     compacted = compacted or 0
     did_compact = compacted == 1
@@ -539,9 +539,12 @@ def dispatch_recovery(bridge, db, ticket):
     replaying_fallback = stage == "fallback_dispatching"
     # State 4 reserves the attempt before sending. State 5 waits for the queued command to start.
     if stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4, 5):
+        expired = time.time() >= updated_at + SILENT_STALL_COMPACT_RECONCILE_SECONDS
         try:
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
+            if expired:
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             return
         if _idle_history(owner_history):
             if bridge.windows.is_compact_turn(owner_history):
@@ -594,7 +597,11 @@ def dispatch_recovery(bridge, db, ticket):
                 _start_fallback(db, ticket, failure_key, cursor, reason=reason)
             stage = "fallback_opening"
         elif _waiting_for_queued_compact(bridge, owner_history, expected, failure_key, owner):
-            _wait_for_compaction(bridge, db, ticket, owner_history, queued=True)
+            if expired:
+                # The queue may contain an indistinguishable manual /compact. Leave it for the owner to check.
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+            else:
+                _wait_for_compaction(bridge, db, ticket, owner_history, queued=True)
             return
         else:
             with db:
@@ -639,7 +646,11 @@ def dispatch_recovery(bridge, db, ticket):
                     if after_identity == expected or compact_turn:
                         expected = after_identity
                         cursor = json.dumps(expected)
-                        did_compact = compact_turn and bridge.windows.compact_turn_succeeded(after_history)
+                        did_compact = (
+                            bridge.windows.compact_turn_succeeded(after_history)
+                            if compact_turn
+                            else (compact_res or {}).get("action") == "compacted"
+                        )
                         compacted = 1 if did_compact else 3
                         with db:
                             db.execute(
