@@ -292,7 +292,7 @@ class TelemetryTest(unittest.TestCase):
                     }
                 },
             },
-            "ctx_finished": {"worker": {"state": "released"}, "projection": {"outcome": "succeeded"}},
+            "ctx_finished": {"worker": {"state": "released"}, "projection": {"outcome": "SUCCEEDED"}},
             "ctx_running": {"dispatch": {"sessionId": "active"}},
         }
 

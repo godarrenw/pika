@@ -1267,6 +1267,7 @@ def compact_session(
     poll_interval=None,
     cooldown_seconds=None,
     force=False,
+    expected_turn=None,
     read_history=None,
     send_fn=None,
 ):
@@ -1295,6 +1296,9 @@ def compact_session(
             return {"action": "skipped", "reason": "history_unavailable"}
     if not isinstance(before_page, dict):
         return {"action": "skipped", "reason": "history_unavailable"}
+    before_identity = _turn_identity(before_page)
+    if expected_turn is not None and before_identity != tuple(expected_turn):
+        return {"action": "skipped", "reason": "turn_changed"}
     if not _is_idle_page(before_page):
         return {"action": "skipped", "reason": "busy"}
     if is_compact_turn(before_page):
@@ -1302,7 +1306,6 @@ def compact_session(
 
     before_usage = extract_context_usage(before_page)
     before_turn_key = before_usage["turn_key"]
-    before_identity = _turn_identity(before_page)
     now = time.time()
 
     if not force:

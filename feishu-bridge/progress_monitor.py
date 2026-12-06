@@ -275,10 +275,11 @@ def _idle_history(history):
 def _owner_session_ready(
     bridge, db, ticket, owner, expected, failure_key, stage, prompt, *, reason="network_error", compacted=0
 ):
+    """Return the idle owner history when recovery still owns the turn."""
     history = _read_owner_history(bridge, owner)
     latest = history.get("latestTurn") or {}
     if _idle_history(history) and _owner_cursor_matches(bridge, history, expected, failure_key, owner):
-        return True
+        return history
     user_item = (latest.get("turn") or {}).get("userItemId")
     delivered_item = next(
         (item for item in history.get("items", []) if user_item and item.get("itemId") == user_item), {}
@@ -602,24 +603,35 @@ def dispatch_recovery(bridge, db, ticket):
             with db:
                 _clear_recovery(db, ticket)
             return
-    if stage in ("retry_scheduled", "retry_dispatching") and not _owner_session_ready(
-        bridge, db, ticket, owner, expected, failure_key, stage, prompt, reason=reason, compacted=compacted
-    ):
-        return
+    if stage in ("retry_scheduled", "retry_dispatching"):
+        owner_history = _owner_session_ready(
+            bridge, db, ticket, owner, expected, failure_key, stage, prompt, reason=reason, compacted=compacted
+        )
+        if not owner_history:
+            return
     if stage == "retry_scheduled":
         if reason == "silent_stall" and compacted == 0:
             failed_session, _, _ = (failure_key or "").partition("/")
             if failed_session == owner:
+                expected = bridge.telemetry.history_turn_identity(owner_history)
+                cursor = json.dumps(expected)
                 with db:
                     db.execute(
-                        "UPDATE upstream_recoveries SET compacted=4,updated_at=? WHERE ticket=?", (time.time(), ticket)
+                        """UPDATE upstream_recoveries SET compacted=4,owner_turn=?,updated_at=?
+                        WHERE ticket=?""",
+                        (cursor, time.time(), ticket),
                     )
                 compact_res = bridge.windows.compact_session(
                     owner,
                     db=db,
                     wait_timeout=SILENT_STALL_COMPACT_TIMEOUT_SECONDS,
                     force=True,
+                    expected_turn=expected,
                 )
+                if (compact_res or {}).get("reason") in ("turn_changed", "busy", "already_compacted_turn"):
+                    with db:
+                        _clear_recovery(db, ticket)
+                    return
                 try:
                     after_history = _read_owner_history(bridge, owner)
                 except RecoveryHistoryUnavailable:

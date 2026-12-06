@@ -544,11 +544,13 @@ def _terminal_status_of(*records):
         elif isinstance(record, str):
             states.append(record)
     terminal = [
-        state for state in states if isinstance(state, str) and state.lower() in _DONE_WORKERS | _COMPLETE | _FAILED
+        normalized
+        for state in states
+        if isinstance(state, str) and (normalized := state.strip().lower()) in _DONE_WORKERS | _COMPLETE | _FAILED
     ]
     return next(
-        (state for state in terminal if state.lower() in {"completed", "succeeded"}),
-        next((state for state in terminal if state.lower() != "released"), terminal[0] if terminal else ""),
+        (state for state in terminal if state in {"completed", "succeeded"}),
+        next((state for state in terminal if state != "released"), terminal[0] if terminal else ""),
     )
 
 

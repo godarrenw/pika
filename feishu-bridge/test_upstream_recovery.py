@@ -1703,7 +1703,31 @@ class SilentStallRecoveryTest(RecoveryTest):
             bridge.quiet_updates(self.db, self.activity)
         compact.assert_called_once()
         self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.send.assert_called_once()
         self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+        self.open.assert_not_called()
+
+    def test_intervening_owner_turn_prevents_compaction_and_automatic_retry(self):
+        self.stall("stalled-1")
+        self.now += 5
+        newer = {
+            "working": False,
+            "latestTurn": {"itemId": "manual-item", "turn": {"turnId": "manual-turn", "state": "completed"}},
+        }
+
+        def read_newer(session, **kwargs):
+            self.histories[session] = newer
+            self.live = {}
+            return newer
+
+        with (
+            patch.object(windows, "_read_history_page", side_effect=read_newer),
+            patch.object(windows, "send") as send_compact,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertIsNone(self.state())
+        send_compact.assert_not_called()
+        self.send.assert_not_called()
         self.open.assert_not_called()
 
     def test_non_owner_silent_stall_finishes_orange_without_owner_recovery(self):
