@@ -1619,15 +1619,46 @@ class SilentStallRecoveryTest(RecoveryTest):
 
         # After 10s, /compact is still stuck -> cancel best-effort and escalate to hot-standby without re-compacting.
         self.now += 10
+
+        def cancel_compaction(*args, **kwargs):
+            self.histories[OWNER_CHAT]["working"] = False
+
         with (
             patch.object(windows, "compact_session", side_effect=AssertionError("must not re-compact")),
-            patch.object(windows.orca_runtime, "mutate_session", return_value={"cancelled": True}) as cancel,
+            patch.object(windows.orca_runtime, "mutate_session", side_effect=cancel_compaction) as cancel,
         ):
             bridge.quiet_updates(self.db, self.activity)
         cancel.assert_called_once_with("agentSession.cancel", OWNER_CHAT, 9, {"turnId": "compact-turn-9"}, timeout=4)
         self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
         self.open.assert_called_once()
         self.send.assert_called_once()
+
+    def test_silent_stall_keeps_ticket_in_original_window_until_compaction_stops(self):
+        self.stall("stalled-1")
+        self.now += 5
+        self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn", working=True)
+        history = self.histories[OWNER_CHAT]
+        history["fence"] = 9
+        history["latestTurn"]["turn"]["userItemId"] = "compact-message"
+        history["items"] = [
+            {
+                "itemId": "compact-message",
+                "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+            }
+        ]
+        with self.db:
+            self.db.execute(
+                "UPDATE upstream_recoveries SET compacted=2,owner_turn=? WHERE ticket=?",
+                (json.dumps(telemetry.history_turn_identity(history)), TICKET),
+            )
+        with patch.object(windows.orca_runtime, "mutate_session", return_value={"cancelled": True}):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state()[0], "fused_uncertain")
+        self.assertEqual(
+            self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone(), (OWNER_CHAT,)
+        )
+        self.open.assert_not_called()
+        self.send.assert_not_called()
 
     def test_silent_stall_manual_owner_continuation_during_compact_aborts_recovery(self):
         self.stall("stalled-1")

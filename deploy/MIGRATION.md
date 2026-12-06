@@ -25,6 +25,8 @@ Use SQLite 3.51.3 or newer, or a release with the fix for corruption in write-ah
 
 Restore the private `deploy/pika.toml`, `memory/` and `.pika-feishu/` backups at the checkout root, including `bridge.json` and the SQLite sidecar files. When migrating from a deployment with hardcoded IDs, populate the private environment settings from the source configuration before cutover. Use mode `0700` for state directories and `0600` for files. If the source used Keychain, provision credentials for the target user before cutover. The bridge currently invokes `lark-cli` at `/opt/homebrew/bin/lark-cli`.
 
+When upgrading a database from schema 20261211, keep a consistent private snapshot before the new bridge opens it. A bridge that supports only 20261211 requires that snapshot on rollback. Before restoring it, stop the new jobs and reconcile messages and deliveries accepted since the snapshot so a rollback does not lose or replay work.
+
 ## Preview and install
 
 ```sh

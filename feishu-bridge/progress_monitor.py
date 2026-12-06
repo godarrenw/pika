@@ -305,14 +305,8 @@ def _only_compact_activity(bridge, history):
     return True
 
 
-def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner, *, compacted=0):
-    if compacted != 2:
-        return _idle_history(owner_history) and _owner_cursor_matches(
-            bridge, owner_history, expected, failure_key, owner
-        )
-    return _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner) and (
-        _idle_history(owner_history) or _only_compact_activity(bridge, owner_history)
-    )
+def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner):
+    return _idle_history(owner_history) and _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner)
 
 
 def _clear_recovery(db, ticket):
@@ -565,11 +559,22 @@ def dispatch_recovery(bridge, db, ticket):
                     _clear_recovery(db, ticket)
                 return
             turn = (owner_history.get("latestTurn") or {}).get("turn") or {}
-            if owner_history.get("working") is True and turn.get("turnId") and owner_history.get("fence") is not None:
-                with contextlib.suppress(*_RECOVERY_ERRORS):
+            try:
+                if (
+                    owner_history.get("working") is True
+                    and turn.get("turnId")
+                    and owner_history.get("fence") is not None
+                ):
                     bridge.windows.orca_runtime.mutate_session(
                         "agentSession.cancel", owner, owner_history["fence"], {"turnId": turn["turnId"]}, timeout=4
                     )
+                owner_history = _read_owner_history(bridge, owner)
+            except _RECOVERY_ERRORS:
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+                return
+            if not _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner):
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+                return
             with db:
                 _start_fallback(db, ticket, failure_key, cursor, reason=reason)
             stage = "fallback_opening"
@@ -679,7 +684,7 @@ def dispatch_recovery(bridge, db, ticket):
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
             return
-        if not _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner, compacted=compacted):
+        if not _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner):
             with db:
                 _clear_recovery(db, ticket)
             return
@@ -714,7 +719,7 @@ def dispatch_recovery(bridge, db, ticket):
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
             return
-        if not _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner, compacted=compacted):
+        if not _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner):
             with db:
                 _clear_recovery(db, ticket)
             return
@@ -748,9 +753,7 @@ def dispatch_recovery(bridge, db, ticket):
                 )
                 return False
             owner_history = _read_owner_history(bridge, owner)
-            owner_unchanged = _owner_ready_for_fallback(
-                bridge, owner_history, expected, failure_key, owner, compacted=compacted
-            )
+            owner_unchanged = _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner)
             if not owner_unchanged and _idle_history(fallback_history) and delivery == "absent":
                 with db:
                     db.execute(

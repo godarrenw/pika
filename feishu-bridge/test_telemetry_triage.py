@@ -1118,27 +1118,45 @@ class TelemetryTest(unittest.TestCase):
             ),
         }
 
+        calls = []
+
         def rpc(method, params, timeout):
             if method == "agentSession.options":
                 return options("gemini-pro-orchestrator-neon", effort="medium")
+            if params["sessionId"] == "auto1":
+                calls.append("child history")
             return pages[params["sessionId"]]
 
-        active_dispatch = {
-            "dispatch_id": "ctx_auto1",
-            "session": "auto1",
-            "terminal_state": "",
-            "is_active": True,
-            "run_id": "run_example",
-            "task_id": "task_example",
-        }
         task = {"id": "task_example", "dispatch_id": "ctx_auto1", "spec": f"Complete Feishu ticket {TICKET}."}
+
+        def orca_cli(argv, **kwargs):
+            if argv[1:3] == ["orchestration", "worker-show"]:
+                dispatch = argv[argv.index("--dispatch") + 1]
+                if dispatch == "ctx_old":
+                    return cli_result({"dispatch": {"id": dispatch, "status": "completed"}})
+                self.assertEqual(dispatch, "ctx_auto1")
+                return cli_result(
+                    {
+                        "dispatch": {
+                            "id": dispatch,
+                            "runId": "run_example",
+                            "taskId": task["id"],
+                            "orcaSessionId": "auto1",
+                            "status": "running",
+                        }
+                    }
+                )
+            self.assertEqual(argv[1:6], ["orchestration", "task-list", "--run", "run_example", "--full"])
+            calls.append("task-list")
+            return cli_result({"tasks": [task]})
+
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(telemetry, "_inspect_dispatch", return_value=active_dispatch),
-            patch.object(telemetry, "_cli", return_value={"tasks": [task]}),
+            patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
         ):
             live = telemetry.inspect_live(OWNER, TICKET, detailed=True)
         self.assertEqual(live["discovered_worker"], "dispatch:ctx_auto1")
+        self.assertLess(calls.index("task-list"), calls.index("child history"))
         self.assertIn("progress.py", live["plan"])
         self.assertIn("windows.py", live["plan"])
         self.assertNotIn("/tmp/example-checkout", live["plan"])
@@ -1149,22 +1167,20 @@ class TelemetryTest(unittest.TestCase):
 
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(telemetry, "_inspect_dispatch", side_effect=TimeoutError("offline")),
+            patch.object(telemetry.subprocess, "run", side_effect=TimeoutError("offline")),
         ):
             self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
 
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(telemetry, "_inspect_dispatch", return_value=active_dispatch),
-            patch.object(telemetry, "_cli", return_value={"tasks": [dict(task, spec="An unrelated request")]}),
+            patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
+            patch.dict(task, spec="An unrelated request"),
         ):
             self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
 
-        old = {"dispatch_id": "ctx_old", "terminal_state": "completed"}
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(telemetry, "_inspect_dispatch", side_effect=[old, active_dispatch]),
-            patch.object(telemetry, "_cli", return_value={"tasks": [task]}),
+            patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
         ):
             live = telemetry.inspect_live(OWNER, TICKET, worker="dispatch:ctx_old", detailed=True)
         self.assertEqual(live["terminal_worker"], "dispatch:ctx_old")
