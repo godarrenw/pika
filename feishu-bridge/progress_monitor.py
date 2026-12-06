@@ -638,10 +638,11 @@ def dispatch_recovery(bridge, db, ticket):
                     return
                 after_identity = bridge.telemetry.history_turn_identity(after_history)
                 if _idle_history(after_history):
-                    if after_identity == expected or bridge.windows.is_compact_turn(after_history):
+                    compact_turn = bridge.windows.is_compact_turn(after_history)
+                    if after_identity == expected or compact_turn:
                         expected = after_identity
                         cursor = json.dumps(expected)
-                        did_compact = (compact_res or {}).get("action") in ("compacted", "settled")
+                        did_compact = compact_turn or (compact_res or {}).get("action") == "compacted"
                         compacted = 1 if did_compact else 3
                         with db:
                             db.execute(

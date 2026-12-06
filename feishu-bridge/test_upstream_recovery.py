@@ -1550,6 +1550,15 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
         self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
 
+    def test_silent_stall_does_not_report_compaction_when_history_is_unchanged(self):
+        self.stall("stalled-1")
+        self.now += 5
+        with patch.object(windows, "compact_session", return_value={"action": "settled"}):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
+        self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
+
     def test_resumes_completed_compaction_after_history_read_fails(self):
         self.stall("stalled-1")
         self.now += 5
