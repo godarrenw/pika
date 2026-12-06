@@ -1898,7 +1898,17 @@ class SilentStallRecoveryTest(RecoveryTest):
         ):
             bridge.quiet_updates(self.db, self.activity)
         cancel.assert_not_called()
-        self.assertIsNone(self.state())
+        self.assertEqual(self.state(), ("superseded", 1, 0, None))
+        self.assertEqual(
+            self.db.execute(
+                "SELECT compact_operation_id FROM upstream_recoveries WHERE ticket=?", (TICKET,)
+            ).fetchone(),
+            ("compact-operation-example",),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+            (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED,),
+        )
         self.send.assert_not_called()
         self.open.assert_not_called()
 
@@ -1944,6 +1954,33 @@ class SilentStallRecoveryTest(RecoveryTest):
                     self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
                 )
             )
+        self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (1,))
+
+    def test_model_retry_checks_owner_for_compaction_without_a_recovery_row(self):
+        self.set_history(
+            OWNER_CHAT,
+            "manual-turn",
+            queued=[{"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}],
+        )
+        picker = "om_picker"
+        value = {"ticket": TICKET, "argument": "sol"}
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_retry_pickers(mid,ticket,source_card) VALUES (?,?,?)", (picker, TICKET, "om_card")
+            )
+        with patch.object(bridge, "notice") as notice, patch.object(bridge, "replace_control_card"):
+            for state in ("claimed", "done"):
+                with self.subTest(state=state):
+                    with self.db:
+                        self.db.execute("UPDATE inbox SET state=? WHERE ticket=?", (state, TICKET))
+                    self.assertIsNone(self.state())
+                    self.assertFalse(bridge.queue_progress_retry(self.db, {"message_id": picker}, value, self.event))
+                    self.assertEqual(notice.call_args.args[1], bridge.RETRY_STOP_UNCONFIRMED)
+                    self.assertEqual(
+                        self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (0,)
+                    )
+            self.set_history(OWNER_CHAT, "compaction-complete")
+            self.assertTrue(bridge.queue_progress_retry(self.db, {"message_id": picker}, value, self.event))
         self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (1,))
 
     def test_silent_recovery_waits_for_owned_compact_queued_behind_manual_compaction(self):

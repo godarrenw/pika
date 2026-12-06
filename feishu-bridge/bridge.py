@@ -3710,14 +3710,14 @@ def control_callback(db, event, value, wake):
 
 
 def stop_before_retry(db, ticket):
+    if not progress_monitor.recovery_compaction_is_idle(sys.modules[__name__], db, ticket):
+        return False
     if not db.execute(
         """SELECT 1 FROM inbox WHERE ticket=? AND state IN
             ('claimed','await_choice','owner_only')""",
         (ticket,),
     ).fetchone():
         return True
-    if not progress_monitor.recovery_compaction_is_idle(sys.modules[__name__], db, ticket):
-        return False
     with db:
         progress_monitor.invalidate_recovery(sys.modules[__name__], db, ticket)
         row = db.execute(

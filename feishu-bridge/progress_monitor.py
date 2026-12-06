@@ -52,6 +52,7 @@ UPSTREAM_UNCERTAIN_REPLY = "自动恢复的投递结果待确认，可回复继�
 SILENT_STALL_RETRY_WAITING = "窗口未产生有效回复，将在 5 秒后自动压缩上下文并续跑重试（1/2）"
 SILENT_STALL_RETRIED = "已自动压缩上下文并续跑原窗口，正在继续处理"
 SILENT_STALL_RETRIED_NO_COMPACT = "已自动续跑原窗口（未确认上下文压缩），正在继续处理"
+SILENT_STALL_MANUAL_COMPACT_QUEUED = "原窗口已手动续跑，自动重试已撤销，压缩仍在 Orca 队列。"
 SILENT_STALL_FALLBACK = "原窗口重试仍无输出，已自动切换新窗口继续处理"
 SILENT_STALL_FUSED = "自动压缩续跑与新窗口重投均未产生有效回复，已停止自动重试，可点击换模型重试或回复继续。"
 SILENT_STALL_FUSED_REPLY = "自动压缩续跑与新窗口重投均未产生有效回复，已停止自动重试，可回复继续。"
@@ -287,19 +288,25 @@ def _idle_history(history):
 def recovery_compaction_is_idle(bridge, db, ticket):
     with db:
         recovery_schema(db)
-        pending = db.execute(
-            """SELECT w.owner_chat FROM upstream_recoveries r JOIN work w USING(ticket)
-            WHERE r.ticket=? AND r.compacted IN (2,4,5)""",
+        row = db.execute(
+            """SELECT w.owner_chat,r.compacted FROM work w
+            LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
             (ticket,),
         ).fetchone()
-    if not pending:
+    if not row:
         return True
+    owner, compacted = row
+    pending = compacted in (2, 4, 5)
+    if not owner:
+        return not pending
     try:
-        history = _read_owner_history(bridge, pending[0])
+        history = _read_owner_history(bridge, owner)
     except _RECOVERY_ERRORS:
+        return not pending
+    if _compaction_in_flight(bridge, history):
         return False
     # A compaction may have no readable receipt. Require a quiescent owner window before replacing the work.
-    return _idle_history(history) and not history.get("actionablePromptIds")
+    return not pending or (_idle_history(history) and not history.get("actionablePromptIds"))
 
 
 def _owner_session_ready(
@@ -376,6 +383,16 @@ def _compact_turn_matches_operation(history, operation_id):
     )
 
 
+def _queued_message_matches_operation(item, operation_id):
+    return bool(
+        operation_id
+        and (
+            operation_id in (item.get("messageId"), item.get("clientMessageId"))
+            or item.get("itemId") == "orca:" + operation_id
+        )
+    )
+
+
 def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, operation_id):
     same_turn = _owner_cursor_matches(bridge, history, expected, failure_key, owner)
     if not same_turn and not bridge.windows.is_compact_turn(history):
@@ -389,13 +406,7 @@ def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, o
     for item in history.get("queuedMessages") or ():
         if not _queued_compact(bridge, item):
             continue
-        if same_idle_turn or (
-            operation_id
-            and (
-                operation_id in (item.get("messageId"), item.get("clientMessageId"))
-                or item.get("itemId") == "orca:" + operation_id
-            )
-        ):
+        if same_idle_turn or _queued_message_matches_operation(item, operation_id):
             return True
     return False
 
@@ -417,6 +428,19 @@ def _clear_recovery(db, ticket, *, request_id=None):
         WHERE ticket=? AND stage IN ({placeholders}) AND finish_color IS NULL""",
         ("正在继续处理", time.time() + 60, ticket, *UPSTREAM_BLUE_STAGES),
     )
+
+
+def _revoke_compact_recovery(bridge, db, ticket, history, operation_id):
+    owned_queued = any(
+        _queued_compact(bridge, item) and _queued_message_matches_operation(item, operation_id)
+        for item in history.get("queuedMessages") or ()
+    )
+    with db:
+        if owned_queued:
+            _write_recovery_stage(db, ticket, "superseded")
+            _set_recovery_card_stage(db, ticket, SILENT_STALL_MANUAL_COMPACT_QUEUED)
+        else:
+            _clear_recovery(db, ticket)
 
 
 def _fallback_prompt(bridge, db, ticket, event):
@@ -675,8 +699,7 @@ def dispatch_recovery(bridge, db, ticket):
                     and not _owner_cursor_matches(bridge, history, expected, failure_key, owner)
                     and not bridge.windows.is_compact_turn(history)
                 ):
-                    with db:
-                        _clear_recovery(db, ticket)
+                    _revoke_compact_recovery(bridge, db, ticket, history, compact_operation_id)
                 elif (
                     expired
                     and worker_active is None
@@ -759,8 +782,7 @@ def dispatch_recovery(bridge, db, ticket):
                 _start_fallback(db, ticket, failure_key, cursor, reason=reason)
             stage = "fallback_opening"
         else:
-            with db:
-                _clear_recovery(db, ticket)
+            _revoke_compact_recovery(bridge, db, ticket, owner_history, compact_operation_id)
             return
 
     def check_retry_owner():
@@ -865,8 +887,7 @@ def dispatch_recovery(bridge, db, ticket):
                     _wait_for_compaction(db, ticket, json.dumps(after_identity) if owned_compact else cursor)
                     return
                 else:
-                    with db:
-                        _clear_recovery(db, ticket)
+                    _revoke_compact_recovery(bridge, db, ticket, after_history, compact_operation_id)
                     return
             else:
                 compacted = 3
