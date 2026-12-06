@@ -4,6 +4,7 @@ from contextlib import ExitStack, closing, redirect_stderr
 import io
 import json
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import statistics
@@ -69,6 +70,17 @@ class SentinelRegressionTests(unittest.TestCase):
         print(f"10k context lookups (prebuilt index, median): {elapsed:.3f} ms", file=sys.stderr)
         self.assertLessEqual(elapsed, 3.0)
 
+    def trace_bridge_reads(self, statements):
+        connect = patrol.connect
+
+        def reader(database, **kwargs):
+            self.assertIn("mode=ro", database)
+            db = connect(database, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        return patch.object(patrol, "connect", side_effect=reader)
+
     def test_10000_bridge_probe_ids_and_schema_cache(self):
         path = self.root / "bridge.sqlite"
         mids = dict.fromkeys((f"om_{i}" for i in range(10_000)))
@@ -76,39 +88,30 @@ class SentinelRegressionTests(unittest.TestCase):
             db.executescript(
                 "CREATE TABLE inbox(mid TEXT PRIMARY KEY, state);"
                 "CREATE TABLE work(mid TEXT PRIMARY KEY);"
-                "INSERT INTO inbox VALUES ('om_99','done');"
+                "INSERT INTO inbox VALUES ('om_99','done'),('om_9999','done');"
                 "INSERT INTO inbox(rowid,mid,state) VALUES (20000,'unrequested','done');"
             )
 
         def lookup():
             return watcher._bridge_handled_ids(mids, db_path=path)
 
-        self.assertEqual(lookup(), {"om_99"})
-        elapsed = median_ms(lookup)
-        print(f"10k bridge IDs (one match, median): {elapsed:.3f} ms", file=sys.stderr)
-        self.assertLessEqual(elapsed, 3.0)
-
+        self.assertEqual(lookup(), {"om_99", "om_9999"})
         traced = []
-        connect = patrol.connect
-
-        def reader(database, **kwargs):
-            self.assertIn("mode=ro", database)
-            db = connect(database, **kwargs)
-            db.set_trace_callback(traced.append)
-            return db
-
-        with patch.object(patrol, "connect", side_effect=reader) as opened:
-            self.assertEqual(lookup(), {"om_99"})
+        with self.trace_bridge_reads(traced) as opened:
+            self.assertEqual(lookup(), {"om_99", "om_9999"})
             opened.assert_called_once()
             self.assertEqual(traced.count("BEGIN"), 1)
-            self.assertFalse(any("table_info" in sql for sql in traced))
+            self.assertEqual(traced.count("PRAGMA schema_version"), 1)
+            self.assertFalse(any("table_info" in sql or "pragma_index" in sql for sql in traced))
             batches = [sql for sql in traced if "FROM inbox WHERE mid" in sql]
             self.assertEqual(len(batches), 40)
             self.assertLessEqual(max(sql.count("'om_") for sql in batches), 256)
             with closing(sqlite3.connect(path)) as db, db:
+                plan = db.execute("EXPLAIN QUERY PLAN " + batches[0]).fetchall()
+                self.assertTrue(any("SEARCH inbox" in row[3] and "mid=?" in row[3] for row in plan), plan)
                 db.execute("ALTER TABLE work ADD COLUMN worker TEXT")
                 db.execute("INSERT INTO work VALUES ('om_1',''),('om_2','claimed')")
-            self.assertEqual(lookup(), {"om_2", "om_99"})
+            self.assertEqual(lookup(), {"om_2", "om_99", "om_9999"})
             self.assertTrue(any("table_info" in sql for sql in traced))
 
     def test_10000_bridge_ids_with_a_receipt_for_every_message(self):
@@ -121,13 +124,16 @@ class SentinelRegressionTests(unittest.TestCase):
             db.executemany("INSERT INTO inbox VALUES (?,'done')", ((mid,) for mid in mids))
             db.executemany("INSERT INTO work VALUES (?,'worker')", ((mid,) for mid in mids))
 
-        def lookup():
-            return watcher._bridge_handled_ids(mids, db_path=path)
-
-        self.assertEqual(lookup(), set(mids))
-        elapsed = median_ms(lookup)
-        print(f"10k bridge IDs (all matched, median): {elapsed:.3f} ms", file=sys.stderr)
-        self.assertLessEqual(elapsed, 3.0)
+        traced = []
+        with self.trace_bridge_reads(traced) as opened:
+            self.assertEqual(watcher._bridge_handled_ids(mids, db_path=path), set(mids))
+        opened.assert_called_once()
+        inbox_reads = [sql for sql in traced if "FROM inbox" in sql]
+        self.assertLessEqual(len(inbox_reads), 41)  # One rowid span query and 40 batches.
+        pages = re.findall(r"\browid BETWEEN (\d+) AND (\d+)", "\n".join(inbox_reads), re.I)
+        self.assertEqual(len(pages), 40)
+        self.assertLessEqual(max(int(last) - int(first) + 1 for first, last in pages), 256)
+        self.assertFalse(any(re.search(r"\b(?:FROM|JOIN)\s+work\b", sql, re.I) for sql in traced))
 
     def test_worker_cursor_migration_increment_and_no_unchanged_wal_bytes(self):
         workers = {f"worker-{i}": {"state": "working", "revision": 1} for i in range(160)}
