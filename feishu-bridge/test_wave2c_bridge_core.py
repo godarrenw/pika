@@ -189,19 +189,19 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual(db.execute("SELECT count(*) FROM inbox").fetchone(), (8,))
 
     def test_open_and_lock_share_a_deadline_and_workers_reuse_connections(self):
-        db = self.database()
-        with bridge.resident_bridge() as first:
-            with bridge.resident_bridge() as nested:
+        self.database().execute("BEGIN IMMEDIATE")
+        deadline = 10.125
+        with patch.object(bridge.bridge_store.time, "monotonic", return_value=10) as clock:
+            with bridge.resident_bridge(deadline=deadline) as first, bridge.resident_bridge() as nested:
                 self.assertIsNot(nested, first)
-        with bridge.resident_bridge() as second:
-            self.assertIs(second, first)
-        db.execute("BEGIN IMMEDIATE")
-        start = time.monotonic()
-        with self.assertRaises(sqlite3.OperationalError):
-            with bridge.resident_bridge(deadline=start + 0.045) as resident:
-                time.sleep(0.02)
-                resident.execute("BEGIN IMMEDIATE")
-        self.assertLess(time.monotonic() - start, 0.075)
+                # Read SQLite's installed timeout without triggering the bridge's per-statement update.
+                self.assertEqual(sqlite3.Connection.execute(first, "PRAGMA busy_timeout").fetchone(), (125,))
+            with bridge.resident_bridge(deadline=deadline) as second:
+                self.assertIs(second, first)
+                clock.return_value = deadline - 0.0015  # SQLite accepts whole milliseconds.
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    second.execute("BEGIN IMMEDIATE")
+                self.assertEqual(sqlite3.Connection.execute(second, "PRAGMA busy_timeout").fetchone(), (1,))
 
     def test_message_is_durable_at_return_and_busy_frame_can_be_retried(self):
         db = self.database()

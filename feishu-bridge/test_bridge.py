@@ -872,25 +872,36 @@ class BridgeTest(unittest.TestCase):
                 raise ModuleNotFoundError("workspace_atlas missing", name="workspace_atlas")
             return real_import(name, globals, locals, fromlist, level)
 
-        with patch("builtins.__import__", side_effect=missing):
-            self.assertIsNone(bridge.resolve_work_packet(EVENT))
-        lookup = Mock(side_effect=OSError("index busy"))
-        with patch.dict(sys.modules, workspace_atlas=SimpleNamespace(resolve_work_packet=lookup)):
-            self.assertIsNone(bridge.resolve_work_packet(EVENT))
-            self.assertIsNone(bridge.resolve_work_packet(dict(EVENT, sender_id=bridge.DELEGATE)))
+        # Complete the immediate failures while their import fixtures are installed.
+        with patch.object(threading.Thread, "start", threading.Thread.run):
+            with patch("builtins.__import__", side_effect=missing):
+                self.assertIsNone(bridge.resolve_work_packet(EVENT))
+            lookup = Mock(side_effect=OSError("index busy"))
+            with patch.dict(sys.modules, workspace_atlas=SimpleNamespace(resolve_work_packet=lookup)):
+                self.assertIsNone(bridge.resolve_work_packet(EVENT))
+                self.assertIsNone(bridge.resolve_work_packet(dict(EVENT, sender_id=bridge.DELEGATE)))
         lookup.assert_called_once()
 
-        release = threading.Event()
-        lookup = Mock(side_effect=lambda *args, **kwargs: release.wait())
+        started, release = threading.Event(), threading.Event()
+
+        def blocked_lookup(*args, **kwargs):
+            started.set()
+            release.wait(10)
+
+        lookup = Mock(side_effect=blocked_lookup)
         with (
             patch.dict(sys.modules, workspace_atlas=SimpleNamespace(resolve_work_packet=lookup)),
             patch.object(bridge, "_WORK_PACKET_SLOT", threading.BoundedSemaphore(1)),
+            patch.object(bridge.queue.Queue, "get", side_effect=bridge.queue.Empty) as wait_for_result,
         ):
             try:
-                start = time.monotonic()
                 self.assertIsNone(bridge.resolve_work_packet(EVENT))
-                self.assertLess(time.monotonic() - start, 0.15)
+                self.assertTrue(started.wait(5))
                 self.assertIsNone(bridge.resolve_work_packet(EVENT))
+                wait_for_result.assert_called_once()
+                timeout = wait_for_result.call_args.kwargs["timeout"]
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 0.15)
                 lookup.assert_called_once()
             finally:
                 release.set()
