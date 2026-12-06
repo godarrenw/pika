@@ -510,6 +510,17 @@ def _wait_for_compaction(bridge, db, ticket, history, *, queued=False):
         )
 
 
+def _recovery_waits_for_worker(bridge, db, ticket, owner):
+    row = db.execute("SELECT worker FROM work WHERE ticket=?", (ticket,)).fetchone()
+    if not row:
+        return True
+    try:
+        live = bridge.telemetry.inspect_live(owner, ticket, worker=row[0], max_steps=0)
+    except _RECOVERY_ERRORS:
+        return True
+    return live["worker_activity_unknown"] or live["worker_active"]
+
+
 def dispatch_recovery(bridge, db, ticket):
     source = _recovery_source(db, ticket)
     if not source:
@@ -533,6 +544,8 @@ def dispatch_recovery(bridge, db, ticket):
                 _clear_recovery(db, ticket)
             else:
                 _write_recovery_stage(db, ticket, "superseded")
+        return
+    if stage == "retry_scheduled" and _recovery_waits_for_worker(bridge, db, ticket, owner):
         return
     expected = json.loads(cursor) if cursor is not None else None
     replaying_retry = stage == "retry_dispatching"
@@ -697,16 +710,16 @@ def dispatch_recovery(bridge, db, ticket):
         request_id, prompt, _ = _reserve_recovery_send(bridge, db, ticket, "retry_dispatching", prompt, reason=reason)
         stage = "retry_dispatching"
     if stage == "retry_dispatching":
-        try:
-            _send_recovery(
-                bridge,
-                owner,
-                prompt,
-                request_id,
-                lambda: _owner_session_ready(
-                    bridge, db, ticket, owner, expected, failure_key, stage, prompt, reason=reason, compacted=compacted
-                ),
+
+        def can_send_retry():
+            worker_pending = _recovery_waits_for_worker(bridge, db, ticket, owner)
+            ready = _owner_session_ready(
+                bridge, db, ticket, owner, expected, failure_key, stage, prompt, reason=reason, compacted=compacted
             )
+            return bool(ready) and not worker_pending
+
+        try:
+            _send_recovery(bridge, owner, prompt, request_id, can_send_retry)
         except (bridge.windows.RecoverySendCancelled, RecoveryHistoryUnavailable):
             return
         except bridge.windows.RecoverySendUncertain:
@@ -724,6 +737,8 @@ def dispatch_recovery(bridge, db, ticket):
                 _record_retry_delivered(db, ticket, reason=reason, compacted=did_compact)
             return
     if stage == "fallback_opening":
+        if _recovery_waits_for_worker(bridge, db, ticket, owner):
+            return
         try:
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
@@ -796,6 +811,7 @@ def dispatch_recovery(bridge, db, ticket):
                     bridge, db, ticket, event, owner, session, generation, request_id, reason=reason
                 )
                 return False
+            worker_pending = _recovery_waits_for_worker(bridge, db, ticket, owner)
             owner_history = _read_owner_history(bridge, owner)
             owner_unchanged = _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner)
             if not owner_unchanged and _idle_history(fallback_history) and delivery == "absent":
@@ -807,7 +823,7 @@ def dispatch_recovery(bridge, db, ticket):
                 return False
             if not owner_unchanged or not _idle_history(fallback_history):
                 raise RecoveryHistoryUnavailable("Orca fallback delivery could not be reconciled")
-            return True
+            return not worker_pending
 
         try:
             if not can_send_fallback():
@@ -831,7 +847,7 @@ def dispatch_recovery(bridge, db, ticket):
 
 
 def observe_upstream_failure(bridge, db, ticket, event, live):
-    if live.get("worker_activity_unknown") or not _authorized_recovery(bridge, event):
+    if live.get("worker_activity_unknown") or live.get("worker_active") or not _authorized_recovery(bridge, event):
         return False
     row = db.execute("SELECT stage,failed_turn,reason FROM upstream_recoveries WHERE ticket=?", (ticket,)).fetchone()
     stage, previous, previous_reason = row or ("", None, None)
@@ -1650,6 +1666,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         suspended = (
             recovering
             or live.get("worker_activity_unknown")
+            or live.get("worker_active")
             or stage in (UPSTREAM_RETRY_WAITING, SILENT_STALL_RETRY_WAITING)
         )
         if not suspended and (

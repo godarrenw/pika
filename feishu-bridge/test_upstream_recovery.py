@@ -411,6 +411,7 @@ class RecoveryTest(unittest.TestCase):
         self.open = stack.enter_context(patch.object(windows, "open_window_for_target", side_effect=self.open_window))
         self.histories = {}
         self.history = stack.enter_context(patch.object(telemetry, "_read_history", side_effect=self.history_page))
+        stack.enter_context(patch.object(telemetry.orca_runtime, "call", return_value={}))
         self.db = bridge.open_bridge()
         self.addCleanup(lambda: self.db.close())
         self.event = {
@@ -477,7 +478,7 @@ class RecoveryTest(unittest.TestCase):
         self.set_history(FALLBACK_CHAT, "initializer")
         return {"marker": kwargs["marker"], "session": FALLBACK_CHAT}
 
-    def history_page(self, session, deadline, limit):
+    def history_page(self, session, deadline, limit, *, ticket=None):
         self.assert_unlocked()
         return self.histories[session]
 
@@ -1492,6 +1493,39 @@ class SilentStallRecoveryTest(RecoveryTest):
 
         self.stall("stalled-1")
         self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 5, None))
+
+    def test_pending_retry_rechecks_worker_before_compaction_and_delivery(self):
+        from test_telemetry_triage import cli_result
+
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.stall("stalled-1")
+        self.now += 5
+        self.set_history(FALLBACK_CHAT, "child", queued=[{"text": "Follow up"}])
+        unavailable = OSError("worker lookup unavailable")
+        finished = cli_result({"dispatch": {"status": "completed"}})
+        queued = cli_result({"dispatch": {"sessionId": FALLBACK_CHAT, "status": "running"}})
+        with (
+            patch.object(
+                telemetry.subprocess, "run", side_effect=[unavailable, queued, finished, unavailable, finished]
+            ),
+            patch.object(windows, "compact_session", return_value={"action": "settled"}) as compact,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            compact.assert_not_called()
+            self.send_rpc.assert_not_called()
+
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_dispatching", 1))
+            compact.assert_called_once()
+            self.send.assert_not_called()
+
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retried", 1, 0, None))
+            compact.assert_called_once()
+            self.send.assert_called_once()
 
     def test_silent_stall_compacts_retries_then_falls_back_to_hot_standby_then_fuses(self):
         self.stall("stalled-1")

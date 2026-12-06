@@ -1035,6 +1035,31 @@ class TelemetryTest(unittest.TestCase):
             ):
                 self.assertEqual(telemetry.inspect(OWNER, TICKET, WORKER), ("执行模型：未知", "▶ 正在运行命令"))
 
+    def test_unavailable_bound_worker_does_not_turn_owner_silence_into_a_stall(self):
+        owner_history = history(working=False, turn={"usage": {"outputTokens": 0}})
+        with (
+            patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")),
+            patch.object(telemetry.orca_runtime, "call", return_value=owner_history),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+        self.assertTrue(live["worker_activity_unknown"])
+        self.assertFalse(live["worker_active"])
+        self.assertFalse(live["silent_stall"])
+
+    def test_unavailable_child_roster_defers_bound_worker_stall_detection(self):
+        worker = {"sessionId": CHILD, "runId": "run_example", "taskId": "task_example"}
+        empty_turn = history(working=False, turn={"usage": {"outputTokens": 0}})
+        dispatch = cli_result({"dispatch": worker})
+        for roster, unknown in ((OSError("offline"), True), (cli_result({"tasks": []}), False)):
+            with (
+                self.subTest(unknown=unknown),
+                patch.object(telemetry.subprocess, "run", side_effect=[dispatch, roster]),
+                patch.object(telemetry.orca_runtime, "call", return_value=empty_turn),
+            ):
+                live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+            self.assertEqual(live["worker_activity_unknown"], unknown)
+            self.assertEqual(live["silent_stall"], not unknown)
+
     def test_other_model_and_effort_labels(self):
         for model, effort, label in [
             ("gpt-6.2-sol", "medium", "Codex GPT-6.2 Sol (Medium)"),
