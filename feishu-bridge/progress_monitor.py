@@ -85,6 +85,8 @@ _RECOVERY_PENDING = (
     "fallback_dispatching",
     "fallback_reconciling",
 )
+_MANUAL_COMPACTION_PENDING = "manual_compaction_pending"
+_RECOVERY_POLLED = (*_RECOVERY_PENDING, _MANUAL_COMPACTION_PENDING)
 _RECOVERY_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError)
 
 
@@ -147,6 +149,14 @@ def _set_recovery_card_stage(db, ticket, text):
         """UPDATE progress_cards SET stage=?,ping_at=0,version=version+1
         WHERE ticket=? AND mode='card' AND finish_color IS NULL""",
         (text, ticket),
+    )
+
+
+def clear_manual_compaction_notice(db, ticket):
+    db.execute(
+        """UPDATE progress_cards SET stage='正在继续处理',ping_at=0,version=version+1
+        WHERE ticket=? AND stage=? AND mode='card' AND finish_color IS NULL""",
+        (ticket, SILENT_STALL_MANUAL_COMPACT_QUEUED),
     )
 
 
@@ -289,13 +299,13 @@ def recovery_compaction_is_idle(bridge, db, ticket):
     with db:
         recovery_schema(db)
         row = db.execute(
-            """SELECT w.owner_chat,r.compacted FROM work w
+            """SELECT w.owner_chat,r.compacted,r.stage FROM work w
             LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
             (ticket,),
         ).fetchone()
     if not row:
         return True
-    owner, compacted = row
+    owner, compacted, stage = row
     pending = compacted in (2, 4, 5)
     if not owner:
         return not pending
@@ -303,6 +313,8 @@ def recovery_compaction_is_idle(bridge, db, ticket):
         history = _read_owner_history(bridge, owner)
     except _RECOVERY_ERRORS:
         return not pending
+    if stage == _MANUAL_COMPACTION_PENDING:
+        return _manual_compaction_settled(bridge, history)
     if _compaction_in_flight(bridge, history):
         return False
     # A compaction may have no readable receipt. Require a quiescent owner window before replacing the work.
@@ -361,6 +373,18 @@ def _compaction_in_flight(bridge, history):
     turn = (history.get("latestTurn") or {}).get("turn") or {}
     return ((history["working"] or turn.get("state") == "running") and bridge.windows.is_compact_turn(history)) or any(
         _queued_compact(bridge, item) for item in history.get("queuedMessages") or ()
+    )
+
+
+def _manual_compaction_settled(bridge, history):
+    if _compaction_in_flight(bridge, history):
+        return False
+    if not history["working"]:
+        return True
+    turn = (history.get("latestTurn") or {}).get("turn") or {}
+    user_item = turn.get("userItemId")
+    return bool(
+        user_item and any(item.get("itemId") == user_item and item.get("body") for item in history.get("items", ()))
     )
 
 
@@ -437,7 +461,7 @@ def _revoke_compact_recovery(bridge, db, ticket, history, operation_id):
     )
     with db:
         if owned_queued:
-            _write_recovery_stage(db, ticket, "superseded")
+            _write_recovery_stage(db, ticket, _MANUAL_COMPACTION_PENDING)
             _set_recovery_card_stage(db, ticket, SILENT_STALL_MANUAL_COMPACT_QUEUED)
         else:
             _clear_recovery(db, ticket)
@@ -1084,7 +1108,7 @@ def observe_upstream_failure(bridge, db, ticket, event, live):
         return False
     row = db.execute("SELECT stage,failed_turn,reason FROM upstream_recoveries WHERE ticket=?", (ticket,)).fetchone()
     stage, previous, previous_reason = row or ("", None, None)
-    if stage in _RECOVERY_PENDING or stage in ("superseded", "fused", "fused_uncertain"):
+    if stage in _RECOVERY_POLLED or stage in ("superseded", "fused", "fused_uncertain"):
         return True
     failed_turn = live.get("upstream_failure_key")
     is_network = bool(live.get("upstream_network_error"))
@@ -1129,27 +1153,48 @@ def observe_upstream_failure(bridge, db, ticket, event, live):
     return True
 
 
+def _reconcile_manual_compaction(bridge, db, ticket, owner):
+    try:
+        settled = _manual_compaction_settled(bridge, _read_owner_history(bridge, owner))
+    except _RECOVERY_ERRORS:
+        settled = False
+    with db:
+        if settled:
+            removed = db.execute(
+                "DELETE FROM upstream_recoveries WHERE ticket=? AND stage=?", (ticket, _MANUAL_COMPACTION_PENDING)
+            ).rowcount
+            if removed:
+                clear_manual_compaction_notice(db, ticket)
+        else:
+            db.execute(
+                "UPDATE upstream_recoveries SET next_retry_at=? WHERE ticket=? AND stage=?",
+                (time.time() + UPSTREAM_RETRY_BACKOFF_SECONDS, ticket, _MANUAL_COMPACTION_PENDING),
+            )
+
+
 def run_due_recoveries(bridge, db, cycle):
     pending = db.execute(
         """SELECT r.ticket,r.next_retry_at FROM upstream_recoveries r JOIN inbox i USING(ticket)
-        WHERE r.stage IN (?,?,?,?,?) AND i.state='claimed'
+        WHERE r.stage IN (?,?,?,?,?,?) AND i.state='claimed'
         AND NOT EXISTS(SELECT 1 FROM final_intents f WHERE f.ticket=i.ticket)
         ORDER BY r.next_retry_at,r.updated_at""",
-        _RECOVERY_PENDING,
+        _RECOVERY_POLLED,
     ).fetchall()
     now = time.time()
     for ticket, retry_at in cycle.rows("upstream", pending):
         if retry_at > now:
             continue
         with cycle.ticket(db, "upstream", ticket) as acquired:
-            if (
-                acquired
-                and db.execute(
-                    """SELECT 1 FROM upstream_recoveries
-                    WHERE ticket=? AND stage IN (?,?,?,?,?) AND next_retry_at<=?""",
-                    (ticket, *_RECOVERY_PENDING, now),
-                ).fetchone()
-            ):
+            if not acquired:
+                continue
+            current = db.execute(
+                """SELECT r.stage,w.owner_chat FROM upstream_recoveries r JOIN work w USING(ticket)
+                WHERE r.ticket=? AND r.stage IN (?,?,?,?,?,?) AND r.next_retry_at<=?""",
+                (ticket, *_RECOVERY_POLLED, now),
+            ).fetchone()
+            if current and current[0] == _MANUAL_COMPACTION_PENDING:
+                _reconcile_manual_compaction(bridge, db, ticket, current[1])
+            elif current:
                 dispatch_recovery(bridge, db, ticket)
     return bool(pending)
 
@@ -1238,6 +1283,8 @@ def _restore_recovery_card_stage(bridge, db, ticket, event):
         _set_recovery_card_stage(
             db, ticket, SILENT_STALL_RETRY_WAITING if reason == "silent_stall" else UPSTREAM_RETRY_WAITING
         )
+    elif stage == _MANUAL_COMPACTION_PENDING:
+        _set_recovery_card_stage(db, ticket, SILENT_STALL_MANUAL_COMPACT_QUEUED)
     elif stage == "retried":
         text = (
             UPSTREAM_RETRIED

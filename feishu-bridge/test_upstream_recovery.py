@@ -1898,7 +1898,7 @@ class SilentStallRecoveryTest(RecoveryTest):
         ):
             bridge.quiet_updates(self.db, self.activity)
         cancel.assert_not_called()
-        self.assertEqual(self.state(), ("superseded", 1, 0, None))
+        self.assertEqual(self.state(), ("manual_compaction_pending", 1, 0, None))
         self.assertEqual(
             self.db.execute(
                 "SELECT compact_operation_id FROM upstream_recoveries WHERE ticket=?", (TICKET,)
@@ -1906,6 +1906,41 @@ class SilentStallRecoveryTest(RecoveryTest):
             ("compact-operation-example",),
         )
         self.assertEqual(
+            self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+            (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED,),
+        )
+        supplement = "c" * 48
+        extra = dict(self.event, message_id="om_extra", reply_to=self.event["message_id"], content="补充：检查手机端")
+        bridge.sent_schema(self.db)
+        bridge.choices.schema(self.db)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
+                (supplement, extra["message_id"], json.dumps(extra)),
+            )
+            bridge.conversation.register(self.db, supplement, extra, bridge.OWNER_SCOPE)
+        with (
+            patch.object(bridge, "_runtime_wake", MagicMock()),
+            patch.object(bridge._acks, "submit"),
+            patch.object(bridge._callbacks, "submit", side_effect=lambda callback: callback()),
+            patch.object(bridge, "quoted_message", return_value=None),
+            patch.object(windows, "send") as forward,
+        ):
+            self.assertTrue(bridge.link_supplement(self.db, supplement, extra, silent=True))
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[0], OWNER_CHAT)
+        self.assertIn(TICKET, forward.call_args.args[1])
+
+        bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state()[:2], ("manual_compaction_pending", 1))
+        owner = self.histories[OWNER_CHAT]
+        owner["queuedMessages"] = []
+        owner["latestTurn"]["turn"]["userItemId"] = "manual-user"
+        owner["items"] = [{"itemId": "manual-user", "body": {"blocks": [{"text": "Continue checking the draft"}]}}]
+        self.now += 10
+        bridge.quiet_updates(self.db, self.activity)
+        self.assertIsNone(self.state())
+        self.assertNotEqual(
             self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
             (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED,),
         )
@@ -1945,16 +1980,45 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.assertEqual(bridge.model_switch.get_work_generation(self.db, TICKET), generation)
             self.assertEqual(self.state()[0], "fused_uncertain")
 
-            self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
-            completed = self.histories[OWNER_CHAT]
-            completed["latestTurn"]["turn"].update(userItemId=message["itemId"], state="completed")
-            completed["items"] = [message]
-            self.assertTrue(
-                bridge.queue_progress_retry(
-                    self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+            self.set_history(OWNER_CHAT, "manual-item", turn="manual-turn", working=True)
+            manual = self.histories[OWNER_CHAT]
+            manual["fence"] = 1
+            manual["latestTurn"]["turn"]["userItemId"] = "manual-user"
+            manual["items"] = [
+                {
+                    "itemId": "manual-user",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"text": f"飞书收件 {TICKET}/0。"}]},
+                }
+            ]
+            with self.db:
+                self.db.execute(
+                    "UPDATE upstream_recoveries SET stage='manual_compaction_pending' WHERE ticket=?", (TICKET,)
                 )
-            )
+                self.db.execute(
+                    "UPDATE progress_cards SET stage=?,finish_color=NULL WHERE ticket=?",
+                    (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED, TICKET),
+                )
+
+            def cancel_manual(*args, **kwargs):
+                manual["working"] = False
+                return {"cancelled": True}
+
+            with (
+                patch.object(windows.orca_runtime, "mutate_session", side_effect=cancel_manual) as cancel,
+                patch.object(progress_monitor.time, "sleep"),
+            ):
+                self.assertTrue(
+                    bridge.queue_progress_retry(
+                        self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                    )
+                )
+            cancel.assert_called_once()
         self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (1,))
+        self.assertEqual(self.state()[0], "superseded")
+        self.assertEqual(
+            self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+            ("正在继续处理",),
+        )
 
     def test_model_retry_checks_owner_for_compaction_without_a_recovery_row(self):
         self.set_history(

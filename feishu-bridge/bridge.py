@@ -3720,6 +3720,7 @@ def stop_before_retry(db, ticket):
         return True
     with db:
         progress_monitor.invalidate_recovery(sys.modules[__name__], db, ticket)
+        progress_monitor.clear_manual_compaction_notice(db, ticket)
         row = db.execute(
             """SELECT w.owner_chat,w.worker,r.fallback_session FROM work w
             LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
