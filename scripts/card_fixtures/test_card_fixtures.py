@@ -197,15 +197,22 @@ import os, runpy, sys
 def offline(event, args):
     if event.startswith(("socket.connect", "socket.getaddrinfo", "subprocess.Popen")):
         raise AssertionError(event)
-    if event == "open" and isinstance(args[0], str) and ".pika-feishu" in args[0].split(os.sep):
-        raise AssertionError("opened deployment state")
+    if event == "open" and isinstance(args[0], str):
+        parts = args[0].split(os.sep)
+        if ".pika-feishu" in parts or parts[-2:] == ["deploy", "pika.toml"]:
+            raise AssertionError("opened deployment state or configuration")
 sys.addaudithook(offline)
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
     command = [sys.executable, "-IS", "-c", entrypoint, str(script), "--output", str(output), "--shot"]
     result = subprocess.run(
-        command, cwd=tmp_path, env={"HOME": str(tmp_path)}, capture_output=True, text=True, timeout=30
+        command,
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PIKA_HOME": str(tmp_path), "PIKA_CONFIG": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
     assert "PNG capture skipped" in result.stderr

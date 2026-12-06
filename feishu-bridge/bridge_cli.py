@@ -4,15 +4,15 @@ import argparse
 import os
 import sys
 
-
 ARTIFACT_COMMANDS = ("send-image", "send-file", "publish-doc")
-HOOK_ID = os.environ.get("PIKA_WEBHOOK_ID", "").strip()
 JOINED = "all_joined"
 
 
 def matches_hook(url):
     import re
     from urllib.parse import urlsplit
+
+    from bridge_settings import HOOK_ID
 
     if not HOOK_ID or not isinstance(url, str) or not url.isascii() or re.search(r"[\x00-\x20\x7f\\]", url):
         return False
@@ -132,6 +132,8 @@ def parse_args(argv=None):
                     route.add_argument("--file-type", choices=("doc", "mp4", "opus", "pdf", "ppt", "stream", "xls"))
         elif cmd in TICKET_COMMANDS or cmd == "clear-typing":
             route.add_argument("ticket")
+            if cmd == "reply":
+                route.add_argument("--final", action="store_true")
             if cmd in ("recall", "attach", "follow"):
                 route.add_argument("argument")
             if cmd == "group-result":
@@ -161,25 +163,12 @@ def print_status(path, cfg, selector):
 def main(argv=None):
     os.umask(0o077)
     args = parse_args(argv)
-    from pathlib import Path
-
-    checkout = Path(__file__).resolve().parents[1]
-    home = Path(os.environ.get("PIKA_HOME") or checkout).expanduser()
-    override = os.environ.get("PIKA_CONFIG")
-    config = Path(override).expanduser() if override else home / "deploy/pika.toml"
-    if override or config.is_file():
-        # Workers run these commands independently of the installed LaunchAgents.
-        sys.path.insert(0, str(checkout))
-        from tools.pika_deploy_config import deployment_environment, read_toml
-
-        for key, value in deployment_environment(read_toml(config)).items():
-            os.environ.setdefault(key, value)
-        global HOOK_ID
-        HOOK_ID = os.environ.get("PIKA_WEBHOOK_ID", "").strip()
     if args.cmd == "status":
         import json
 
-        path = home / ".pika-feishu" / "bridge.json"
+        from bridge_settings import PRIVATE
+
+        path = PRIVATE / "bridge.json"
         try:
             cfg = json.loads(path.read_text())
         except FileNotFoundError:

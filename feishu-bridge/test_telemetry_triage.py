@@ -78,6 +78,17 @@ def cli_result(result):
     return subprocess.CompletedProcess([], 0, stdout=json.dumps({"ok": True, "result": result}))
 
 
+def worker_cli(dispatches, tasks):
+    def run(argv, **kwargs):
+        if argv[1:4] == ["orchestration", "worker-show", "--dispatch"]:
+            return cli_result({"dispatch": dispatches[argv[4]]})
+        if argv[1:5] == ["orchestration", "task-list", "--run", "run_example"]:
+            return cli_result({"tasks": tasks})
+        raise AssertionError(argv[1:5])
+
+    return run
+
+
 def spawn(dispatch, title, *, scope="turn", model="gpt-6.2-sol", suffix="", **fields):
     return tool(
         "execute",
@@ -281,9 +292,10 @@ class TelemetryTest(unittest.TestCase):
 
     def test_waiting_worker_follows_latest_child_before_spending_budget_on_completed_child(self):
         calls = []
+        clock = 100.0
         records = {
             "ctx_example": {
-                "dispatch": {"sessionId": CHILD},
+                "dispatch": {"sessionId": CHILD, "runId": "run_example", "taskId": "task_parent"},
                 "projection": {
                     "provider": {
                         "model": "gemini-pro-orchestrator-neon",
@@ -291,13 +303,27 @@ class TelemetryTest(unittest.TestCase):
                     }
                 },
             },
-            "ctx_finished": {"worker": {"state": "released"}, "projection": {"outcome": "succeeded"}},
-            "ctx_running": {"dispatch": {"sessionId": "active"}},
+            "ctx_finished": {
+                "dispatch": {"runId": "run_example", "taskId": "task_finished"},
+                "worker": {"state": "released"},
+                "projection": {"outcome": "SUCCEEDED"},
+            },
+            "ctx_running": {"dispatch": {"sessionId": "active", "runId": "run_example", "taskId": "task_running"}},
         }
 
         def cli(*args, deadline):
+            nonlocal clock
+            if args[1] == "task-list":
+                return {
+                    "tasks": [
+                        {"id": "task_finished", "dispatchId": "ctx_finished", "parentId": "task_parent"},
+                        {"id": "task_running", "dispatchId": "ctx_running", "parentId": "task_parent"},
+                    ],
+                }
             calls.append(args[3])
             self.assertGreater(deadline, time.monotonic())
+            if args[3] == "ctx_finished":
+                clock = deadline
             return records[args[3]]
 
         def rpc(method, params, timeout):
@@ -315,6 +341,7 @@ class TelemetryTest(unittest.TestCase):
             return history(tool("apply_patch", call_id="edit-live"), spawn("ctx_deeper", "不得下钻"))
 
         with (
+            patch.object(telemetry.time, "monotonic", side_effect=lambda: clock),
             patch.object(telemetry, "_cli", side_effect=cli),
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
         ):
@@ -344,21 +371,24 @@ class TelemetryTest(unittest.TestCase):
                     def rpc(method, params, timeout):
                         return pages[params["sessionId"]] if method == "agentSession.history" else {}
 
+                    records = {
+                        f"ctx_{name}": {"sessionId": name, "runId": "run_example", "taskId": name}
+                        for name in ("first", "second")
+                    }
+                    tasks = [
+                        {"id": "first", "dispatchId": "ctx_first", "spec": f"Handle {TICKET}."},
+                        {"id": "second", "dispatchId": "ctx_second", "parentId": "first"},
+                    ]
                     with (
                         patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-                        patch.object(
-                            telemetry,
-                            "_inspect_dispatch",
-                            side_effect=lambda dispatch, deadline: {
-                                "session": dispatch.removeprefix("ctx_"),
-                            },
-                        ) as dispatches,
+                        patch.object(telemetry.subprocess, "run", side_effect=worker_cli(records, tasks)) as cli,
                     ):
                         live = telemetry.inspect_live(OWNER, TICKET)
                     if ticket != TICKET:
-                        dispatches.assert_not_called()
+                        cli.assert_not_called()
                         continue
-                    self.assertEqual([call.args[0] for call in dispatches.call_args_list], ["ctx_first", "ctx_second"])
+                    shown = [call.args[0][4] for call in cli.call_args_list if call.args[0][2] == "worker-show"]
+                    self.assertEqual(shown, ["ctx_first", "ctx_second"])
                     self.assertEqual(live["model"], "执行模型：Orchestrator (Neon) → Codex GPT-6.2 Sol (High)")
                     self.assertEqual(live["call_id"], "live")
                     self.assertIn("协调实现", live["plan"])
@@ -412,11 +442,12 @@ class TelemetryTest(unittest.TestCase):
                 with (
                     patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
                     patch.object(
-                        telemetry,
-                        "_inspect_dispatch",
-                        side_effect=lambda dispatch, deadline: {
-                            "session": dispatch.removeprefix("ctx_"),
-                        },
+                        telemetry.subprocess,
+                        "run",
+                        side_effect=worker_cli(
+                            {"ctx_w1": {"sessionId": "w1", "runId": "run_example", "taskId": "task_example"}},
+                            [{"id": "task_example", "dispatchId": "ctx_w1", "spec": f"Handle {TICKET}."}],
+                        ),
                     ),
                 ):
                     live = telemetry.inspect_live(OWNER, TICKET)
@@ -475,7 +506,8 @@ class TelemetryTest(unittest.TestCase):
                 "orchestration", "task-list", "--run", "run_parent", "--full", deadline=deadline
             )
         with patch.object(telemetry, "_inspect_dispatch", return_value={}) as inspect:
-            children = telemetry._inspect_subworkers(spawned, deadline, max_steps=1, include_plan=True)
+            children, unknown = telemetry._inspect_subworkers(spawned, deadline, max_steps=1, include_plan=True)
+        self.assertFalse(unknown)
         inspect.assert_called_once_with("ctx_active", deadline)
         self.assertEqual([child["status"] for child in children], ["done", "failed", "running"])
 
@@ -521,7 +553,7 @@ class TelemetryTest(unittest.TestCase):
         self.assertLessEqual(len(lines[6].removeprefix("- ⬜ ")), 60)
         self.assertNotIn("local-call", live["plan"])
 
-    def test_codex_plan_prefers_latest_scoped_snapshot_and_keeps_six_steps(self):
+    def test_codex_plan_prefers_latest_scoped_snapshot_and_preserves_full_eight_steps(self):
         codex_plan = [{"status": "completed", "step": f"检查 {index}"} for index in range(8)]
         first = tool("functions.update_plan", "completed", input=json.dumps({"plan": codex_plan}))
         updated = {
@@ -538,7 +570,7 @@ class TelemetryTest(unittest.TestCase):
         }
         unrelated = tool("update_plan", "completed", scope="other", input={"plan": []})
         for items, expected in [
-            ((first,), ["- ✅ 检查 " + str(index) for index in range(2, 8)]),
+            ((first,), ["- ✅ 检查 " + str(index) for index in range(8)]),
             ((first, updated, unrelated), [r"- 🔄 避免 &lt;at id=all&gt; 通知和 \!\[图\]\([已隐藏] 外链"]),
         ]:
             with (
@@ -561,12 +593,12 @@ class TelemetryTest(unittest.TestCase):
         ):
             self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["plan"], "")
 
-    def test_long_plan_keeps_early_active_step_and_surrounding_context(self):
+    def test_long_plan_preserves_head_active_step_and_tail_without_silent_loss(self):
         for active_indices, expected_indices in (
-            ({0, 2}, range(6)),
-            ({1}, range(6)),
-            ({2}, range(1, 7)),
-            (set(), range(2, 8)),
+            ({0, 2}, range(8)),
+            ({1}, range(8)),
+            ({2}, range(8)),
+            (set(), range(8)),
         ):
             with self.subTest(active_indices=active_indices):
                 steps = [
@@ -578,6 +610,17 @@ class TelemetryTest(unittest.TestCase):
                 self.assertEqual(
                     lines, [f"- {'🔄' if index in active_indices else '✅'} 检查 {index}" for index in expected_indices]
                 )
+        long_steps = [
+            {"step": f"步骤 {index}", "status": "in_progress" if index == 8 else ("done" if index < 8 else "pending")}
+            for index in range(16)
+        ]
+        long_snapshot = tool("update_steps", "completed", input={"steps": long_steps})
+        long_lines = telemetry._latest_plan([long_snapshot], "turn").splitlines()[1:]
+        self.assertLessEqual(len(long_lines), 12)
+        self.assertEqual(long_lines[0], "- ✅ 步骤 0")
+        self.assertIn("- 🔄 步骤 8", long_lines)
+        self.assertEqual(long_lines[-1], "- ⬜ 步骤 15")
+        self.assertTrue(any("已略过" in line for line in long_lines))
 
     def test_active_worker_plan_has_priority_and_missing_worker_plan_uses_parent(self):
         parent = tool("update_plan", input={"plan": [{"step": "主窗口", "status": "pending"}]})
@@ -595,9 +638,12 @@ class TelemetryTest(unittest.TestCase):
                 self.assertEqual(live["plan"], "**当前计划**\n" + expected)
                 self.assertEqual(live["model"], "执行模型：Gemini 4 Neon")
 
-    def test_milestone_uses_latest_public_message_in_ticket_and_plan_takes_precedence(self):
+    def test_milestone_coexists_with_plan_and_actions_in_ticket_scope(self):
         visible = assistant_message("已检查 /Users/me/My\\ Project/draft.md 和 token=secret123，正在校对。\n第二行")
         plan = tool("update_plan", input={"plan": [{"step": "校对", "status": "in_progress"}]})
+        read_call = tool(
+            "read_file", "completed", call_id="c1", input={"path": "/tmp/example-checkout/windows.py"}, durationMs=1200
+        )
         items = [
             assistant_message("已开始"),
             visible,
@@ -607,13 +653,11 @@ class TelemetryTest(unittest.TestCase):
             assistant_message("NO_REPLY"),
             assistant_message("另一回合", scope="older"),
             assistant_message("隐藏消息", visibility="private"),
+            read_call,
         ]
-        for records, expected in [
-            (items, "已检查 [已隐藏] 和 [已隐藏]，正在校对。"),
-            ([*items, plan], ""),
-        ]:
+        for records in (items, [*items, plan]):
             with (
-                self.subTest(expected=expected),
+                self.subTest(has_plan=plan in records),
                 patch(
                     "telemetry.orca_runtime.call",
                     side_effect=[
@@ -623,8 +667,9 @@ class TelemetryTest(unittest.TestCase):
                 ),
             ):
                 live = telemetry.inspect_live(OWNER, TICKET)
-                self.assertEqual(live["milestone"], expected)
-                if not expected:
+                self.assertEqual(live["milestone"], "已检查 [已隐藏] 和 [已隐藏]，正在校对。")
+                self.assertIn("读取 Python 文件", live["actions_text"])
+                if plan in records:
                     self.assertEqual(live["plan"], "**当前计划**\n- 🔄 校对")
         with patch(
             "telemetry.orca_runtime.call",
@@ -990,6 +1035,59 @@ class TelemetryTest(unittest.TestCase):
             ):
                 self.assertEqual(telemetry.inspect(OWNER, TICKET, WORKER), ("执行模型：未知", "▶ 正在运行命令"))
 
+    def test_unavailable_bound_worker_does_not_turn_owner_silence_into_a_stall(self):
+        owner_history = history(working=False, turn={"usage": {"outputTokens": 0}})
+        with (
+            patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")),
+            patch.object(telemetry.orca_runtime, "call", return_value=owner_history),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+        self.assertTrue(live["worker_activity_unknown"])
+        self.assertFalse(live["worker_active"])
+        self.assertFalse(live["silent_stall"])
+
+    def test_unavailable_child_roster_defers_bound_worker_stall_detection(self):
+        worker = {"sessionId": CHILD, "runId": "run_example", "taskId": "task_example"}
+        empty_turn = history(working=False, turn={"usage": {"outputTokens": 0}})
+        dispatch = cli_result({"dispatch": worker})
+        for roster, unknown in ((OSError("offline"), True), (cli_result({"tasks": []}), False)):
+            with (
+                self.subTest(unknown=unknown),
+                patch.object(telemetry.subprocess, "run", side_effect=[dispatch, roster]),
+                patch.object(telemetry.orca_runtime, "call", return_value=empty_turn),
+            ):
+                live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+            self.assertEqual(live["worker_activity_unknown"], unknown)
+            self.assertEqual(live["silent_stall"], not unknown)
+
+    def test_queued_descendant_blocks_recovery_without_showing_a_running_action(self):
+        child_history = history(working=False)
+        child_history["page"]["queuedMessages"] = [{"messageId": "queued-example"}]
+        pages = {
+            CHILD: history(spawn("ctx_child", "Follow up"), working=False, turn={"usage": {"outputTokens": 0}}),
+            "child": child_history,
+            OWNER: history(working=False),
+        }
+        records = {
+            "ctx_example": {"sessionId": CHILD, "runId": "run_example", "taskId": "parent"},
+            "ctx_child": {"sessionId": "child", "runId": "run_example", "taskId": "child"},
+        }
+        tasks = [{"id": "child", "dispatchId": "ctx_child", "parentId": "parent"}]
+
+        def rpc(method, params, timeout):
+            return pages[params["sessionId"]] if method == "agentSession.history" else {}
+
+        with (
+            patch.object(telemetry.subprocess, "run", side_effect=worker_cli(records, tasks)),
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+        self.assertTrue(live["worker_active"])
+        self.assertFalse(live["worker_activity_unknown"])
+        self.assertFalse(live["silent_stall"])
+        self.assertEqual(live["action"], "")
+        self.assertIn("等待中", live["plan"])
+
     def test_other_model_and_effort_labels(self):
         for model, effort, label in [
             ("gpt-6.2-sol", "medium", "Codex GPT-6.2 Sol (Medium)"),
@@ -1057,6 +1155,252 @@ class TelemetryTest(unittest.TestCase):
             "/Users/me", "cmd --secret foo", checked_str="/tmp/a", quiet_text="Cookie: secret"
         )
         self.assertEqual(result, "[已隐藏] · [已隐藏]")
+
+    def test_is_worker_active_distinguishes_active_terminal_and_offline(self):
+        cases = [
+            ({"dispatch": {"status": "dispatched"}, "worker": {"state": "ready"}}, True),
+            ({"dispatch": {"status": "running", "orcaSessionId": CHILD}}, True),
+            ({"dispatch": {"status": "completed"}, "worker": {"state": "done"}}, False),
+            ({"worker": {"state": "released"}, "projection": {"outcome": "succeeded"}}, False),
+            ({"dispatch": {"status": "dispatched"}, "projection": {"liveness": {"verdict": "dead"}}}, False),
+        ]
+        cases.append(({"dispatch": {"status": "unrecognized"}}, None))
+        for index, (payload, expected) in enumerate(cases):
+            with self.subTest(case=index), patch.object(telemetry, "_cli", return_value=payload):
+                self.assertEqual(telemetry.is_worker_active("dispatch:ctx_example"), expected)
+        with patch.object(telemetry, "_cli", side_effect=OSError("offline")):
+            self.assertIsNone(telemetry.is_worker_active("dispatch:ctx_example"))
+        self.assertFalse(telemetry.is_worker_active("invalid"))
+
+    def test_worker_auto_sniffing_surfaces_dispatch_plan_milestone_and_actions(self):
+        pages = {
+            OWNER: history(
+                spawn("ctx_auto1", "重构进度卡", model="gemini-pro-orchestrator-neon"),
+                working=False,
+                turn={"usage": {"outputTokens": 0}},
+            ),
+            "auto1": history(
+                tool(
+                    "update_steps",
+                    "completed",
+                    input={
+                        "steps": [
+                            {"title": "修改 /tmp/example-checkout/feishu-bridge/progress.py", "status": "done"},
+                            {"title": "验证 /tmp/example-checkout/feishu-bridge/windows.py", "status": "in_progress"},
+                        ]
+                    },
+                ),
+                tool(
+                    "read_file",
+                    "completed",
+                    call_id="r1",
+                    input={"path": "/tmp/example-checkout/feishu-bridge/windows.py"},
+                    durationMs=1100,
+                ),
+                tool(
+                    "execute",
+                    "running",
+                    call_id="r2",
+                    input={"cmd": "pytest /tmp/example-checkout/feishu-bridge/test_windows.py"},
+                ),
+                assistant_message("已完成 progress.py 调整，正在跑 windows.py 单测。"),
+            ),
+        }
+
+        calls = []
+
+        def rpc(method, params, timeout):
+            if method == "agentSession.options":
+                return options("gemini-pro-orchestrator-neon", effort="medium")
+            if params["sessionId"] == "auto1":
+                calls.append("child history")
+            return pages[params["sessionId"]]
+
+        task = {"id": "task_example", "dispatch_id": "ctx_auto1", "spec": f"Complete Feishu ticket {TICKET}."}
+
+        def orca_cli(argv, **kwargs):
+            if argv[1:3] == ["orchestration", "worker-show"]:
+                dispatch = argv[argv.index("--dispatch") + 1]
+                if dispatch == "ctx_old":
+                    return cli_result({"dispatch": {"id": dispatch, "status": "completed"}})
+                self.assertEqual(dispatch, "ctx_auto1")
+                return cli_result(
+                    {
+                        "dispatch": {
+                            "id": dispatch,
+                            "runId": "run_example",
+                            "taskId": task["id"],
+                            "orcaSessionId": "auto1",
+                            "status": "running",
+                        }
+                    }
+                )
+            self.assertEqual(argv[1:6], ["orchestration", "task-list", "--run", "run_example", "--full"])
+            calls.append("task-list")
+            return cli_result({"tasks": [task]})
+
+        def unavailable_task_list(argv, **kwargs):
+            if argv[2] == "task-list":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return orca_cli(argv, **kwargs)
+
+        with (
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+            patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, detailed=True)
+        self.assertEqual(live["discovered_worker"], "dispatch:ctx_auto1")
+        self.assertLess(calls.index("task-list"), calls.index("child history"))
+        self.assertIn("progress.py", live["plan"])
+        self.assertIn("windows.py", live["plan"])
+        self.assertNotIn("/tmp/example-checkout", live["plan"])
+        self.assertIn("已完成 progress.py 调整", live["milestone"])
+        self.assertIn("读取 windows.py", live["actions_text"])
+        self.assertIn("运行 pytest", live["actions_text"])
+        self.assertEqual(live["action"], "▶ 正在运行 pytest")
+
+        calls.clear()
+        with (
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+            patch.object(telemetry.subprocess, "run", side_effect=unavailable_task_list),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, detailed=True)
+        self.assertNotIn("child history", calls)
+        self.assertTrue(live["worker_activity_unknown"])
+        self.assertFalse(live["silent_stall"])
+        self.assertEqual((live["discovered_worker"], live["action"], live["plan"], live["milestone"]), ("", "", "", ""))
+
+        for worker in (None, "dispatch:ctx_old"):
+            calls.clear()
+            with (
+                self.subTest(worker=worker or "unbound"),
+                patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+                patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
+                patch.dict(task, spec="An unrelated request"),
+            ):
+                live = telemetry.inspect_live(OWNER, TICKET, worker=worker, detailed=True)
+            self.assertEqual(calls, ["task-list"])
+            self.assertEqual(live["discovered_worker"], "")
+            self.assertFalse(live["worker_activity_unknown"])
+            self.assertTrue(live["silent_stall"])
+            self.assertTrue(all(action["label"] == "运行命令" for action in live["actions"]))
+            self.assertEqual((live["action"], live["plan"], live["milestone"]), ("", "", ""))
+
+        with (
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+            patch.object(telemetry.subprocess, "run", side_effect=orca_cli),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, worker="dispatch:ctx_old", detailed=True)
+        self.assertEqual(live["terminal_worker"], "dispatch:ctx_old")
+        self.assertEqual(live["worker_terminal_state"], "")
+        self.assertEqual(live["discovered_worker"], "dispatch:ctx_auto1")
+
+    def test_detailed_command_label_omits_literal_search_terms(self):
+        self.assertEqual(telemetry._command_label("rg -F SamplePrivateValue", detailed=True), "运行 rg")
+
+    def test_tiered_redaction_and_recent_actions_with_timing(self):
+        now = 1_800_000_000.0
+        with telemetry._CALL_TIMING_LOCK:
+            telemetry._CALL_TIMING.clear()
+        items = [
+            tool(
+                "read_file",
+                "completed",
+                call_id="t1",
+                input={"path": "/tmp/example-checkout/windows.py"},
+                startedAt=now - 10,
+                completedAt=now - 8.8,
+            ),
+            tool("read_file", "completed", call_id="t2", input={"path": "/tmp/example-checkout/.env"}, durationMs=400),
+            tool(
+                "apply_patch",
+                "completed",
+                call_id="t3",
+                input={"patch": "*** Update File: /tmp/example-checkout/progress.py\n@@"},
+                durationMs=2200,
+            ),
+            tool(
+                "execute",
+                "completed",
+                call_id="t4",
+                input={"cmd": "cd /tmp/example-checkout && python3 -B -m pytest test_windows.py --token secret123"},
+                durationMs=4100,
+            ),
+            tool(
+                "execute",
+                "completed",
+                call_id="t5",
+                input={"cmd": "curl -H 'Authorization: Bearer my-token' https://example.com/secret"},
+                durationMs=800,
+            ),
+            tool(
+                "execute",
+                "failed",
+                call_id="t6",
+                input={"cmd": "git diff /tmp/example-checkout/bridge.py"},
+                observedAt=int((now - 19) * 1000),
+            ),
+            tool(
+                "execute",
+                "running",
+                call_id="t7",
+                input={"cmd": "pytest /tmp/example-checkout/test_progress.py"},
+                observedAt=int((now - 19) * 1000),
+            ),
+        ]
+        # Poll running duration using time.time mock.
+        with (
+            patch("telemetry.time.time", return_value=now),
+            patch(
+                "telemetry.orca_runtime.call",
+                side_effect=[
+                    options("gemini-4-hydrogen"),
+                    history(*items),
+                    options("gemini-4-hydrogen"),
+                    history(*items),
+                ],
+            ),
+        ):
+            public_live = telemetry.inspect_live(OWNER, TICKET, detailed=False)
+            owner_live = telemetry.inspect_live(OWNER, TICKET, detailed=True)
+
+        # Public mode stays strictly generic and keeps at most 5 recent actions.
+        self.assertNotIn("windows.py", public_live["actions_text"])
+        self.assertNotIn("progress.py", public_live["actions_text"])
+        self.assertNotIn("test_progress.py", public_live["actions_text"])
+        self.assertEqual(public_live["actions_text"].count("\n"), 5)
+        self.assertIn("运行单元测试", public_live["actions_text"])
+        self.assertIn("15s", public_live["actions_text"])
+
+        # Owner detailed mode exposes basenames & safe command summaries while hiding secrets & full paths.
+        self.assertNotIn("/tmp/example-checkout", owner_live["actions_text"])
+        self.assertNotIn("secret123", owner_live["actions_text"])
+        self.assertNotIn("my-token", owner_live["actions_text"])
+        self.assertNotIn("example.com", owner_live["actions_text"])
+        self.assertIn("- ✅ 修改 progress.py（2s）", owner_live["actions_text"])
+        self.assertIn("- ✅ 运行 pytest（4s）", owner_live["actions_text"])
+        self.assertIn("- ✅ 运行 curl（0.8s）", owner_live["actions_text"])
+        self.assertIn("- ⚠️ 运行 git diff（失败）", owner_live["actions_text"])
+        self.assertIn("- 🔄 运行 pytest（15s）", owner_live["actions_text"])
+        self.assertEqual(owner_live["action"], "▶ 正在运行 pytest")
+        detail = telemetry.format_live_detail(
+            owner_live["model"],
+            owner_live["action"],
+            checked_str="12:00:00",
+            quiet_text=telemetry.QUIET_TEXT,
+            detailed=True,
+        )
+        self.assertIn("▶ 正在运行 pytest", detail)
+        # Transitioning running call to completed records end - start from cache.
+        completed_t7 = tool(
+            "execute",
+            "completed",
+            call_id="t7",
+            input={"cmd": "pytest /tmp/example-checkout/test_progress.py"},
+            observedAt=int((now + 4) * 1000),
+        )
+        actions_after = telemetry._recent_actions([completed_t7], "turn", limit=5, detailed=True)
+        self.assertEqual(actions_after[-1]["duration"], "23s")
 
 
 class ProgressTitleTest(unittest.TestCase):

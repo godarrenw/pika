@@ -4,7 +4,6 @@ import argparse
 import contextlib
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
-import math
 import os
 import re
 from pathlib import Path
@@ -63,14 +62,19 @@ class BridgeCoreTest(unittest.TestCase):
         for name in commands.split():
             sub.add_parser(name)
         expected = parser.format_help()
-        command = [sys.executable, "-B", bridge_cli.__file__, "--help"]
-        samples = []
-        for _ in range(20):
-            started = time.perf_counter()
-            proc = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=5, check=True)
-            samples.append((time.perf_counter() - started) * 1000)
-            self.assertEqual(proc.stdout, expected)
-        self.assertLess(sorted(samples)[math.ceil(0.95 * len(samples)) - 1], 100, samples)
+        script = """
+import runpy, sys
+class BlockRuntime:
+    def find_spec(self, fullname, *args):
+        if fullname in ('bridge', 'bridge_settings', 'sqlite3', 'feishu_direct', 'lark_oapi'):
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, BlockRuntime())
+sys.argv = [sys.argv[1], '--help']
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        command = [sys.executable, "-B", "-c", script, bridge_cli.__file__]
+        proc = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=5, check=True)
+        self.assertEqual(proc.stdout, expected)
 
     def test_legacy_entry_dispatches_through_one_runtime_module(self):
         # Invalid bind input exercises real CLI dispatch without opening live state.
@@ -109,8 +113,15 @@ assert bridge.fastpath is sys.modules['fastpath']
         # Load the CLI from an isolated install root and reject runtime/SDK imports.
         entry = self.root / "bin" / "bridge_cli.py"
         entry.parent.mkdir()
-        entry.write_bytes(Path(bridge_cli.__file__).read_bytes())
+        source = Path(bridge_cli.__file__).parent
+        for name in ("bridge_cli.py", "bridge_settings.py"):
+            (entry.parent / name).write_bytes((source / name).read_bytes())
+        tools = self.root / "tools"
+        tools.mkdir()
+        loader = "pika_deploy_config.py"
+        (tools / loader).write_bytes((source.parent / "tools" / loader).read_bytes())
         script = """
+from pathlib import Path
 import runpy, sys
 class BlockRuntime:
     def find_spec(self, fullname, *args):
@@ -118,9 +129,10 @@ class BlockRuntime:
             raise AssertionError(fullname)
 sys.meta_path.insert(0, BlockRuntime())
 sys.argv = [sys.argv[1], 'status']
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
-        status = subprocess.check_output([sys.executable, "-B", "-c", script, str(entry)], cwd=self.root)
+        status = subprocess.check_output([sys.executable, "-B", "-c", script, str(entry)], cwd=self.root, timeout=10)
         self.assertEqual(
             json.loads(status),
             {
@@ -172,6 +184,32 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         with self.assertRaisesRegex(ValueError, "downgrade"):
             bridge.open_bridge()
         self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (20990101,))
+
+    def test_progress_actions_migration_and_same_version_reopen_preserve_data(self):
+        db = self.database()
+        db.execute("ALTER TABLE progress_cards DROP COLUMN actions_text")
+        db.execute("ALTER TABLE progress_cards DROP COLUMN translation_pending")
+        db.execute("INSERT INTO progress_cards(ticket,mode,finish_color) VALUES ('legacy','card','green')")
+        db.execute("INSERT INTO progress_live(ticket,plan_text) VALUES ('legacy','Pending plan')")
+        db.execute("PRAGMA user_version=20261211")
+        db.commit()
+        migrated = self.database()
+        self.assertEqual(migrated.execute("PRAGMA user_version").fetchone(), (20261212,))
+        self.assertEqual(
+            migrated.execute("SELECT translation_pending FROM progress_cards WHERE ticket='legacy'").fetchone(), (1,)
+        )
+        migrated.execute(
+            "INSERT INTO progress_cards(ticket,mode,actions_text,translation_pending) VALUES (?,?,?,?)",
+            ("ticket-example", "card", "Reviewed the draft", 1),
+        )
+        migrated.commit()
+        reopened = self.database()
+        self.assertEqual(
+            reopened.execute(
+                "SELECT actions_text,translation_pending FROM progress_cards WHERE ticket='ticket-example'"
+            ).fetchone(),
+            ("Reviewed the draft", 1),
+        )
 
     def test_concurrent_first_open_preserves_schema_and_all_transactions(self):
         start = threading.Barrier(8)

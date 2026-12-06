@@ -4,7 +4,9 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,7 +38,22 @@ INIT_PROMPT = f"手工启动只建立空窗口，仅回复「{READY_REPLY}」。
 ACCEPTED_INIT_PROMPTS = (INIT_PROMPT, LEGACY_INIT_PROMPT)
 HOT_CHAT_WINDOW_MS = 30 * 60 * 1000
 QUICK_LAUNCH_LEASE_SECONDS = 180
+COMPACT_TOKEN_THRESHOLD = 180_000
+COMPACT_WINDOW_RATIO = 0.70
+COMPACT_COOLDOWN_SECONDS = 300.0
+COMPACT_WAIT_TIMEOUT_SECONDS = 45.0
+COMPACT_POLL_INTERVAL_SECONDS = 1.0
+COMPACT_START_GRACE_SECONDS = 5.0
+COMPACT_HISTORY_TIMEOUT_SECONDS = 4.0
 _memory_launch_lock = threading.RLock()
+_compact_lock = threading.Lock()
+_compact_memory = {}
+
+
+def _compact_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS session_compactions(
+        session TEXT PRIMARY KEY, last_turn_id TEXT, post_turn_id TEXT,
+        compacted_at REAL NOT NULL, outcome TEXT NOT NULL)""")
 
 
 def schema(db):
@@ -50,6 +67,7 @@ def schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS private_tickets(ticket TEXT PRIMARY KEY)")
     db.execute("""CREATE TABLE IF NOT EXISTS resume_pins(
         chat TEXT PRIMARY KEY, marker TEXT NOT NULL, pinned_at INTEGER NOT NULL)""")
+    _compact_schema(db)
 
 
 def mark_private(db, ticket, *, scope="session"):
@@ -914,7 +932,8 @@ def ensure_options(session, migrate_effort=False):
     options = orca_runtime.call("agentSession.options", {"sessionId": session})
     current = options["current"]
     if current.get("model") != QUICK_MODEL:
-        return
+        return None
+    history = None
     if migrate_effort and inherits_effort(current):
         history = orca_runtime.call(
             "agentSession.history",
@@ -928,9 +947,580 @@ def ensure_options(session, migrate_effort=False):
             raise RuntimeError("Waiting for the Antigravity chat to be idle before updating its inherited effort")
         current = orca_runtime.call("agentSession.options", {"sessionId": session})["current"]
         if current.get("model") != QUICK_MODEL:
-            return
+            return history
         if inherits_effort(current):
             orca_runtime.set_option(session, "effort", QUICK_EFFORT, fence=history["fence"])
+    return history
+
+
+def _compact_env_enabled():
+    return os.environ.get("PIKA_AUTO_COMPACT", "").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _env_int(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+        return value if math.isfinite(value) else default
+    except ValueError:
+        return default
+
+
+def _num(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+        return int(value)
+    return None
+
+
+def _turn_identity(page):
+    if not isinstance(page, dict):
+        return (None, None)
+    latest = page.get("latestTurn") or {}
+    if not isinstance(latest, dict):
+        return (None, None)
+    turn = latest.get("turn") or {}
+    if not isinstance(turn, dict):
+        turn = {}
+    return (latest.get("itemId"), turn.get("turnId") or latest.get("turnId"))
+
+
+def _turn_key(page):
+    item_id, turn_id = _turn_identity(page)
+    if item_id or turn_id:
+        return f"{item_id or ''}/{turn_id or ''}"
+    return ""
+
+
+def _item_visible_text(body):
+    if not isinstance(body, dict):
+        return ""
+    if body.get("visibility") not in (None, "public", "visible") or body.get("hidden") is True:
+        return ""
+    parts = []
+    for block in body.get("blocks") or ():
+        if not isinstance(block, dict):
+            continue
+        block_type, kind = block.get("type"), block.get("kind")
+        if (
+            block_type in (None, "text")
+            and kind in (None, "text")
+            and block.get("visibility") in (None, "public", "visible")
+            and block.get("hidden") is not True
+            and isinstance(block.get("text"), str)
+        ):
+            parts.append(block["text"])
+    return "".join(parts).strip()
+
+
+def _is_idle_page(page):
+    if not isinstance(page, dict):
+        return False
+    turn = (page.get("latestTurn") or {}).get("turn") or {}
+    if not isinstance(turn, dict):
+        turn = {}
+    return (
+        page.get("working") is False
+        and not page.get("queuedMessages")
+        and not page.get("actionablePromptIds")
+        and turn.get("state") != "running"
+    )
+
+
+def is_compact_turn(page):
+    """Return True when the latest turn in history is a /compact invocation or compaction item."""
+    if not isinstance(page, dict):
+        return False
+    latest = page.get("latestTurn") or {}
+    if not isinstance(latest, dict):
+        return False
+    turn = latest.get("turn") or {}
+    if not isinstance(turn, dict):
+        turn = {}
+    turn_item_id = latest.get("itemId")
+    user_item_id = turn.get("userItemId")
+    for item in page.get("items") or ():
+        if not isinstance(item, dict):
+            continue
+        body = item.get("body") or {}
+        if not isinstance(body, dict):
+            continue
+        if user_item_id and item.get("itemId") == user_item_id:
+            text = _item_visible_text(body).strip().lower()
+            if text == "/compact" or text.startswith("/compact "):
+                return True
+        if turn_item_id and (item.get("turnScope") or {}).get("turnItemId") == turn_item_id:
+            if body.get("kind") in ("compact", "compaction"):
+                return True
+    return False
+
+
+def compact_turn_succeeded(page):
+    if not is_compact_turn(page):
+        return False
+    latest = page.get("latestTurn") or {}
+    turn = latest.get("turn") or {}
+    state = str(turn.get("state") or "").strip().lower()
+    success = {"completed", "succeeded", "success"}
+    if (state and state not in success) or turn.get("error") or latest.get("error"):
+        return False
+    outcome = turn.get("outcome") or latest.get("outcome")
+    if isinstance(outcome, dict):
+        outcome = outcome.get("status") or outcome.get("kind")
+    return str(outcome).strip().lower() in success if outcome else state in success
+
+
+def extract_context_usage(page):
+    """Extract normalized token counts from agentSession.history page."""
+    if not isinstance(page, dict):
+        return {"used_tokens": None, "window_tokens": None, "output_tokens": None, "turn_key": ""}
+    latest = page.get("latestTurn") or {}
+    if not isinstance(latest, dict):
+        latest = {}
+    turn = latest.get("turn") or {}
+    if not isinstance(turn, dict):
+        turn = {}
+    cu = turn.get("contextUsage") or latest.get("contextUsage") or {}
+    if not isinstance(cu, dict):
+        cu = {}
+    used = cu.get("used") or {}
+    if not isinstance(used, dict):
+        used = {}
+    window = cu.get("window") or {}
+    if not isinstance(window, dict):
+        window = {}
+
+    used_tokens = None
+    output_tokens = None
+    usage = used.get("usage")
+    if used.get("kind") == "report" and _num(used.get("usedTokens")) is not None:
+        used_tokens = _num(used.get("usedTokens"))
+    elif isinstance(usage, dict):
+        input_parts = [_num(usage.get(k)) for k in ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")]
+        if any(value is not None for value in input_parts):
+            used_tokens = sum(value or 0 for value in input_parts)
+        output_tokens = _num(usage.get("outputTokens"))
+    if used_tokens is None:
+        used_tokens = _num(used.get("usedTokens"))
+    if output_tokens is None:
+        if isinstance(usage, dict):
+            output_tokens = _num(usage.get("outputTokens"))
+        if output_tokens is None:
+            turn_usage = turn.get("usage") or latest.get("usage")
+            if isinstance(turn_usage, dict):
+                output_tokens = _num(turn_usage.get("outputTokens"))
+
+    window_tokens = _num(window.get("tokens"))
+    if window_tokens is None:
+        window_tokens = _num(used.get("windowTokens"))
+
+    return {
+        "used_tokens": used_tokens,
+        "window_tokens": window_tokens,
+        "output_tokens": output_tokens,
+        "turn_key": _turn_key(page),
+    }
+
+
+def needs_compaction(usage, *, token_threshold=None, window_ratio=None):
+    """Return True when usage exceeds the absolute token threshold or window ratio."""
+    if not isinstance(usage, dict):
+        return False
+    used_tokens = usage.get("used_tokens")
+    if used_tokens is None:
+        return False
+    threshold = (
+        _env_int("PIKA_COMPACT_TOKEN_THRESHOLD", COMPACT_TOKEN_THRESHOLD)
+        if token_threshold is None
+        else int(token_threshold)
+    )
+    ratio = (
+        _env_float("PIKA_COMPACT_WINDOW_RATIO", COMPACT_WINDOW_RATIO) if window_ratio is None else float(window_ratio)
+    )
+    if threshold > 0 and used_tokens >= threshold:
+        return True
+    window_tokens = usage.get("window_tokens")
+    if window_tokens and window_tokens > 0 and ratio > 0 and used_tokens >= int(window_tokens * ratio):
+        return True
+    return False
+
+
+def _compact_db_key(db):
+    if db is None:
+        return None
+    try:
+        row = db.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return f"err:{id(db)}"
+    path = row[2] if row else ""
+    return str(Path(path).resolve()) if path else None
+
+
+def _is_memory_db(db):
+    if db is None:
+        return False
+    try:
+        row = db.execute("PRAGMA database_list").fetchone()
+        return bool(row and not row[2])
+    except sqlite3.Error:
+        return False
+
+
+def _read_compact_state(db, session):
+    row = None
+    if db is not None:
+        try:
+            if _has_table(db, "session_compactions"):
+                fetched = db.execute(
+                    "SELECT last_turn_id,post_turn_id,compacted_at,outcome FROM session_compactions WHERE session=?",
+                    (session,),
+                ).fetchone()
+                if fetched:
+                    row = {
+                        "last_turn_id": fetched[0],
+                        "post_turn_id": fetched[1],
+                        "compacted_at": float(fetched[2]),
+                        "outcome": fetched[3],
+                    }
+        except sqlite3.Error:
+            row = None
+    mem = None
+    if not _is_memory_db(db):
+        key = (_compact_db_key(db), session)
+        with _compact_lock:
+            cached = _compact_memory.get(key)
+            if cached is not None:
+                mem = dict(cached)
+    if row and mem:
+        return row if row["compacted_at"] >= mem["compacted_at"] else mem
+    return row or mem
+
+
+def _write_compact_state(db, session, *, last_turn_id, post_turn_id, compacted_at, outcome):
+    state = {
+        "last_turn_id": last_turn_id or None,
+        "post_turn_id": post_turn_id or None,
+        "compacted_at": float(compacted_at),
+        "outcome": outcome,
+    }
+    if not _is_memory_db(db):
+        key = (_compact_db_key(db), session)
+        with _compact_lock:
+            _compact_memory[key] = dict(state)
+            if len(_compact_memory) > 256:
+                del _compact_memory[next(iter(_compact_memory))]
+    if db is not None:
+        try:
+            with db:
+                _compact_schema(db)
+                db.execute(
+                    """INSERT INTO session_compactions(session,last_turn_id,post_turn_id,compacted_at,outcome)
+                    VALUES (?,?,?,?,?)
+                    ON CONFLICT(session) DO UPDATE SET
+                        last_turn_id=excluded.last_turn_id,
+                        post_turn_id=excluded.post_turn_id,
+                        compacted_at=excluded.compacted_at,
+                        outcome=excluded.outcome""",
+                    (session, state["last_turn_id"], state["post_turn_id"], state["compacted_at"], outcome),
+                )
+        except sqlite3.Error:
+            pass
+
+
+def _read_history_page(session, *, timeout=COMPACT_HISTORY_TIMEOUT_SECONDS):
+    reply = orca_runtime.call(
+        "agentSession.history",
+        {
+            "sessionId": session,
+            "direction": "tail",
+            "limit": 5,
+        },
+        timeout=timeout,
+    )
+    page = reply.get("page") if isinstance(reply, dict) else None
+    return page if isinstance(page, dict) else None
+
+
+def _call_history_reader(reader, session, timeout):
+    if reader is _read_history_page:
+        return reader(session, timeout=timeout)
+    try:
+        params = inspect.signature(reader).parameters
+        if "timeout" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return reader(session, timeout=timeout)
+    except (ValueError, TypeError):
+        pass
+    return reader(session)
+
+
+def _log_compact(outcome, **fields):
+    print(
+        "Feishu auto-compact",
+        json.dumps({"outcome": outcome, **fields}, ensure_ascii=False),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def compact_session(
+    session,
+    *,
+    db=None,
+    before_page=None,
+    wait_timeout=None,
+    poll_interval=None,
+    cooldown_seconds=None,
+    force=False,
+    expected_turn=None,
+    read_history=None,
+    send_fn=None,
+):
+    """Send /compact to an idle session and wait briefly for compaction to settle without raising."""
+    reader = read_history or _read_history_page
+    sender = send_fn or send
+    resolved_wait = (
+        _env_float("PIKA_COMPACT_WAIT_TIMEOUT_SECONDS", COMPACT_WAIT_TIMEOUT_SECONDS)
+        if wait_timeout is None
+        else float(wait_timeout)
+    )
+    if db is not None and getattr(db, "deadline", None) is not None:
+        resolved_wait = min(resolved_wait, max(0.0, db.deadline - time.monotonic() - 2.0))
+    resolved_poll = COMPACT_POLL_INTERVAL_SECONDS if poll_interval is None else max(0.0, float(poll_interval))
+    resolved_cooldown = (
+        _env_float("PIKA_COMPACT_COOLDOWN_SECONDS", COMPACT_COOLDOWN_SECONDS)
+        if cooldown_seconds is None
+        else float(cooldown_seconds)
+    )
+
+    if before_page is None:
+        try:
+            before_page = _call_history_reader(reader, session, COMPACT_HISTORY_TIMEOUT_SECONDS)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            _log_compact("skipped", session=session, reason="history_unavailable", error=type(exc).__name__)
+            return {"action": "skipped", "reason": "history_unavailable"}
+    if not isinstance(before_page, dict):
+        return {"action": "skipped", "reason": "history_unavailable"}
+    before_identity = _turn_identity(before_page)
+    if expected_turn is not None and before_identity != tuple(expected_turn):
+        return {"action": "skipped", "reason": "turn_changed"}
+    if not _is_idle_page(before_page):
+        return {"action": "skipped", "reason": "busy"}
+    if is_compact_turn(before_page):
+        return {"action": "skipped", "reason": "already_compacted_turn"}
+
+    before_usage = extract_context_usage(before_page)
+    before_turn_key = before_usage["turn_key"]
+    now = time.time()
+
+    if not force:
+        prev = _read_compact_state(db, session)
+        if prev:
+            if before_turn_key and before_turn_key in (prev.get("last_turn_id"), prev.get("post_turn_id")):
+                return {"action": "skipped", "reason": "same_turn_guard", "used_tokens": before_usage["used_tokens"]}
+            if resolved_cooldown > 0 and (now - prev.get("compacted_at", 0.0)) < resolved_cooldown:
+                return {"action": "skipped", "reason": "cooldown", "used_tokens": before_usage["used_tokens"]}
+
+    _write_compact_state(
+        db, session, last_turn_id=before_turn_key, post_turn_id=None, compacted_at=now, outcome="started"
+    )
+    try:
+        sender(session, "/compact")
+    except (CliFailure, OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        _write_compact_state(
+            db, session, last_turn_id=before_turn_key, post_turn_id=None, compacted_at=time.time(), outcome="error"
+        )
+        _log_compact("send_error", session=session, error=type(exc).__name__, used_tokens=before_usage["used_tokens"])
+        return {
+            "action": "failed",
+            "reason": "send_error",
+            "error": type(exc).__name__,
+            "used_tokens_before": before_usage["used_tokens"],
+        }
+
+    started = time.monotonic()
+    deadline = started + max(0.0, resolved_wait)
+    grace = min(COMPACT_START_GRACE_SECONDS, max(0.0, resolved_wait))
+    saw_activity = False
+    unchanged_idle_polls = 0
+    last_after_usage = before_usage
+
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if resolved_poll > 0 and remaining > 0:
+            time.sleep(min(resolved_poll, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            page = _call_history_reader(reader, session, min(COMPACT_HISTORY_TIMEOUT_SECONDS, max(0.2, remaining)))
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+            continue
+        if not isinstance(page, dict):
+            continue
+        if not _is_idle_page(page):
+            saw_activity = True
+            unchanged_idle_polls = 0
+            continue
+        after_usage = extract_context_usage(page)
+        last_after_usage = after_usage
+        after_identity = _turn_identity(page)
+        compact_turn = is_compact_turn(page)
+        tokens_reduced = (
+            after_identity == before_identity
+            and before_usage["used_tokens"] is not None
+            and after_usage["used_tokens"] is not None
+            and after_usage["used_tokens"] < before_usage["used_tokens"]
+        )
+        if after_identity != before_identity or compact_turn or tokens_reduced:
+            confirmed = compact_turn_succeeded(page) if compact_turn else tokens_reduced
+            outcome = "compacted" if confirmed else "settled"
+            _write_compact_state(
+                db,
+                session,
+                last_turn_id=before_turn_key,
+                post_turn_id=after_usage["turn_key"],
+                compacted_at=time.time(),
+                outcome=outcome,
+            )
+            _log_compact(
+                outcome,
+                session=session,
+                before=before_usage["used_tokens"],
+                after=after_usage["used_tokens"],
+                window=after_usage["window_tokens"],
+            )
+            return {
+                "action": outcome,
+                "used_tokens_before": before_usage["used_tokens"],
+                "used_tokens_after": after_usage["used_tokens"],
+                "window_tokens": after_usage["window_tokens"],
+                "turn_key": after_usage["turn_key"],
+            }
+        unchanged_idle_polls += 1
+        if saw_activity or time.monotonic() >= started + grace or (resolved_poll <= 0 and unchanged_idle_polls >= 5):
+            outcome = "settled"
+            _write_compact_state(
+                db,
+                session,
+                last_turn_id=before_turn_key,
+                post_turn_id=after_usage["turn_key"],
+                compacted_at=time.time(),
+                outcome=outcome,
+            )
+            _log_compact(
+                outcome,
+                session=session,
+                before=before_usage["used_tokens"],
+                after=after_usage["used_tokens"],
+                window=after_usage["window_tokens"],
+            )
+            return {
+                "action": outcome,
+                "used_tokens_before": before_usage["used_tokens"],
+                "used_tokens_after": after_usage["used_tokens"],
+                "window_tokens": after_usage["window_tokens"],
+                "turn_key": after_usage["turn_key"],
+            }
+
+    _write_compact_state(
+        db,
+        session,
+        last_turn_id=before_turn_key,
+        post_turn_id=last_after_usage["turn_key"],
+        compacted_at=time.time(),
+        outcome="timeout",
+    )
+    _log_compact(
+        "timeout",
+        session=session,
+        before=before_usage["used_tokens"],
+        after=last_after_usage["used_tokens"],
+        window=before_usage["window_tokens"],
+    )
+    return {
+        "action": "timeout",
+        "reason": "wait_timeout",
+        "used_tokens_before": before_usage["used_tokens"],
+        "used_tokens_after": last_after_usage["used_tokens"],
+        "window_tokens": before_usage["window_tokens"],
+    }
+
+
+def maybe_compact_session(
+    session,
+    *,
+    db=None,
+    history=None,
+    token_threshold=None,
+    window_ratio=None,
+    cooldown_seconds=None,
+    wait_timeout=None,
+    poll_interval=None,
+    read_history=None,
+    send_fn=None,
+):
+    """Inspect a reused session's contextUsage and run /compact when idle and over high watermark."""
+    if not _compact_env_enabled():
+        return {"action": "skipped", "reason": "disabled"}
+    reader = read_history or _read_history_page
+    page = history if isinstance(history, dict) else None
+    if page is None:
+        try:
+            page = _call_history_reader(reader, session, COMPACT_HISTORY_TIMEOUT_SECONDS)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            _log_compact("skipped", session=session, reason="history_unavailable", error=type(exc).__name__)
+            return {"action": "skipped", "reason": "history_unavailable"}
+    if not isinstance(page, dict):
+        return {"action": "skipped", "reason": "history_unavailable"}
+    if not _is_idle_page(page):
+        return {"action": "skipped", "reason": "busy"}
+    # If prefetched history came from limit=1 without userItemId, refresh with limit=5 so /compact turn is visible.
+    user_item_id = ((page.get("latestTurn") or {}).get("turn") or {}).get("userItemId")
+    if (
+        user_item_id
+        and page.get("hasOlder") is True
+        and not any(isinstance(it, dict) and it.get("itemId") == user_item_id for it in page.get("items") or ())
+    ):
+        try:
+            refreshed = _call_history_reader(reader, session, COMPACT_HISTORY_TIMEOUT_SECONDS)
+            if isinstance(refreshed, dict):
+                page = refreshed
+                if not _is_idle_page(page):
+                    return {"action": "skipped", "reason": "busy"}
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    if is_compact_turn(page):
+        return {"action": "skipped", "reason": "already_compacted_turn"}
+    usage = extract_context_usage(page)
+    if not needs_compaction(usage, token_threshold=token_threshold, window_ratio=window_ratio):
+        return {
+            "action": "skipped",
+            "reason": "below_threshold",
+            "used_tokens": usage["used_tokens"],
+            "window_tokens": usage["window_tokens"],
+        }
+    return compact_session(
+        session,
+        db=db,
+        before_page=page,
+        wait_timeout=wait_timeout,
+        poll_interval=poll_interval,
+        cooldown_seconds=cooldown_seconds,
+        force=False,
+        read_history=reader,
+        send_fn=send_fn,
+    )
 
 
 def send(session, text, retry=None, now=False):

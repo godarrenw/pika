@@ -550,30 +550,37 @@ def queue_progress_retry(bridge, db, event, value, origin, *, version=None):
     )
     if origin["chat_type"] == "group":
         incoming["root_id"] = origin.get("root_id") or origin.get("_verified_topic") or original_mid
-    if not db.execute("SELECT 1 FROM progress_retry_pickers WHERE mid=? AND selected IS NULL", (picker,)).fetchone():
-        return False
-    if not bridge.stop_before_retry(db, value["ticket"]):
+    parent = value["ticket"]
+    with bridge.ticket_guard(db, parent):
+        if not db.execute(
+            "SELECT 1 FROM progress_retry_pickers WHERE mid=? AND selected IS NULL", (picker,)
+        ).fetchone():
+            return False
+        stopped = bridge.stop_before_retry(db, parent)
+        if stopped:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if version is not None and not (
+                    _operation_current(db, parent, version) and bridge.progress_picker_target(db, event, value)
+                ):
+                    return False
+                if not db.execute(
+                    "UPDATE progress_retry_pickers SET selected=? WHERE mid=? AND selected IS NULL", (ticket, picker)
+                ).rowcount:
+                    return False
+                bridge.progress_monitor.invalidate_recovery(bridge, db, parent)
+                db.execute(
+                    "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
+                    (ticket, mid, json.dumps(incoming, ensure_ascii=False)),
+                )
+                bridge.conversation.register(db, ticket, incoming, bridge.OWNER_SCOPE)
+    if not stopped:
         bridge.notice(
             dict(origin, message_id=picker, _progress_reply_to=picker),
             bridge.RETRY_STOP_UNCONFIRMED,
             "progress-retry-unconfirmed",
         )
         return False
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        if version is not None and not (
-            _operation_current(db, value["ticket"], version) and bridge.progress_picker_target(db, event, value)
-        ):
-            return False
-        if not db.execute(
-            "UPDATE progress_retry_pickers SET selected=? WHERE mid=? AND selected IS NULL", (ticket, picker)
-        ).rowcount:
-            return False
-        db.execute(
-            "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
-            (ticket, mid, json.dumps(incoming, ensure_ascii=False)),
-        )
-        bridge.conversation.register(db, ticket, incoming, bridge.OWNER_SCOPE)
     bridge.replace_control_card(
         picker, bridge.control_cards.build_control_result_card("已提交重试 · " + model["label"], back=False)
     )
@@ -780,7 +787,19 @@ def _apply_progress(bridge, db, event, value, version):
     else:
         if action != "refresh":
             detail = bridge.fastpath.handle_instant_action(db, dict(event, action_value=value)) or detail
-        displayed = bridge.progress_live_display(detail, plan, milestone, translated if action == "refresh" else None)
+        saved_actions = None
+        if action != "refresh" and translated:
+            try:
+                saved_actions = json.loads(translated).get("actions_text")
+            except (TypeError, ValueError):
+                saved_actions = None
+        displayed = bridge.progress_live_display(
+            detail,
+            plan,
+            milestone,
+            translated if action == "refresh" else None,
+            actions_text=saved_actions,
+        )
         context = bridge.progress_context(db, ticket, origin)
         if not (_operation_current(db, ticket, version) and bridge.progress_target(db, event, value) == target):
             return False

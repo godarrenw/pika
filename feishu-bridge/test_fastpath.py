@@ -796,14 +796,25 @@ class FastPathTest(DatabaseTest):
         rpc.assert_called_once()
         self.assertLess(time.monotonic() - started, 1)
 
-    def test_sqlite_lock_returns_promptly(self):
+    def test_sqlite_lock_returns_unavailable_with_bounded_wait(self):
         self.claim()
+        original_timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        statements = []
+        self.db.set_trace_callback(statements.append)
         with self.connect() as other:
             other.execute("BEGIN IMMEDIATE")
-            started = time.monotonic()
             self.assertIn("暂不可用", self.handle(self.action("pause")))
-            self.assertLess(time.monotonic() - started, 1)
             other.rollback()
+        self.assertEqual(
+            statements,
+            [
+                "PRAGMA busy_timeout",
+                "PRAGMA busy_timeout=500",
+                "BEGIN IMMEDIATE",
+                f"PRAGMA busy_timeout={original_timeout}",
+            ],
+        )
+        self.assertEqual(self.db.execute("PRAGMA busy_timeout").fetchone(), (original_timeout,))
 
 
 if __name__ == "__main__":

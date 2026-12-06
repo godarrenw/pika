@@ -17,9 +17,9 @@ import tempfile
 from xml.parsers.expat import ExpatError
 
 if __package__:
-    from .pika_deploy_config import ConfigError, deployment_environment, read_toml
+    from .pika_deploy_config import ConfigError, deployment_environment, read_toml, runtime_config_path
 else:
-    from pika_deploy_config import ConfigError, deployment_environment, read_toml
+    from pika_deploy_config import ConfigError, deployment_environment, read_toml, runtime_config_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,6 +111,8 @@ class Deployment:
         return {
             **self.runtime_env,
             "PIKA_HOME": str(self.root),
+            # The plist already carries the environment selected at install time.
+            "PIKA_CONFIG": "",
             "PIKA_LAUNCHAGENTS_DIR": str(self.launchagents_dir),
             "PATH": os.pathsep.join(self.path),
             "NO_PROXY": NO_PROXY,
@@ -132,15 +134,15 @@ def add_deployment_args(parser):
     parser.add_argument("--launchagents-dir", help="Plist directory (default: ~/Library/LaunchAgents)")
 
 
-def load_deployment(args):
+def load_deployment(args, *, use_runtime_config=False):
     root = absolute_path(args.root, Path.cwd()).resolve()
     for agent in AGENTS.values():
         if not (root / agent.script).is_file():
             raise ConfigError(f"Pika entry point missing: {root / agent.script}")
-    config = args.config or root / "deploy/pika.toml"
+    config = args.config or (runtime_config_path(root) if use_runtime_config else root / "deploy/pika.toml")
     settings = {}
     runtime_env = {}
-    if args.config is not None or config.exists():
+    if config is not None and (args.config is not None or config.exists()):
         try:
             document = read_toml(config.expanduser())
         except (OSError, ValueError, RuntimeError) as exc:

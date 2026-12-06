@@ -1,5 +1,6 @@
 """Read local Orca progress and format display labels and sanitized plans."""
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 from html import escape
 import json
@@ -155,7 +156,31 @@ _DONE_WORKERS = {
     "cancelled",
     "canceled",
     "released",
+    "timed_out",
+    "timeout",
+    "dead",
+    "terminated",
 }
+_ACTIVE_WORKER_STATES = frozenset(
+    {
+        "working",
+        "ready",
+        "running",
+        "dispatched",
+        "in_progress",
+        "in-progress",
+        "inprogress",
+        "pending",
+        "starting",
+        "queued",
+        "active",
+        "live",
+    }
+)
+_DEAD_LIVENESS = frozenset({"dead", "lost", "stopped", "exited", "terminated", "offline"})
+_CALL_TIMING = OrderedDict()
+_CALL_TIMING_LOCK = threading.Lock()
+_MAX_CALL_TIMING = 512
 _ORCA = "/Applications/Orca.app/Contents/Resources/bin/orca"
 _READ_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 _MAX_LOOKUP_SECONDS = 1.5
@@ -357,7 +382,98 @@ def _valid_model_text(text):
     )
 
 
-def mask_sensitive(text):
+_BASENAME_SECRET = re.compile(
+    r"(?:^|[._-])(?:secret|password|passwd|credential|apikey|api[_-]?key|token|"
+    r"private[_-]?key|cookie|jwt)(?:$|[._-])",
+    re.I,
+)
+_SECRET_BASENAME_EXT = frozenset({".key", ".pem", ".crt", ".p12", ".pfx", ".secret", ".env"})
+_SETUP_COMMANDS = frozenset({"cd", "export", "unset", "set", "source", ".", "true"})
+_SAFE_DETAILED_CLI = frozenset(
+    {
+        "rg",
+        "grep",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "sed",
+        "awk",
+        "launchctl",
+        "npm",
+        "pnpm",
+        "bun",
+        "uv",
+        "pip",
+        "pip3",
+        "cargo",
+        "go",
+        "make",
+        "docker",
+        "swift",
+        "find",
+        "wc",
+        "sort",
+        "uniq",
+        "stat",
+        "file",
+        "which",
+        "pgrep",
+        "pkill",
+    }
+)
+_DETAILED_ACTION_PREFIXES = ("▶ 正在", "正在", "最近动作：已", "✓ 已", "✗ 未完成")
+
+
+def _is_safe_detailed_text(text):
+    if not isinstance(text, str) or not text or len(text) > 120:
+        return False
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", text):
+        return False
+    if (_PATH_ROOT and re.search(_PATH_ROOT, text)) or _PLAN_PATH.search(text):
+        return False
+    if _PLAN_SECRET.search(text) or _PLAN_OPAQUE.search(text) or _MILESTONE_UNSAFE.search(text):
+        return False
+    return True
+
+
+def _is_safe_detailed_action(text):
+    return (
+        isinstance(text, str)
+        and len(text) <= 80
+        and text.startswith(_DETAILED_ACTION_PREFIXES)
+        and _is_safe_detailed_text(text)
+    )
+
+
+def _safe_basename(path_str):
+    if not isinstance(path_str, str):
+        return ""
+    cleaned = path_str.strip().strip("\"'`“”‘’")
+    if cleaned.startswith("file://"):
+        cleaned = cleaned[len("file://") :]
+    cleaned = cleaned.rstrip("/\\")
+    if not cleaned:
+        return ""
+    name = PurePath(cleaned).name
+    if not name or name in (".", ".."):
+        return ""
+    lower = name.lower()
+    if lower == ".env" or lower.startswith(".env.") or PurePath(lower).suffix in _SECRET_BASENAME_EXT:
+        return ""
+    if _BASENAME_SECRET.search(name) or _PLAN_SECRET.search(name) or _PLAN_OPAQUE.search(name):
+        return ""
+    if re.search(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", name):
+        return ""
+    name = re.sub(r"[`*{}\[\]()<>|\\~#$]", "", name).strip()
+    if not name or name in (".", ".."):
+        return ""
+    if len(name) > 40:
+        name = name[:39].rstrip() + "…"
+    return name
+
+
+def mask_sensitive(text, *, detailed=False):
     """Allow only public status phrases. Raw commands, paths and secrets are opaque."""
     if not text:
         return ""
@@ -367,6 +483,7 @@ def mask_sensitive(text):
         if (
             _valid_model_text(part)
             or part in _ACTION_TEXTS
+            or (detailed and _is_safe_detailed_action(part))
             or part in _QUIET_TEXTS
             or _TIME.fullmatch(part.removeprefix("最近更新 "))
         ):
@@ -376,12 +493,15 @@ def mask_sensitive(text):
     return " · ".join(clean)
 
 
-def format_live_detail(model_text, steps, *, checked_str, quiet_text):
+def format_live_detail(model_text, steps, *, checked_str, quiet_text, detailed=False):
     """Render the check time, model and newest action or quiet message."""
     candidates = (steps,) if isinstance(steps, str) else steps or ()
     latest = next((step for step in reversed(candidates) if step and step.strip()), "")
     latest = next((part.strip() for part in reversed(_STEP_SEPARATOR.split(latest)) if part.strip()), "")
-    action = latest if latest in _ACTION_TEXTS else _HIDDEN if latest else ""
+    if latest in _ACTION_TEXTS or (detailed and _is_safe_detailed_action(latest)):
+        action = latest
+    else:
+        action = _HIDDEN if latest else ""
     model = model_text or ""
     if model and not _valid_model_text(model):
         model = _HIDDEN
@@ -423,11 +543,42 @@ def _terminal_status_of(*records):
             states.extend(record.get(key) for key in ("status", "state"))
         elif isinstance(record, str):
             states.append(record)
-    terminal = [state for state in states if isinstance(state, str) and state in _DONE_WORKERS | _COMPLETE | _FAILED]
+    terminal = [
+        normalized
+        for state in states
+        if isinstance(state, str) and (normalized := state.strip().lower()) in _DONE_WORKERS | _COMPLETE | _FAILED
+    ]
     return next(
         (state for state in terminal if state in {"completed", "succeeded"}),
         next((state for state in terminal if state != "released"), terminal[0] if terminal else ""),
     )
+
+
+def _liveness_verdicts(*records):
+    verdicts = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        liveness = record.get("liveness")
+        if isinstance(liveness, dict):
+            for key in ("verdict", "state", "status"):
+                val = liveness.get(key)
+                if isinstance(val, str) and val.strip():
+                    verdicts.append(val.strip().lower())
+        elif isinstance(liveness, str) and liveness.strip():
+            verdicts.append(liveness.strip().lower())
+    return verdicts
+
+
+def _has_active_worker_state(*records):
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for key in ("status", "state", "outcome", "activity"):
+            val = record.get(key)
+            if isinstance(val, str) and val.strip().lower() in _ACTIVE_WORKER_STATES:
+                return True
+    return any(verdict in _ACTIVE_WORKER_STATES for verdict in _liveness_verdicts(*records))
 
 
 def _parse_timestamp_seconds(value):
@@ -520,6 +671,15 @@ def _inspect_dispatch(dispatch_id, deadline):
             stage.get("dispatch"),
             stage.get("worker"),
         )
+        if not terminal_state:
+            terminal_state = next(
+                (
+                    verdict
+                    for verdict in _liveness_verdicts(result, projection, observation, dispatch, worker_info)
+                    if verdict in _DEAD_LIVENESS
+                ),
+                "",
+            )
         effects = worker_info.get("effects")
         effect_records = [item for item in effects if isinstance(item, dict)] if isinstance(effects, list) else []
         records = (*hints, *effect_records)
@@ -544,16 +704,36 @@ def _inspect_dispatch(dispatch_id, deadline):
                 session = matches.pop() if len(matches) == 1 else ""
             except _READ_ERRORS:
                 pass
+        is_active = not terminal_state and (
+            _has_active_worker_state(result, dispatch, worker_info, observation, projection, stage) or bool(session)
+        )
         return {
             "dispatch_id": dispatch_id,
             "session": session,
             "terminal_state": terminal_state,
+            "is_active": is_active,
             "run_id": dispatch.get("runId") or projection.get("runId"),
             "task_id": dispatch.get("taskId") or dispatch.get("task_id") or projection.get("taskId"),
             "launch_options": _launch_options(worker_info, projection),
             "progress_note": dispatch.get("progressNote"),
         }
     return {}
+
+
+def is_worker_active(worker, *, timeout=1.5):
+    """Return None if a bound dispatch worker's activity could not be verified."""
+    if not isinstance(worker, str) or not worker.startswith("dispatch:"):
+        return False
+    match = _DISPATCH_ID.fullmatch(worker)
+    if not match:
+        return None
+    try:
+        info = _inspect_dispatch(match[1], time.monotonic() + timeout)
+    except _READ_ERRORS:
+        return None
+    if info.get("terminal_state"):
+        return False
+    return True if info.get("is_active") else None
 
 
 def _worker_session(worker, deadline):
@@ -679,7 +859,9 @@ def _ticket_turn_ids(items, latest, ticket):
     return turn_ids
 
 
-def _command_label(command):
+def _command_label(command, *, detailed=False):
+    if detailed:
+        return _detailed_command_label(command)
     if isinstance(command, str):
         try:
             command = shlex.split(command)
@@ -699,15 +881,61 @@ def _command_label(command):
     return _COMMAND_LABELS.get(program, "运行命令")
 
 
+def _detailed_command_label(command):
+    commands = list(_ordered_commands(command))
+    if not commands:
+        return _command_label(command, detailed=False)
+    selected = None
+    for index, parts in enumerate(commands):
+        prog = PurePath(parts[0]).name
+        if prog in _SETUP_COMMANDS or (prog == "echo" and index + 1 < len(commands)):
+            continue
+        selected = parts
+        break
+    if not selected:
+        selected = commands[-1]
+    program = PurePath(selected[0]).name
+    args = selected[1:]
+    if _PYTHON.fullmatch(program):
+        args = iter(args)
+        flag = next((arg for arg in args if arg not in ("-B", "-I", "-O", "-OO", "-u", "-E", "-s", "-S", "-q")), "")
+        if flag == "-m":
+            module = next(args, "")
+            if module in ("pytest", "unittest"):
+                return f"运行 {module}"
+        return "运行 python 脚本"
+    if program in ("pytest", "py.test"):
+        return "运行 pytest"
+    if program == "git" and args and args[0] in ("status", "diff", "log", "show", "add", "commit"):
+        return f"运行 git {args[0]}"
+    if program in _SAFE_DETAILED_CLI or program in ("curl", "wget"):
+        return f"运行 {program}"
+    return _command_label(selected, detailed=False)
+
+
 def _tool_name(body):
     name = body.get("name")
     # Only recognize explicit tool namespaces. MCP names may contain arbitrary text.
     return name.lower().removeprefix("functions.").removeprefix("functions__") if isinstance(name, str) else ""
 
 
-def _action_label(body):
+_FILE_ACTION_VERBS = {
+    "读取文件": "读取",
+    "写入文件": "写入",
+    "编辑文件": "编辑",
+    "读取图片": "读取",
+    "修改代码": "修改",
+}
+_PATCH_FILE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _action_label(body, *, detailed=False):
     label = TOOL_LABELS.get(_tool_name(body), "调用工具")
-    if label != "运行命令" and label not in _FILE_LABELS:
+    if (
+        label != "运行命令"
+        and label not in _FILE_LABELS
+        and not (detailed and label in ("读取图片", "修改代码", "检索资料"))
+    ):
         return label
     inputs = body.get("input")
     if isinstance(inputs, str):
@@ -721,23 +949,60 @@ def _action_label(body):
         command = next(
             (inputs[key] for key in ("command", "cmd", "CommandLine", "command_line") if inputs.get(key)), None
         )
-        return _command_label(command)
+        return _command_label(command, detailed=detailed)
+    path = next(
+        (
+            inputs[key]
+            for key in (
+                "path",
+                "file_path",
+                "filePath",
+                "filename",
+                "AbsolutePath",
+                "TargetFile",
+                "Path",
+                "target_file",
+            )
+            if isinstance(inputs.get(key), str) and inputs[key]
+        ),
+        "",
+    )
+    if detailed and label == "修改代码" and not path:
+        patch_text = inputs.get("patch") or inputs.get("input") or ""
+        if isinstance(patch_text, str):
+            match = _PATCH_FILE.search(patch_text)
+            if match:
+                path = match.group(1)
+    if detailed:
+        if label in _FILE_ACTION_VERBS:
+            name = _safe_basename(path)
+            if name:
+                candidate = f"{_FILE_ACTION_VERBS[label]} {name}"
+                if _is_safe_detailed_text(candidate):
+                    return candidate
+        elif label == "检索资料":
+            search_path = path or next(
+                (
+                    inputs[key]
+                    for key in ("SearchPath", "DirectoryPath")
+                    if isinstance(inputs.get(key), str) and inputs[key]
+                ),
+                "",
+            )
+            name = _safe_basename(search_path)
+            if name and "." in name and not name.startswith("."):
+                candidate = f"检索 {name}"
+                if _is_safe_detailed_text(candidate):
+                    return candidate
+            return label
     if label in _FILE_LABELS:
-        path = next(
-            (
-                inputs[key]
-                for key in ("path", "file_path", "filePath", "filename", "AbsolutePath", "TargetFile")
-                if isinstance(inputs.get(key), str) and inputs[key]
-            ),
-            "",
-        )
         file = PurePath(path)
         kind = _FILE_TYPES.get((file.suffix or file.name).lower())
         return _FILE_LABELS[label].get(kind, label)
     return label
 
 
-def _latest_action(items, turn_id):
+def _latest_action(items, turn_id, *, detailed=False):
     if not turn_id:
         return "", ""
     latest = "", ""
@@ -754,13 +1019,176 @@ def _latest_action(items, turn_id):
             seen.add(identity)
         state = body.get("state")
         if state in _RUNNING:
-            return "▶ 正在" + _action_label(body), identity
+            return "▶ 正在" + _action_label(body, detailed=detailed), identity
         if not latest[0]:
             if state in _COMPLETE:
-                latest = "最近动作：已" + _action_label(body), identity
+                latest = "最近动作：已" + _action_label(body, detailed=detailed), identity
             elif state in _FAILED:
-                latest = "✗ 未完成" + _action_label(body), identity
+                latest = "✗ 未完成" + _action_label(body, detailed=detailed), identity
     return latest
+
+
+def _item_timestamp(item, body, keys):
+    for container in (body, item):
+        if not isinstance(container, dict):
+            continue
+        for key in keys:
+            ts = _parse_timestamp_seconds(container.get(key))
+            if ts is not None:
+                return ts
+    return None
+
+
+def _extract_duration_seconds(item, body, identity, state, *, recorded_start=None, now=None):
+    for container in (body, item):
+        if not isinstance(container, dict):
+            continue
+        for key in ("durationMs", "duration_ms", "elapsedMs", "elapsed_ms"):
+            val = container.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return float(val) / 1000.0
+        for key in ("duration", "durationSeconds", "duration_seconds"):
+            val = container.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return float(val)
+    start_ts = _item_timestamp(item, body, ("startedAt", "createdAt"))
+    observed_ts = _item_timestamp(item, body, ("observedAt",))
+    end_ts = _item_timestamp(item, body, ("completedAt", "endedAt", "updatedAt"))
+    if start_ts is not None and end_ts is not None:
+        return max(0.0, end_ts - start_ts)
+    current_time = time.time() if now is None else now
+    if state in _RUNNING:
+        start = recorded_start if recorded_start is not None else (start_ts if start_ts is not None else observed_ts)
+        if identity:
+            with _CALL_TIMING_LOCK:
+                entry = _CALL_TIMING.get(identity)
+                if entry is None:
+                    if start is None:
+                        start = current_time
+                    _CALL_TIMING[identity] = {"start": start, "end": None}
+                    if len(_CALL_TIMING) > _MAX_CALL_TIMING:
+                        _CALL_TIMING.popitem(last=False)
+                else:
+                    _CALL_TIMING.move_to_end(identity)
+                    start = entry["start"]
+        return max(0.0, current_time - start) if start is not None else None
+    if state in _COMPLETE | _FAILED:
+        cached = None
+        if identity:
+            with _CALL_TIMING_LOCK:
+                cached = _CALL_TIMING.get(identity)
+                if cached is not None:
+                    _CALL_TIMING.move_to_end(identity)
+        start = (
+            recorded_start
+            if recorded_start is not None
+            else (start_ts if start_ts is not None else (cached["start"] if cached else None))
+        )
+        if start is None:
+            return None
+        resolved_end = (
+            end_ts
+            if end_ts is not None
+            else (
+                cached["end"]
+                if cached and cached.get("end") is not None
+                else (observed_ts if observed_ts is not None else current_time)
+            )
+        )
+        duration = max(0.0, resolved_end - start)
+        if identity and cached is not None and cached.get("end") is None:
+            with _CALL_TIMING_LOCK:
+                if identity in _CALL_TIMING:
+                    _CALL_TIMING[identity]["end"] = resolved_end
+        return duration
+    return None
+
+
+def _format_duration(seconds, *, running=False):
+    if seconds is None or seconds < 0:
+        return ""
+    if running:
+        if seconds < 5:
+            return ""
+        if seconds < 15:
+            bucket = int(seconds // 5) * 5
+        else:
+            bucket = int(seconds // 15) * 15
+        if bucket < 60:
+            return f"{bucket}s"
+        return f"{bucket // 60}m{bucket % 60:02d}s"
+    if seconds < 1.0:
+        return f"{seconds:.1f}s" if seconds >= 0.1 else "<1s"
+    if seconds < 60.0:
+        return f"{int(round(seconds))}s"
+    whole = int(seconds)
+    return f"{whole // 60}m{whole % 60:02d}s"
+
+
+def _recent_actions(items, turn_id, *, limit=5, detailed=False):
+    if not turn_id or limit <= 0:
+        return []
+    ordered = OrderedDict()
+    anonymous_index = 0
+    for item in items:
+        body = item.get("body") or {}
+        if (item.get("turnScope") or {}).get("turnItemId") != turn_id or body.get("kind") != "tool-call":
+            continue
+        if _tool_name(body) in ("update_steps", "update_plan", "task_boundary"):
+            continue
+        state = body.get("state")
+        if state in _RUNNING:
+            norm_state = "running"
+        elif state in _COMPLETE:
+            norm_state = "completed"
+        elif state in _FAILED:
+            norm_state = "failed"
+        else:
+            continue
+        identity = body.get("toolCallId") or body.get("callId") or item.get("itemId")
+        identity = identity if isinstance(identity, str) else ""
+        key = identity or f"__anon_{anonymous_index}"
+        if not identity:
+            anonymous_index += 1
+        prev = ordered.get(key)
+        recorded_start = (
+            prev.get("start_ts") if prev else _item_timestamp(item, body, ("startedAt", "createdAt", "observedAt"))
+        )
+        if norm_state == "running" and recorded_start is None:
+            recorded_start = _item_timestamp(item, body, ("observedAt",))
+        seconds = _extract_duration_seconds(
+            item, body, identity, state, recorded_start=prev.get("start_ts") if prev else None
+        )
+        label = _action_label(body, detailed=detailed)
+        duration = _format_duration(seconds, running=(norm_state == "running"))
+        ordered[key] = {
+            "label": label,
+            "state": norm_state,
+            "duration": duration,
+            "start_ts": recorded_start,
+        }
+    entries = list(ordered.values())[-limit:]
+    return [{"label": e["label"], "state": e["state"], "duration": e["duration"]} for e in entries]
+
+
+def _format_actions_text(actions):
+    if not actions:
+        return ""
+    lines = ["**最近动作**"]
+    for entry in actions:
+        label = entry.get("label") or "调用工具"
+        state = entry.get("state")
+        dur = entry.get("duration") or ""
+        if state == "running":
+            suffix = f"（{dur}）" if dur else ""
+            lines.append(f"- 🔄 {label}{suffix}")
+        elif state == "failed":
+            suffix = f"（失败 · {dur}）" if dur else "（失败）"
+            lines.append(f"- ⚠️ {label}{suffix}")
+        else:
+            suffix = f"（{dur}）" if dur else ""
+            lines.append(f"- ✅ {label}{suffix}")
+    return "\n".join(lines)
 
 
 def _redact_display(text):
@@ -773,13 +1201,58 @@ def _redact_display(text):
     return " ".join(text.replace(marker, _HIDDEN).split())
 
 
+def _redact_display_detailed(text):
+    text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", text)
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text)
+    marker = "\x00"
+    text = _PLAN_SECRET.sub(marker, text)
+    text = _PLAN_OPAQUE.sub(marker, text)
+
+    def replace_path(match):
+        name = _safe_basename(match[0])
+        return name if name and name.lower() not in ("users", "volumes", "private", "tmp", "opt") else marker
+
+    text = _PLAN_PATH.sub(replace_path, text)
+    return " ".join(text.replace(marker, _HIDDEN).split())
+
+
 def _format_display(text, limit):
     if len(text) > limit:
         text = text[: limit - 1].rstrip() + "…"
     return _PLAN_MARKUP.sub(r"\\\1", escape(text, quote=False)).replace(r"\[已隐藏\]", _HIDDEN)
 
 
-def _latest_plan(items, turn_id):
+def _select_plan_lines(lines, max_lines=12):
+    if len(lines) <= max_lines:
+        return lines
+    active_idx = next((i for i, line in enumerate(lines) if line.startswith("- 🔄 ")), None)
+    if active_idx is None:
+        active_idx = next((i for i, line in enumerate(lines) if line.startswith(("- ⬜ ", "- ⚠️ "))), len(lines) - 1)
+    head = 2
+    tail = 1
+    if active_idx <= max_lines - tail - 2:
+        prefix = lines[: max_lines - tail - 1]
+        omitted = len(lines) - tail - len(prefix)
+        return [*prefix, f"- …（已略过 {omitted} 步）", *lines[-tail:]]
+    suffix_start = len(lines) - (max_lines - head - 1)
+    if active_idx >= suffix_start:
+        omitted = suffix_start - head
+        return [*lines[:head], f"- …（已略过 {omitted} 步）", *lines[suffix_start:]]
+    mid_budget = max(1, max_lines - head - tail - 2)
+    win_start = max(head, active_idx - mid_budget // 2)
+    win_end = min(len(lines) - tail, win_start + mid_budget)
+    win_start = max(head, win_end - mid_budget)
+    result = list(lines[:head])
+    if win_start > head:
+        result.append(f"- …（已略过 {win_start - head} 步）")
+    result.extend(lines[win_start:win_end])
+    if win_end < len(lines) - tail:
+        result.append(f"- …（已略过 {len(lines) - tail - win_end} 步）")
+    result.extend(lines[-tail:])
+    return result
+
+
+def _latest_plan(items, turn_id, *, detailed=False):
     if not turn_id:
         return None
     for item in reversed(items):
@@ -803,21 +1276,18 @@ def _latest_plan(items, turn_id):
         if not isinstance(steps, list):
             continue
         lines = []
+        redact = _redact_display_detailed if detailed else _redact_display
         for step in steps:
             if not isinstance(step, dict):
                 continue
             title = step.get("title") or step.get("step")
-            title = _format_display(_redact_display(title), 60) if isinstance(title, str) else ""
+            title = _format_display(redact(title), 60) if isinstance(title, str) else ""
             if title:
                 status = step.get("status")
                 icon = _PLAN_STATUS.get(status, "⬜") if isinstance(status, str) else "⬜"
                 lines.append(f"- {icon} {title}")
-        start = max(0, len(lines) - 6)
-        for index, line in enumerate(lines[: start + 1]):
-            if line.startswith("- 🔄 "):
-                start = min(start, max(0, index - 1))
-                break
-        return "**当前计划**\n" + "\n".join(lines[start : start + 6]) if lines else ""
+        selected = _select_plan_lines(lines, max_lines=12)
+        return "**当前计划**\n" + "\n".join(selected) if selected else ""
     return None
 
 
@@ -954,6 +1424,84 @@ def _upstream_failure_turn(history, *, terminal=False):
     return turn_id if native_banner or not _requested_network_message(user_text) else ""
 
 
+def _turn_output_tokens(turn, latest):
+    for container in (
+        ((turn.get("contextUsage") or {}).get("used") or {}).get("usage"),
+        ((latest.get("contextUsage") or {}).get("used") or {}).get("usage"),
+        turn.get("usage"),
+        latest.get("usage"),
+    ):
+        if isinstance(container, dict) and "outputTokens" in container:
+            value = container.get("outputTokens")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return int(value)
+    return None
+
+
+def _is_compact_turn(history):
+    latest = history.get("latestTurn") or {}
+    turn = latest.get("turn") or {}
+    turn_id = latest.get("itemId")
+    user_id = turn.get("userItemId")
+    for item in history.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        body = item.get("body") or {}
+        if user_id and item.get("itemId") == user_id:
+            text = _visible_message_text(body).strip().lower()
+            if text == "/compact" or text.startswith("/compact "):
+                return True
+        if turn_id and (item.get("turnScope") or {}).get("turnItemId") == turn_id:
+            if body.get("kind") in ("compact", "compaction"):
+                return True
+    return False
+
+
+def _silent_stall_turn(history, *, terminal=False):
+    if history.get("working") is not False and not (terminal and history.get("working") is not True):
+        return ""
+    latest = history.get("latestTurn") or {}
+    turn_id = latest.get("itemId")
+    if not turn_id:
+        return ""
+    turn = latest.get("turn") or {}
+    outcome = turn.get("outcome") or latest.get("outcome")
+    verdict = outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
+    if turn.get("state") == "running" or verdict in ("cancellation", "cancelled", "interruption", "interrupted"):
+        return ""
+    if _turn_output_tokens(turn, latest) != 0:
+        return ""
+    if _is_compact_turn(history):
+        return ""
+    if turn.get("error") or latest.get("error"):
+        return ""
+    items = history.get("items", [])
+    turn_items = [
+        item.get("body") or {}
+        for item in items
+        if (item.get("turnScope") or {}).get("turnItemId") == turn_id and not item.get("agentId")
+    ]
+    user_id = turn.get("userItemId")
+    if (
+        not turn_items
+        and history.get("hasOlder") is True
+        and user_id
+        and not any(item.get("itemId") == user_id for item in items)
+    ):
+        return ""
+    for body in turn_items:
+        fact = body.get("failure") or body.get("error")
+        if isinstance(fact, dict) and fact.get("kind") == "providerRetrying":
+            continue
+        if fact or body.get("kind") in ("error", "turn-error"):
+            return ""
+        if body.get("kind") == "status" and body.get("tone") == "error":
+            return ""
+        if body.get("kind") == "message" and body.get("role") == "assistant" and _visible_message_text(body):
+            return ""
+    return turn_id
+
+
 def _network_interrupted(history, *, terminal=False):
     return bool(_upstream_failure_turn(history, terminal=terminal))
 
@@ -965,16 +1513,28 @@ def history_turn_identity(history):
 
 
 def _record_network_status(result, history, session, *, terminal=False):
+    if result.get("worker_activity_unknown") or result.get("worker_active"):
+        return
     failed_turn = _upstream_failure_turn(history, terminal=terminal)
     if failed_turn:
         result.update(
-            upstream_network_error=True, upstream_failure_key=f"{session}/{failed_turn}", network_interrupted=True
+            upstream_network_error=True,
+            upstream_failure_key=f"{session}/{failed_turn}",
+            network_interrupted=True,
+            recovery_reason="network_error",
+        )
+        return
+    stalled_turn = _silent_stall_turn(history, terminal=terminal)
+    if stalled_turn:
+        result.update(
+            silent_stall=True, upstream_failure_key=f"{session}/{stalled_turn}", recovery_reason="silent_stall"
         )
 
 
-def _latest_milestone(items, turn_id):
+def _latest_milestone(items, turn_id, *, detailed=False):
     if not turn_id:
         return ""
+    redact = _redact_display_detailed if detailed else _redact_display
     for item in reversed(items):
         if (item.get("turnScope") or {}).get("turnItemId") != turn_id:
             continue
@@ -990,8 +1550,10 @@ def _latest_milestone(items, turn_id):
         line = next((text.strip().splitlines()[0] for text in blocks if isinstance(text, str) and text.strip()), "")
         if not line or line.startswith(("```", "~~~")) or _MILESTONE_PLACEHOLDER.fullmatch(line):
             continue
-        public = _redact_display(line)
-        if _MILESTONE_UNSAFE.search(public) or (_HIDDEN in public and _MILESTONE_PATH_FRAGMENT.search(public)):
+        public = redact(line)
+        if _MILESTONE_UNSAFE.search(public) or (
+            not detailed and _HIDDEN in public and _MILESTONE_PATH_FRAGMENT.search(public)
+        ):
             return ""
         if public and public != _HIDDEN:
             return _format_display(public, 120)
@@ -1117,11 +1679,15 @@ def _ordered_commands(value):
         yield parts
 
 
+_ORCA_PROGRAMS = frozenset({"orca", "${ORCA_CLI_COMMAND:-orca}", "$ORCA_CLI_COMMAND"})
+_SPAWN_SUBCOMMANDS = (["orchestration", "worker-start"], ["orchestration", "dispatch"])
+
+
 def _spawn_arguments(value):
     for parts in _ordered_commands(value):
-        if PurePath(parts[0]).name not in ("orca", "${ORCA_CLI_COMMAND:-orca}"):
+        if PurePath(parts[0]).name not in _ORCA_PROGRAMS:
             continue
-        if list(parts[1:3]) != ["orchestration", "worker-start"]:
+        if list(parts[1:3]) not in _SPAWN_SUBCOMMANDS:
             continue
         flags = {}
         for index, token in enumerate(parts[3:], 3):
@@ -1139,14 +1705,11 @@ def _pre_spawn_info(value):
     has_pre_spawn = False
     for parts in _ordered_commands(value):
         program = PurePath(parts[0]).name
-        is_spawn = program in ("orca", "${ORCA_CLI_COMMAND:-orca}") and list(parts[1:3]) == [
-            "orchestration",
-            "worker-start",
-        ]
+        is_spawn = program in _ORCA_PROGRAMS and list(parts[1:3]) in _SPAWN_SUBCOMMANDS
         if is_spawn:
             break
         has_pre_spawn = True
-        if program not in ("orca", "${ORCA_CLI_COMMAND:-orca}") or len(parts) < 3 or parts[1] != "orchestration":
+        if program not in _ORCA_PROGRAMS or len(parts) < 3 or parts[1] != "orchestration":
             continue
         for index, token in enumerate(parts[3:], 3):
             flag, sep, flag_val = token.removeprefix("--").partition("=")
@@ -1312,17 +1875,21 @@ def _extract_spawned_workers(items, *, turn_ids=None, exclude_dispatch=""):
 
 
 def _discover_child_tasks(run_id, parent_task_id, deadline):
-    if not run_id or not parent_task_id or time.monotonic() >= deadline - 0.35:
+    if not run_id or not parent_task_id:
         return []
+    if time.monotonic() >= deadline - 0.35:
+        return None
     try:
         # Full records include the parent linkage omitted by the concise CLI output.
         result = _cli("orchestration", "task-list", "--run", run_id, "--full", deadline=deadline)
     except _READ_ERRORS:
-        return []
-    tasks = result.get("tasks", []) if isinstance(result, dict) else result
+        return None
+    tasks = result.get("tasks") if isinstance(result, dict) else result
+    if not isinstance(tasks, list):
+        return None
     children = []
-    for task in tasks or ():
-        if (task.get("parentId") or task.get("parent_id")) != parent_task_id:
+    for task in tasks:
+        if not isinstance(task, dict) or (task.get("parentId") or task.get("parent_id")) != parent_task_id:
             continue
         title = task.get("title") or task.get("task_title") or task.get("display_name")
         if not title and isinstance(task.get("spec"), str):
@@ -1363,6 +1930,16 @@ def _read_history(session, deadline, limit, *, ticket=None):
         return {}
 
 
+def _history_has_work(history):
+    turn = (history.get("latestTurn") or {}).get("turn") or {}
+    return bool(
+        history.get("working") is True
+        or history.get("queuedMessages")
+        or history.get("actionablePromptIds")
+        or turn.get("state") == "running"
+    )
+
+
 def _active_subworker(subworkers):
     running = [child for child in reversed(subworkers) if child["status"] == "running"]
     return (
@@ -1372,11 +1949,27 @@ def _active_subworker(subworkers):
     )
 
 
-def _inspect_subworkers(spawned, deadline, *, max_steps, include_plan, parent_session="", seen_sessions=None, depth=2):
+def _inspect_subworkers(
+    spawned,
+    deadline,
+    *,
+    max_steps,
+    include_plan,
+    parent_session="",
+    seen_sessions=None,
+    depth=2,
+    detailed=False,
+    ticket="",
+    parent_task=None,
+    tasks_by_run=None,
+):
     seen = seen_sessions if seen_sessions is not None else set()
     if parent_session:
         seen.add(parent_session)
+    ticket_ref = re.compile(rf"(?<![a-zA-Z0-9_]){re.escape(ticket)}(?![a-zA-Z0-9_])") if ticket else None
+    tasks_by_run = {} if tasks_by_run is None else tasks_by_run
     children = []
+    activity_unknown = False
     for record in reversed(spawned[-_MAX_CHILD_WORKERS:]):
         title = record.get("title")
         if record.get("status"):
@@ -1389,6 +1982,11 @@ def _inspect_subworkers(spawned, deadline, *, max_steps, include_plan, parent_se
             except _READ_ERRORS:
                 pass
         terminal = info.get("terminal_state")
+        if ticket_ref:
+            matches = _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task)
+            if not matches:
+                activity_unknown |= matches is None and not terminal
+                continue
         current = {key: record[key] for key in ("model", "effort") if record.get(key)}
         current.update(info.get("launch_options") or {})
         child = {
@@ -1397,14 +1995,22 @@ def _inspect_subworkers(spawned, deadline, *, max_steps, include_plan, parent_se
             "model": _chain_model_label("", _model_label(current, {}, worker=True)),
             "action": "",
             "call_id": "",
+            "actions": [],
+            "actions_text": "",
             "plan": "",
             "milestone": "",
+            "dispatch_id": info.get("dispatch_id") or record.get("dispatch_id", ""),
+            "ticket_verified": bool(ticket_ref and info.get("is_active")),
+            "terminal_state": terminal or "",
+            "is_active": info.get("is_active") is True,
+            "session_cycle": False,
         }
         session = info.get("session")
         if terminal:
             child["status"] = "done" if terminal in _COMPLETE else "failed"
         elif session in seen:
             child["status"] = "idle"
+            child["session_cycle"] = True
         elif session:
             seen.add(session)
             history = _read_history(session, deadline, 60)
@@ -1421,33 +2027,47 @@ def _inspect_subworkers(spawned, deadline, *, max_steps, include_plan, parent_se
                 lower = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
                 if not lower:
                     lower = _discover_child_tasks(info.get("run_id"), info.get("task_id"), deadline)
-                nested = _inspect_subworkers(
-                    lower,
+                nested, nested_unknown = _inspect_subworkers(
+                    lower or (),
                     deadline,
                     max_steps=max_steps,
                     include_plan=include_plan,
                     parent_session=session,
                     seen_sessions=seen,
                     depth=depth + 1,
+                    detailed=detailed,
+                    ticket=ticket,
+                    parent_task=(info.get("run_id"), info.get("task_id")),
+                    tasks_by_run=tasks_by_run,
                 )
+                activity_unknown |= nested_unknown or lower is None
             active = _active_subworker(nested)
+            child["has_work"] = _history_has_work(history) or any(entry.get("has_work") for entry in nested)
             if running and max_steps > 0:
-                child["action"], child["call_id"] = _latest_action(items, turn_id)
+                child["action"], child["call_id"] = _latest_action(items, turn_id, detailed=detailed)
+                child["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
+                child["actions_text"] = _format_actions_text(child["actions"])
             if active:
                 child["model"] = _chain_model_label(child["model"], active["model"])
                 if not child["action"]:
                     child["action"], child["call_id"] = active["action"], active["call_id"]
+                if not child["actions"] or not running:
+                    child["actions"] = active.get("actions", [])
+                    child["actions_text"] = active.get("actions_text", "")
             if include_plan:
-                plan = _latest_plan(items, turn_id) if running else ""
+                plan = _latest_plan(items, turn_id, detailed=detailed) if running else ""
                 if active and not running:
                     plan = active["plan"]
-                child["plan"] = _format_subworker_plan(nested, extra_plan=plan or "") if nested else plan or ""
-                if not child["plan"]:
-                    child["milestone"] = active["milestone"] if active else _latest_milestone(items, turn_id)
+                child["plan"] = (
+                    _format_subworker_plan(nested, extra_plan=plan or "", detailed=detailed) if nested else plan or ""
+                )
+                child["milestone"] = (active["milestone"] if active and active.get("milestone") else "") or (
+                    _latest_milestone(items, turn_id, detailed=detailed) if running or not active else ""
+                )
             if not running and not active:
                 child["status"] = "idle"
         children.append(child)
-    return list(reversed(children))
+    return list(reversed(children)), activity_unknown
 
 
 def _sanitize_subworker_title(raw_title, index=None):
@@ -1464,7 +2084,7 @@ def _sanitize_subworker_title(raw_title, index=None):
     return _format_display(public, 48)
 
 
-def _format_subworker_plan(subworkers, *, extra_plan=""):
+def _format_subworker_plan(subworkers, *, extra_plan="", detailed=False):
     lines = ["**子任务进度**"]
     fixed = {"done": ("✅", "已完成"), "failed": ("⚠️", "已中断"), "idle": ("⏳", "等待中")}
     for index, child in enumerate(subworkers[-_MAX_CHILD_WORKERS:], 1):
@@ -1472,7 +2092,10 @@ def _format_subworker_plan(subworkers, *, extra_plan=""):
         if child["status"] == "running":
             model, action = child["model"], child["action"]
             model = _short_model_label(model) if _valid_model_text(model) else ""
-            action = action.removeprefix("▶ ").removeprefix("最近动作：") if action in _ACTION_TEXTS else ""
+            if action in _ACTION_TEXTS or (detailed and _is_safe_detailed_action(action)):
+                action = action.removeprefix("▶ ").removeprefix("最近动作：")
+            else:
+                action = ""
             icon, summary = "🔄", "，".join(filter(None, (model, action))) or "进行中"
         else:
             icon, summary = fixed[child["status"]]
@@ -1480,17 +2103,61 @@ def _format_subworker_plan(subworkers, *, extra_plan=""):
     return "\n".join(lines) + ("\n\n" + extra_plan if extra_plan else "")
 
 
-def _inspect(session, ticket, worker, max_steps, *, include_plan):
+def _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task):
+    """Return None when Orca cannot confirm the task record."""
+    dispatch_id, run_id, task_id = (info.get(key) for key in ("dispatch_id", "run_id", "task_id"))
+    if not (dispatch_id and run_id and task_id):
+        return None
+    if run_id not in tasks_by_run:
+        try:
+            records = _cli("orchestration", "task-list", "--run", run_id, "--full", deadline=deadline)
+        except _READ_ERRORS:
+            records = {}
+        tasks = records.get("tasks") if isinstance(records, dict) else None
+        tasks_by_run[run_id] = tasks if isinstance(tasks, list) else None
+    tasks = tasks_by_run[run_id]
+    if tasks is None:
+        return None
+    return any(
+        isinstance(task, dict)
+        and task.get("id") == task_id
+        and (task.get("dispatchId") or task.get("dispatch_id")) == dispatch_id
+        and (
+            (parent_task and parent_task[1] and parent_task == (run_id, task.get("parentId") or task.get("parent_id")))
+            or (isinstance(task.get("spec"), str) and ticket_ref.search(task["spec"]))
+        )
+        for task in tasks
+    )
+
+
+def _pick_discovered_worker(subworkers, active):
+    candidates = [child for child in reversed(subworkers) if child is not active]
+    if active:
+        candidates.insert(0, active)
+    for child in candidates:
+        if child.get("ticket_verified") and not child.get("session_cycle"):
+            return "dispatch:" + child["dispatch_id"]
+    return ""
+
+
+def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False):
     deadline = time.monotonic() + _MAX_LOOKUP_SECONDS
     result = {
         "model": "",
         "action": "",
+        "actions": [],
+        "actions_text": "",
         "plan": "",
         "milestone": "",
         "call_id": "",
+        "discovered_worker": "",
+        "worker_activity_unknown": False,
+        "worker_active": False,
         "worker_terminal_state": "",
         "session_idle_seconds": None,
         "upstream_network_error": False,
+        "silent_stall": False,
+        "recovery_reason": "",
     }
     if not worker:
         if not session:
@@ -1505,33 +2172,62 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan):
         ticket_turns = _ticket_turn_ids(items, latest, ticket)
         latest_in_ticket = bool(turn_id and turn_id in ticket_turns)
         spawned = _extract_spawned_workers(items, turn_ids=ticket_turns) if ticket_turns else []
-        subworkers = _inspect_subworkers(
-            spawned, deadline, max_steps=max_steps, include_plan=include_plan, parent_session=session, depth=1
+        subworkers, result["worker_activity_unknown"] = _inspect_subworkers(
+            spawned,
+            deadline,
+            max_steps=max_steps,
+            include_plan=include_plan,
+            parent_session=session,
+            depth=1,
+            detailed=detailed,
+            ticket=ticket,
         )
         active = _active_subworker(subworkers)
+        result["discovered_worker"] = _pick_discovered_worker(subworkers, active)
+        result["worker_activity_unknown"] |= not isinstance(history.get("working"), bool)
+        result["worker_active"] = bool(
+            active or result["discovered_worker"] or any(c.get("has_work") for c in subworkers)
+        )
         if active:
             result.update(
-                model=active["model"], action=active["action"], call_id=active["call_id"], session_idle_seconds=None
+                model=active["model"],
+                action=active["action"],
+                call_id=active["call_id"],
+                actions=active.get("actions", []),
+                actions_text=active.get("actions_text", ""),
+                session_idle_seconds=None,
             )
             if include_plan:
-                result["plan"] = _format_subworker_plan(subworkers, extra_plan=active["plan"])
-                result["milestone"] = active.get("milestone", "") if not result["plan"] else ""
+                result["plan"] = _format_subworker_plan(subworkers, extra_plan=active["plan"], detailed=detailed)
+                owner_milestone = (
+                    _latest_milestone(items, turn_id, detailed=detailed)
+                    if latest_in_ticket and history.get("working") is True
+                    else ""
+                )
+                result["milestone"] = active.get("milestone") or owner_milestone
             return result
         if not latest_in_ticket:
             if include_plan and subworkers:
-                result["plan"] = _format_subworker_plan(subworkers)
+                result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
             return result
         _record_network_status(result, history, session)
         if history.get("working") is True:
             result["model"] = _model_label(current, turn, worker=False) or result["model"]
             if max_steps > 0:
-                result["action"], result["call_id"] = _latest_action(items, turn_id)
+                result["action"], result["call_id"] = _latest_action(items, turn_id, detailed=detailed)
+                result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
+                result["actions_text"] = _format_actions_text(result["actions"])
             if include_plan:
-                result["plan"] = _latest_plan(items, turn_id) or ""
-                if not result["plan"] and not subworkers:
-                    result["milestone"] = _latest_milestone(items, turn_id)
+                result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
+                result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
+        elif not result["upstream_network_error"] and not result["silent_stall"]:
+            if max_steps > 0:
+                result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
+                result["actions_text"] = _format_actions_text(result["actions"])
+            if include_plan:
+                result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
         if include_plan and subworkers:
-            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"])
+            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
 
     _WORKER_STATE_LOCAL.terminal_state = ""
@@ -1543,6 +2239,9 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan):
     worker_terminal = _WORKER_STATE_LOCAL.terminal_state
     dispatch_info = _WORKER_STATE_LOCAL.dispatch_info
     result["worker_terminal_state"] = worker_terminal
+    result["observed_worker"] = worker
+    if worker_terminal:
+        result["terminal_worker"] = worker
     history = {}
     current = dict(dispatch_info.get("launch_options") or {})
     if child and child != session:
@@ -1550,18 +2249,24 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan):
         current = _with_launch_options(_current_options(child, deadline), current)
     latest, items = history.get("latestTurn") or {}, history.get("items", [])
     turn_id = latest.get("itemId")
+    worker_items, worker_turn_id = items, turn_id
     result["model"] = _chain_model_label("", _model_label(current, latest.get("turn") or {}, worker=True))
     worker_working = history.get("working") is True
+    result["worker_active"] = _history_has_work(history)
+    result["worker_activity_unknown"] = (
+        worker.startswith("dispatch:") and not worker_terminal and not isinstance(history.get("working"), bool)
+    )
     result["session_idle_seconds"] = _session_idle_seconds(history)
     worker_plan = None
     if worker_working:
         if max_steps > 0:
-            result["action"], result["call_id"] = _latest_action(items, turn_id)
+            result["action"], result["call_id"] = _latest_action(items, turn_id, detailed=detailed)
+            result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
+            result["actions_text"] = _format_actions_text(result["actions"])
         if include_plan:
-            worker_plan = _latest_plan(items, turn_id)
+            worker_plan = _latest_plan(items, turn_id, detailed=detailed)
             result["plan"] = worker_plan or ""
-            if not worker_plan:
-                result["milestone"] = _latest_milestone(items, turn_id)
+            result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
 
     subworkers = []
     if not worker_terminal:
@@ -1569,62 +2274,134 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan):
         spawned = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
         if not spawned:
             spawned = _discover_child_tasks(dispatch_info.get("run_id"), dispatch_info.get("task_id"), deadline)
-        subworkers = _inspect_subworkers(
-            spawned,
+        subworkers, descendants_unknown = _inspect_subworkers(
+            spawned or (),
             deadline,
             max_steps=max_steps,
             include_plan=include_plan,
             parent_session=child,
             seen_sessions={session, child} - {"", None},
+            detailed=detailed,
+            ticket=ticket,
+            parent_task=(dispatch_info.get("run_id"), dispatch_info.get("task_id")),
         )
+        result["worker_activity_unknown"] |= descendants_unknown or spawned is None
+        result["worker_active"] |= any(c.get("has_work") for c in subworkers)
     active_child = _active_subworker(subworkers)
     if active_child:
+        result["worker_active"] = True
         result["model"] = _chain_model_label(result["model"], active_child["model"])
         if not result["action"]:
             result["action"], result["call_id"] = active_child["action"], active_child["call_id"]
+        if not result["actions"] or not worker_working:
+            result["actions"] = active_child.get("actions", [])
+            result["actions_text"] = active_child.get("actions_text", "")
         result["session_idle_seconds"] = None
         if include_plan:
             extra_plan = result["plan"] if worker_working else active_child["plan"]
-            result["plan"] = _format_subworker_plan(subworkers, extra_plan=extra_plan)
-            result["milestone"] = ""
+            result["plan"] = _format_subworker_plan(subworkers, extra_plan=extra_plan, detailed=detailed)
+            result["milestone"] = active_child.get("milestone") or result["milestone"]
         return result
     if worker_working and (subworkers or not include_plan or worker_plan is not None):
         if include_plan and subworkers:
-            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"])
-            result["milestone"] = ""
+            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
 
     owner_history = _read_history(session, deadline, 100, ticket=ticket) if session else {}
+    result["worker_activity_unknown"] |= bool(session) and not isinstance(owner_history.get("working"), bool)
     result["owner_turn_identity"] = history_turn_identity(owner_history)
     latest = owner_history.get("latestTurn") or {}
     items = owner_history.get("items", [])
+    if worker_terminal:
+        exclude_dispatches = {worker.removeprefix("dispatch:"), dispatch_info.get("dispatch_id") or ""} - {""}
+        owner_turns = _ticket_turn_ids(items, latest, ticket)
+        owner_spawned = [
+            rec
+            for rec in (_extract_spawned_workers(items, turn_ids=owner_turns) if owner_turns else [])
+            if rec.get("dispatch_id") not in exclude_dispatches
+        ]
+        if owner_spawned:
+            owner_subworkers, replacement_unknown = _inspect_subworkers(
+                owner_spawned,
+                deadline,
+                max_steps=max_steps,
+                include_plan=include_plan,
+                parent_session=session,
+                depth=1,
+                detailed=detailed,
+                ticket=ticket,
+            )
+            result["worker_activity_unknown"] |= replacement_unknown
+            result["worker_active"] |= any(c.get("has_work") for c in owner_subworkers)
+            owner_active = _active_subworker([child for child in owner_subworkers if child.get("is_active")])
+            discovered = _pick_discovered_worker(owner_subworkers, owner_active)
+            if discovered:
+                result.update(discovered_worker=discovered, worker_terminal_state="", session_idle_seconds=None)
+                if not owner_active:
+                    owner_active = next(
+                        child
+                        for child in owner_subworkers
+                        if child.get("dispatch_id") == discovered.removeprefix("dispatch:")
+                    )
+            if owner_active:
+                result.update(
+                    worker_active=True,
+                    model=owner_active["model"],
+                    action=owner_active["action"],
+                    call_id=owner_active["call_id"],
+                    actions=owner_active.get("actions", []),
+                    actions_text=owner_active.get("actions_text", ""),
+                    session_idle_seconds=None,
+                )
+                if include_plan:
+                    result["plan"] = _format_subworker_plan(
+                        owner_subworkers, extra_plan=owner_active["plan"], detailed=detailed
+                    )
+                    result["milestone"] = owner_active.get("milestone") or result["milestone"]
+                return result
     if owner_history.get("working") and _in_ticket(items, latest.get("turn") or {}, ticket):
         result["session_idle_seconds"] = None
         turn_id = latest.get("itemId")
-        if include_plan and not result["plan"]:
-            result["plan"] = _latest_plan(items, turn_id) or ""
-            if result["plan"]:
-                result["milestone"] = ""
-            elif not result["milestone"]:
-                result["milestone"] = _latest_milestone(items, turn_id)
+        if include_plan:
+            if not result["plan"]:
+                result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
+            if not result["milestone"]:
+                result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
         if not worker_working and max_steps > 0:
-            result["action"], result["call_id"] = _latest_action(items, turn_id)
+            result["action"], result["call_id"] = _latest_action(items, turn_id, detailed=detailed)
+            result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
+            result["actions_text"] = _format_actions_text(result["actions"])
     else:
         owner_turn = latest.get("turn") or {}
         _record_network_status(result, history, child, terminal=bool(worker_terminal))
-        if not result["upstream_network_error"] and not worker_working and _in_ticket(items, owner_turn, ticket):
+        if (
+            not result["upstream_network_error"]
+            and not result["silent_stall"]
+            and not worker_working
+            and _in_ticket(items, owner_turn, ticket)
+        ):
             _record_network_status(result, owner_history, session)
         if subworkers and include_plan:
-            result["plan"] = _format_subworker_plan(subworkers)
-            result["milestone"] = ""
+            result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
+        if (
+            not worker_working
+            and not worker_terminal
+            and not result["upstream_network_error"]
+            and not result["silent_stall"]
+        ):
+            if include_plan and not result["plan"]:
+                result["plan"] = _latest_plan(worker_items, worker_turn_id, detailed=detailed) or ""
+            if max_steps > 0 and not result["actions"]:
+                result["actions"] = _recent_actions(worker_items, worker_turn_id, limit=5, detailed=detailed)
+                result["actions_text"] = _format_actions_text(result["actions"])
         if not worker_working and result["session_idle_seconds"] is None:
             result["session_idle_seconds"] = _session_idle_seconds(owner_history)
     return result
 
 
-def inspect_live(session, ticket, worker=None, max_steps=3):
+def inspect_live(session, ticket, worker=None, max_steps=3, *, detailed=False):
     """Return display fields from the local, scoped Orca turn."""
-    return _inspect(session, ticket, worker, max_steps, include_plan=True)
+    return _inspect(session, ticket, worker, max_steps, include_plan=True, detailed=detailed)
 
 
 def inspect(session, ticket, worker=None, max_steps=1):

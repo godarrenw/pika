@@ -1,4 +1,8 @@
-# Pass a copy with --config, or save it as deploy/pika.toml.
+# Save a private copy as deploy/pika.toml. Standalone runtimes use PIKA_CONFIG
+# when set, or look under PIKA_HOME (the checkout by default).
+# Relative PIKA_CONFIG paths start at PIKA_HOME.
+# Set PIKA_CONFIG="" to disable runtime loading. Explicit environment values win.
+# Pass --config to install or inspect a specific deployment.
 # Relative paths start at the checkout root. A leading ~ expands to your home.
 [deployment]
 # Defaults to the Python running bootstrap or doctor. Keep virtualenv paths intact.
@@ -18,8 +22,11 @@ path = [
   "/sbin",
 ]
 
-# Copied into each installed LaunchAgent. Use real values only in deploy/pika.toml.
-# PIKA_HOME is set to the checkout selected by bootstrap.
+# Copied into installed LaunchAgents and used as defaults by standalone runtimes.
+# Keep real values in your private deployment. Values in this table are strings.
+# PIKA_HOME and PIKA_LAUNCHAGENTS_DIR are set by bootstrap from deployment paths.
+# PIKA_PYTHON selects the interpreter for deploy/bootstrap.sh.
+# PIKA_WORK_GENERATION belongs to a single recovery command.
 [environment]
 PIKA_FEISHU_APP_ID = ""
 PIKA_BOT_OPEN_ID = ""
@@ -30,6 +37,11 @@ PIKA_OWNER_DM_CHAT_ID = ""
 PIKA_COMMAND_CHAT_ID = ""
 PIKA_INBOX_CHAT_ID = ""
 PIKA_DELEGATE_OPEN_ID = ""
+# PIKA_AI_FEED_CHAT_ID = ""     # Destination for AI updates.
+# PIKA_OWNER_NAME = ""          # Display name used in messages.
+# PIKA_OWNER_ALIASES = ""       # Comma-separated names for mention detection.
+# PIKA_DELEGATE_NAME = ""       # Display name of the authorized delegate.
+# PIKA_EXCLUDED_CHAT_NAMES = "" # Comma-separated groups excluded from patrol.
 
 # Optional Orca webhook binding and preconfigured conversation windows.
 PIKA_WEBHOOK_ID = ""
@@ -41,7 +53,44 @@ PIKA_ORCA_BOT_ID = ""
 # PIKA_LARK_BRAIN_ROOT = "/absolute/path/to/lark-brain"
 # PIKA_IDEASHELL_ROOT = "/absolute/path/to/ideashell-pipeline"
 # PIKA_WORKSPACE_ALIASES_FILE = "/absolute/path/to/private-aliases.json"
+# PIKA_FOLDER_WORKSPACES = ""    # Comma-separated display names to classify as folder workspaces.
 # PIKA_IMPORTANT_CONTACTS = ""   # Comma-separated display names.
 # PIKA_BRAIN_OWNER_OPEN_ID = ""  # Owner ID in the archive app, if different.
+# PIKA_BRAIN_PROFILE = ""        # Lark CLI profile used by the archive.
+# PIKA_BRAIN_LABEL_PREFIX = ""   # Prefix of the archive's LaunchAgent labels.
 # PIKA_SLURM_HOST = ""          # SSH host for an optional cluster check.
+# PIKA_SLURM_PASSWORD_FILE = "" # Local password file for an optional cluster check.
 # PIKA_GPU_HOSTS = ""           # Comma-separated SSH hosts.
+
+# Feishu transport and CLI fallback.
+# PIKA_FEISHU_APP_SECRET = ""    # Optional direct-client credential. Keep it private.
+# PIKA_FEISHU_BRAND = ""         # feishu or lark.
+# PIKA_FEISHU_DOMAIN = ""        # Optional API base URL.
+# PIKA_FEISHU_DIRECT = "1"       # Set to 0 to disable the direct client.
+# PIKA_FEISHU_DIRECT_PROXY = "1" # Set to 0 to bypass the proxy for the direct client.
+# PIKA_FEISHU_PROXY = ""         # Proxy URL for Feishu API calls.
+# PIKA_OUTBOUND_PROXY = ""       # Proxy URL for outbound tool requests.
+# PIKA_FORCE_LARK_CLI = "0"      # Set to 1 to force CLI delivery.
+# PIKA_REAL_LARK_CLI = ""        # Path to the underlying Lark CLI binary.
+# PIKA_LARK_INITIAL_ROUTE = "direct" # Initial CLI network route.
+# PIKA_LARK_ATTEMPT_TIMEOUT = "12"   # Seconds per CLI attempt.
+# PIKA_DISABLE_MENU_SYNC = "0"   # Set to 1 to skip menu synchronization.
+
+# Model routing, transcription and usage tracking.
+# PIKA_KNOWN_BOTS = ""           # Comma-separated bot names recognized by triage.
+# PIKA_JEV_TRIAGE = "1"          # Set to 0 to disable Jev triage.
+# PIKA_JEV_URL = ""              # Jev API URL.
+# PIKA_JEV_MODEL = ""            # Jev model ID.
+# PIKA_GEMINI_MODEL = ""         # Model ID for Gemini drafts.
+# PIKA_WHISPER_MODEL = ""        # Model name for local transcription.
+# PIKA_MAGPIE_CALLER_KEY = ""    # Credential for the Magpie caller. Keep it private.
+# PIKA_DEEPSEEK_USAGE_LOG = ""   # Path to the DeepSeek usage log.
+# PIKA_USAGE_LEDGER_DB = ""      # Path to the usage ledger SQLite database.
+
+# Reused-window context management.
+# PIKA_HOTPOOL = "1"                       # Set to 0 to disable warm standby.
+# PIKA_AUTO_COMPACT = "1"                   # Set to 0 to disable high-watermark compaction.
+# PIKA_COMPACT_TOKEN_THRESHOLD = "180000"   # Absolute context threshold.
+# PIKA_COMPACT_WINDOW_RATIO = "0.7"         # Fraction of the context window.
+# PIKA_COMPACT_COOLDOWN_SECONDS = "300"     # Minimum delay between compactions.
+# PIKA_COMPACT_WAIT_TIMEOUT_SECONDS = "45"  # Maximum wait for compaction to complete.

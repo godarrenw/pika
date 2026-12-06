@@ -34,10 +34,11 @@ import threading
 import time
 import warnings
 import bridge_cli
-from bridge_cli import ARTIFACT_COMMANDS, BundleAttachment as BundleAttachment, HOOK_ID as HOOK_ID, JOINED, matches_hook
+from bridge_cli import ARTIFACT_COMMANDS, BundleAttachment as BundleAttachment, JOINED, matches_hook
 
 BASE = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE.parent))
+if str(BASE.parent) not in sys.path:
+    sys.path.insert(0, str(BASE.parent))
 import card_callbacks
 import conversation
 import delivery
@@ -69,7 +70,7 @@ from tools import pika_observability, sqlite_utils, state_files
 import control_status
 import fastpath
 
-from bridge_settings import APP, BOT, COMMAND_CHAT, DELEGATE, HOME, OWNER, OWNER_DM_CHAT, PRIVATE
+from bridge_settings import APP, BOT, COMMAND_CHAT, DELEGATE, HOME, HOOK_ID as HOOK_ID, OWNER, OWNER_DM_CHAT, PRIVATE
 
 _DEFAULT_PRIVATE = PRIVATE
 CONFIG = PRIVATE / "bridge.json"
@@ -185,7 +186,7 @@ def run_with_sqlite_retry(fn, *, db=None, retries=4, base_delay=0.15, sleep_fn=t
                 db.execute(f"PRAGMA busy_timeout={timeout_ms}")
 
 
-BRIDGE_SCHEMA_VERSION = 20261211
+BRIDGE_SCHEMA_VERSION = 20261212
 _store = bridge_store.ResidentStore()
 _config_cache = bridge_store.ConfigCache()
 _runtime_log = None
@@ -213,11 +214,24 @@ def migrate_bridge_intake(db):
     migrate_private_tickets(db)
 
 
+def migrate_bridge_progress_actions(db):
+    progress.schema(db)
+    progress_columns(db)
+    db.execute("""UPDATE progress_cards SET translation_pending=1
+        WHERE finish_color IS NOT NULL AND EXISTS
+        (SELECT 1 FROM progress_live WHERE progress_live.ticket=progress_cards.ticket)""")
+
+
 def open_bridge(*, busy_timeout=15, deadline=None):
     return bridge_store.open_database(
         PRIVATE / "bridge.sqlite",
         BRIDGE_SCHEMA_VERSION,
-        {20261209: migrate_bridge_base, 20261210: migrate_bridge_intake, BRIDGE_SCHEMA_VERSION: intake_schema},
+        {
+            20261209: migrate_bridge_base,
+            20261210: migrate_bridge_intake,
+            20261211: intake_schema,
+            BRIDGE_SCHEMA_VERSION: migrate_bridge_progress_actions,
+        },
         timeout=busy_timeout,
         deadline=deadline,
     )
@@ -251,6 +265,8 @@ def progress_columns(db):
             task_summary="TEXT",
             task_origin="TEXT",
             live_translation="TEXT",
+            actions_text="TEXT",
+            translation_pending="INTEGER DEFAULT 0",
         ),
     )
 
@@ -1778,6 +1794,7 @@ def queue_slash_retry(db, ticket, event, model_arg="", *, explicit_origin_ticket
             if not stop_before_retry(db, origin_ticket):
                 return False, RETRY_STOP_UNCONFIRMED
             with db:
+                progress_monitor.invalidate_recovery(sys.modules[__name__], db, origin_ticket)
                 db.execute(
                     "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
                     (new_ticket, new_mid, json.dumps(incoming, ensure_ascii=False)),
@@ -2370,15 +2387,24 @@ def progress_plan_parts(plan):
     return progress_monitor.progress_plan_parts(sys.modules[__name__], plan)
 
 
-def progress_live_display(detail, plan, milestone, saved=None):
-    return progress_monitor.progress_live_display(sys.modules[__name__], detail, plan, milestone, saved)
+def progress_live_display(detail, plan, milestone, saved=None, *, actions_text=None):
+    return progress_monitor.progress_live_display(
+        sys.modules[__name__],
+        detail,
+        plan,
+        milestone,
+        saved,
+        actions_text=actions_text,
+    )
 
 
 def progress_live_pending(detail, plan, milestone):
     return progress_monitor.progress_live_pending(sys.modules[__name__], detail, plan, milestone)
 
 
-def save_progress_live(db, ticket, detail, plan, milestone, displayed):
+def save_progress_live(
+    db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None, worker=None
+):
     return progress_monitor.save_progress_live(
         sys.modules[__name__],
         db,
@@ -2387,6 +2413,9 @@ def save_progress_live(db, ticket, detail, plan, milestone, displayed):
         plan,
         milestone,
         displayed,
+        actions_text=actions_text,
+        pending_translation=pending_translation,
+        worker=worker,
     )
 
 
@@ -3174,6 +3203,18 @@ def record_failure(db, ticket, exc):
         release_task_totem(db, ticket)
 
 
+def _is_reused_session(db, session, phase):
+    if phase > 0:
+        return True
+    if not windows._has_table(db, "rooms") or not windows._has_table(db, "routes"):
+        return False
+    (count,) = db.execute(
+        "SELECT count(*) FROM routes JOIN rooms USING(marker) WHERE rooms.session=?",
+        (session,),
+    ).fetchone()
+    return count > 1
+
+
 def hand_to_chat(db, ticket, session, prompt):
     # Card confirmations re-open the original ticket. Each confirmation gets its own receipt.
     phase = db.execute("SELECT count(*) FROM choices WHERE ticket=? AND selected IS NOT NULL", (ticket,)).fetchone()[0]
@@ -3182,7 +3223,11 @@ def hand_to_chat(db, ticket, session, prompt):
     db.execute("""CREATE TABLE IF NOT EXISTS handoffs(ticket TEXT, phase INTEGER, retry TEXT,
         PRIMARY KEY(ticket,phase))""")
     has_intent = db.execute("SELECT 1 FROM handoffs WHERE ticket=? AND phase=?", (ticket, phase)).fetchone()
-    windows.ensure_options(session, migrate_effort=not has_intent)
+    prefetched_history = windows.ensure_options(session, migrate_effort=not has_intent)
+    if not isinstance(prefetched_history, dict):
+        prefetched_history = None
+    if not has_intent and _is_reused_session(db, session, phase):
+        windows.maybe_compact_session(session, db=db, history=prefetched_history)
     with db:
         first = db.execute("INSERT OR IGNORE INTO handoffs VALUES (?,?,NULL)", (ticket, phase)).rowcount
     retry = None
@@ -3666,34 +3711,33 @@ def control_callback(db, event, value, wake):
 
 
 def stop_before_retry(db, ticket):
+    if not progress_monitor.recovery_compaction_is_idle(sys.modules[__name__], db, ticket):
+        return False
     if not db.execute(
         """SELECT 1 FROM inbox WHERE ticket=? AND state IN
             ('claimed','await_choice','owner_only')""",
         (ticket,),
     ).fetchone():
         return True
-    with db:
-        progress_monitor.invalidate_recovery(sys.modules[__name__], db, ticket)
-        row = db.execute(
-            """SELECT w.owner_chat,w.worker,r.fallback_session FROM work w
-            LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
-            (ticket,),
-        ).fetchone()
+    row = db.execute(
+        """SELECT w.owner_chat,w.worker,r.fallback_session FROM work w
+        LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
+        (ticket,),
+    ).fetchone()
     if not row:
         return True
     owner, worker, fallback = row
-    stopped = True
+    for session in dict.fromkeys(filter(None, (owner, fallback))):
+        if not progress_monitor.stop_recovery_window(sys.modules[__name__], session, ticket, confirm=True):
+            return False
     if worker and worker.startswith("dispatch:"):
         dispatch = worker.removeprefix("dispatch:")
         try:
             receipt = windows.cli("orchestration", "worker-stop", "--dispatch", dispatch)
-            stopped = worker_stop_confirmed(receipt, dispatch)
+            return worker_stop_confirmed(receipt, dispatch)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            stopped = False
-    for session in dict.fromkeys(filter(None, (owner, fallback))):
-        if not progress_monitor.stop_recovery_window(sys.modules[__name__], session, ticket, confirm=True):
-            stopped = False
-    return stopped
+            return False
+    return True
 
 
 def interrupt_schema(db):
@@ -4018,6 +4062,8 @@ def _dispatch_doc_job(db, jobs, event, intent):
         if existing and existing[0] and target:
             with contextlib.suppress(Exception):
                 model_switch.apply_session_switch(session, target, sender_id=OWNER, wait_idle_sec=0.5)
+        if existing and existing[0]:
+            windows.maybe_compact_session(session, db=db)
         receipt = windows.send(session, doc_comments.operation_marker(op_id) + "\n" + saved["prompt"])
         return dict(state="sent", marker=marker, session=session, receipt=receipt)
 
@@ -6356,7 +6402,31 @@ def send_text_parts(answer, ticket, target, event, destination, force_split=Fals
     return data
 
 
-def act(db, ticket, reply, private=False, destination="reply", target_group=None, target_name=None, argument=None):
+def active_ticket_worker(db, ticket):
+    if not windows._has_table(db, "work"):
+        return None
+    row = db.execute("SELECT worker FROM work WHERE ticket=?", (ticket,)).fetchone()
+    worker = row[0] if row else None
+    if not worker:
+        return None
+    active = telemetry.is_worker_active(worker)
+    if active is None:
+        raise ValueError("暂无法核对绑定 worker 的状态，请稍后重试。")
+    return worker if active else None
+
+
+def act(
+    db,
+    ticket,
+    reply,
+    private=False,
+    destination="reply",
+    target_group=None,
+    target_name=None,
+    argument=None,
+    *,
+    final=False,
+):
     if not re.fullmatch("[a-f0-9]{48}", ticket):
         raise ValueError("无效回执")
     body = (
@@ -6367,10 +6437,12 @@ def act(db, ticket, reply, private=False, destination="reply", target_group=None
         else ""
     )
     with ticket_guard(db, ticket):
-        return act_locked(db, ticket, reply, private, destination, target_group, target_name, argument, body)
+        return act_locked(
+            db, ticket, reply, private, destination, target_group, target_name, argument, body, final=final
+        )
 
 
-def act_locked(db, ticket, reply, private, destination, target_group, target_name, argument, body):
+def act_locked(db, ticket, reply, private, destination, target_group, target_name, argument, body, *, final=False):
     progress.schema(db)
     progress_columns(db)
     with db:
@@ -6537,8 +6609,39 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
         if db.execute("SELECT 1 FROM work WHERE parent=? AND seen=0", (ticket,)).fetchone():
             raise ValueError("有新的补充，请先用 updates 读取并合并")
         db.commit()
+        downgraded_from_reply = False
+        if (
+            destination == "reply"
+            and not final
+            and not db.execute("SELECT 1 FROM final_intents WHERE ticket=?", (ticket,)).fetchone()
+        ):
+            active_worker = active_ticket_worker(db, ticket)
+            if active_worker:
+                if not body:
+                    raise ValueError("回复不能为空")
+                destination = "update"
+                downgraded_from_reply = True
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "downgraded_to": "update",
+                            "reason": "active_worker",
+                            "worker": active_worker,
+                            "hint": "绑定 worker 仍在执行，已自动降级为进度更新保持卡片进行中；确需强制结单请使用 --final",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
         if destination == "update":
             stage = sanitize_for_feishu_card(body)
+            if downgraded_from_reply:
+                if not stage:
+                    stage = "已派发处理，正在执行中。"
+                elif len(stage) > 1600:
+                    stage = stage[:1599].rstrip() + "…"
             if db.execute("SELECT 1 FROM final_intents WHERE ticket=?", (ticket,)).fetchone():
                 raise ValueError("最终回复已开始交付，请先核对原会话")
             legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notices'").fetchone()
@@ -6611,7 +6714,7 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
             db.execute("UPDATE progress_cards SET ping_at=NULL,stage=? WHERE ticket=?", (stage, ticket))
             db.commit()
             active = db.execute(
-                """SELECT card,live_detail,plan_text,milestone,live_translation
+                """SELECT card,live_detail,plan_text,milestone,live_translation,actions_text
                 FROM progress_cards LEFT JOIN progress_live USING(ticket)
                 WHERE ticket=? AND mode='card'""",
                 (ticket,),
@@ -6624,7 +6727,7 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
                     environment(),
                     ticket=ticket,
                     state="needs_confirm",
-                    **progress_live_display(*active[1:]),
+                    **progress_live_display(*active[1:5], actions_text=active[5]),
                     **progress_context(db, ticket, event),
                 )
             return
@@ -6758,7 +6861,7 @@ def footer_enabled(event):
     return slash_router.FooterPreferences(PRIVATE / "footer.sqlite").enabled_for(event["chat_id"], OWNER)
 
 
-def float_progress(db, ticket, event, stage, live_detail, plan_text, milestone):
+def float_progress(db, ticket, event, stage, live_detail, plan_text, milestone, actions_text=None):
     return progress_monitor.float_progress(
         sys.modules[__name__],
         db,
@@ -6768,6 +6871,7 @@ def float_progress(db, ticket, event, stage, live_detail, plan_text, milestone):
         live_detail,
         plan_text,
         milestone,
+        actions_text,
     )
 
 
@@ -6937,4 +7041,5 @@ def run_command(args):
                 getattr(args, "target_group", None),
                 getattr(args, "target_name", None),
                 getattr(args, "argument", None),
+                final=getattr(args, "final", False),
             )

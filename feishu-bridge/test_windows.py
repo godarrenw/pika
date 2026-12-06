@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bridge
@@ -43,13 +44,42 @@ class WindowTests(unittest.TestCase):
                 return WORKSPACE
             self.fail(args)
 
-        def rpc(method, params):
+        def rpc(method, params, **kwargs):
             if method == "agent.launchReplay":
                 s = str(uuid.uuid4())
                 self.chats[s] = params["prompt"]["text"]
                 return {"outcome": {"kind": "structured", "sessionId": s}}
             if method == "agentSession.options":
                 return {"current": {"model": "gemini-4-hydrogen", "effort": "medium"}}
+            if method == "agentSession.history":
+                return {
+                    "page": {
+                        "working": False,
+                        "queuedMessages": [],
+                        "actionablePromptIds": [],
+                        "latestTurn": {
+                            "itemId": "t0",
+                            "turn": {
+                                "turnId": "p0",
+                                "state": "completed",
+                                "outcome": "success",
+                                "contextUsage": {
+                                    "window": {"tokens": 1048576},
+                                    "used": {
+                                        "kind": "estimate",
+                                        "usage": {
+                                            "inputTokens": 12000,
+                                            "cacheReadInputTokens": 0,
+                                            "cacheCreationInputTokens": 0,
+                                            "outputTokens": 0,
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        "items": [],
+                    }
+                }
             self.fail(method)
 
         def send(s, prompt):
@@ -736,3 +766,396 @@ class WindowTests(unittest.TestCase):
         with patch("windows.choose", return_value=session):
             marker2, session2, _ = self.routed("pub2", cut + 1000, chat_type="group", chat_id="oc_g1")
         self.assertEqual((marker2, session2), (origin, session))
+
+    def test_extract_context_usage_supports_estimate_and_report_shapes(self):
+        estimate_page = {
+            "latestTurn": {
+                "itemId": "turn-1",
+                "turn": {
+                    "turnId": "p1",
+                    "contextUsage": {
+                        "window": {"tokens": 1048576},
+                        "used": {
+                            "kind": "estimate",
+                            "usage": {
+                                "inputTokens": 120000,
+                                "cacheReadInputTokens": 45000,
+                                "cacheCreationInputTokens": 20000,
+                                "outputTokens": 0,
+                            },
+                        },
+                    },
+                },
+            }
+        }
+        self.assertEqual(
+            windows.extract_context_usage(estimate_page),
+            {"used_tokens": 185000, "window_tokens": 1048576, "output_tokens": 0, "turn_key": "turn-1/p1"},
+        )
+        report_page = {
+            "latestTurn": {
+                "itemId": "turn-2",
+                "turn": {
+                    "turnId": "p2",
+                    "contextUsage": {
+                        "used": {"kind": "report", "usedTokens": 190000, "windowTokens": 250000},
+                    },
+                },
+            }
+        }
+        self.assertEqual(
+            windows.extract_context_usage(report_page),
+            {"used_tokens": 190000, "window_tokens": 250000, "output_tokens": None, "turn_key": "turn-2/p2"},
+        )
+        self.assertEqual(
+            windows.extract_context_usage({}),
+            {"used_tokens": None, "window_tokens": None, "output_tokens": None, "turn_key": ""},
+        )
+
+    def test_needs_compaction_thresholds_and_env_overrides(self):
+        self.assertFalse(windows.needs_compaction({"used_tokens": 179999, "window_tokens": 1048576}))
+        self.assertTrue(windows.needs_compaction({"used_tokens": 180000, "window_tokens": 1048576}))
+        self.assertFalse(windows.needs_compaction({"used_tokens": 139999, "window_tokens": 200000}))
+        self.assertTrue(windows.needs_compaction({"used_tokens": 140000, "window_tokens": 200000}))
+        with patch.dict(os.environ, {"PIKA_COMPACT_TOKEN_THRESHOLD": "100000", "PIKA_COMPACT_WINDOW_RATIO": "0.5"}):
+            self.assertTrue(windows.needs_compaction({"used_tokens": 100000, "window_tokens": 1000000}))
+            self.assertTrue(windows.needs_compaction({"used_tokens": 50000, "window_tokens": 100000}))
+        with patch.dict(os.environ, {"PIKA_AUTO_COMPACT": "0"}):
+            res = windows.maybe_compact_session(
+                "sess-disabled",
+                history={
+                    "working": False,
+                    "latestTurn": {
+                        "itemId": "t1",
+                        "turn": {
+                            "contextUsage": {
+                                "window": {"tokens": 200000},
+                                "used": {"kind": "report", "usedTokens": 195000},
+                            }
+                        },
+                    },
+                },
+            )
+            self.assertEqual(res, {"action": "skipped", "reason": "disabled"})
+
+    def test_reused_window_over_threshold_compacts_then_delivers_to_same_session(self):
+        stamp = 1796241600000
+        sent_messages = []
+
+        def record_send(session, prompt, *args, **kwargs):
+            sent_messages.append((session, prompt))
+            self.chats[session] = prompt
+            return {"orcaSessionId": session}
+
+        with patch.object(windows, "send", side_effect=record_send):
+            first = self.receive(1, stamp, chat_type="p2p", chat_id="oc_dm", mentions=[], content="初始任务")
+            self.assertEqual(len(sent_messages), 1)
+            session = first[3]
+            with self.db:
+                self.db.execute("UPDATE inbox SET state='done' WHERE ticket=?", (first[0],))
+
+            history_pages = [
+                {
+                    "page": {
+                        "working": False,
+                        "queuedMessages": [],
+                        "actionablePromptIds": [],
+                        "latestTurn": {
+                            "itemId": "t1",
+                            "turn": {
+                                "turnId": "p1",
+                                "state": "completed",
+                                "contextUsage": {
+                                    "window": {"tokens": 1048576},
+                                    "used": {
+                                        "kind": "estimate",
+                                        "usage": {
+                                            "inputTokens": 150000,
+                                            "cacheReadInputTokens": 40000,
+                                            "cacheCreationInputTokens": 0,
+                                            "outputTokens": 0,
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        "items": [],
+                    }
+                },
+                {
+                    "page": {
+                        "working": True,
+                        "queuedMessages": [],
+                        "actionablePromptIds": [],
+                        "latestTurn": {"itemId": "t1", "turn": {"turnId": "p1", "state": "completed"}},
+                    }
+                },
+                {
+                    "page": {
+                        "working": False,
+                        "queuedMessages": [],
+                        "actionablePromptIds": [],
+                        "latestTurn": {
+                            "itemId": "t-compact",
+                            "turn": {
+                                "turnId": "p-compact",
+                                "userItemId": "u-compact",
+                                "state": "completed",
+                                "contextUsage": {
+                                    "window": {"tokens": 1048576},
+                                    "used": {
+                                        "kind": "estimate",
+                                        "usage": {
+                                            "inputTokens": 28000,
+                                            "cacheReadInputTokens": 0,
+                                            "cacheCreationInputTokens": 0,
+                                            "outputTokens": 0,
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        "items": [
+                            {
+                                "itemId": "u-compact",
+                                "body": {
+                                    "kind": "message",
+                                    "role": "user",
+                                    "blocks": [{"type": "text", "text": "/compact"}],
+                                },
+                            }
+                        ],
+                    }
+                },
+            ]
+
+            def rpc_with_high_usage(method, params, **kwargs):
+                if method == "agentSession.options":
+                    return {"current": {"model": "gemini-4-hydrogen", "effort": "medium"}}
+                if method == "agentSession.history":
+                    return history_pages.pop(0)
+                self.fail(method)
+
+            with (
+                patch("windows.choose", return_value=session),
+                patch.object(windows.orca_runtime, "call", side_effect=rpc_with_high_usage),
+                patch.object(windows, "COMPACT_POLL_INTERVAL_SECONDS", 0.0),
+            ):
+                second = self.receive(
+                    2, stamp + 1000, chat_type="p2p", chat_id="oc_dm", mentions=[], content="继续跟进"
+                )
+
+        self.assertEqual(second[3], session)
+        self.assertEqual(len(sent_messages), 3)
+        self.assertEqual(sent_messages[1], (session, "/compact"))
+        self.assertEqual(sent_messages[2][0], session)
+        self.assertIn(second[0], sent_messages[2][1])
+        self.assertEqual(
+            self.db.execute("SELECT outcome FROM session_compactions WHERE session=?", (session,)).fetchone(),
+            ("compacted",),
+        )
+
+    def test_busy_and_already_compacted_windows_skip_compaction(self):
+        high_cu = {"window": {"tokens": 1048576}, "used": {"kind": "report", "usedTokens": 210000}}
+        busy_pages = [
+            {"working": True, "latestTurn": {"itemId": "t1", "turn": {"contextUsage": high_cu}}},
+            {
+                "working": False,
+                "queuedMessages": [{"messageId": "q1"}],
+                "latestTurn": {"itemId": "t1", "turn": {"contextUsage": high_cu}},
+            },
+            {
+                "working": False,
+                "actionablePromptIds": ["p1"],
+                "latestTurn": {"itemId": "t1", "turn": {"contextUsage": high_cu}},
+            },
+            {"working": False, "latestTurn": {"itemId": "t1", "turn": {"state": "running", "contextUsage": high_cu}}},
+        ]
+        for index, page in enumerate(busy_pages):
+            with self.subTest(case=index):
+                res = windows.maybe_compact_session(
+                    "sess-busy", db=self.db, history=page, send_fn=lambda *a: self.fail("should not send")
+                )
+                self.assertEqual(res, {"action": "skipped", "reason": "busy"})
+        already_compact = {
+            "working": False,
+            "queuedMessages": [],
+            "actionablePromptIds": [],
+            "latestTurn": {"itemId": "tc", "turn": {"userItemId": "uc", "state": "completed", "contextUsage": high_cu}},
+            "items": [
+                {
+                    "itemId": "uc",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ],
+        }
+        res = windows.maybe_compact_session(
+            "sess-already", db=self.db, history=already_compact, send_fn=lambda *a: self.fail("should not send")
+        )
+        self.assertEqual(res, {"action": "skipped", "reason": "already_compacted_turn"})
+
+    def test_same_turn_and_cooldown_prevent_repeated_compaction(self):
+        session = str(uuid.uuid4())
+        high_cu = {"window": {"tokens": 1048576}, "used": {"kind": "report", "usedTokens": 195000}}
+        turn1 = {
+            "working": False,
+            "queuedMessages": [],
+            "actionablePromptIds": [],
+            "latestTurn": {
+                "itemId": "item-1",
+                "turn": {"turnId": "turn-1", "state": "completed", "contextUsage": high_cu},
+            },
+            "items": [],
+        }
+        compact_done = {
+            "working": False,
+            "queuedMessages": [],
+            "actionablePromptIds": [],
+            "latestTurn": {
+                "itemId": "item-c",
+                "turn": {"turnId": "turn-c", "userItemId": "uc", "state": "completed", "contextUsage": high_cu},
+            },
+            "items": [
+                {
+                    "itemId": "uc",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ],
+        }
+        turn2 = {
+            "working": False,
+            "queuedMessages": [],
+            "actionablePromptIds": [],
+            "latestTurn": {
+                "itemId": "item-2",
+                "turn": {"turnId": "turn-2", "state": "completed", "contextUsage": high_cu},
+            },
+            "items": [],
+        }
+        sends = []
+
+        def fake_send(s, text):
+            sends.append((s, text))
+            return {"orcaSessionId": s}
+
+        first = windows.maybe_compact_session(
+            session,
+            db=self.db,
+            history=turn1,
+            cooldown_seconds=300,
+            poll_interval=0,
+            read_history=lambda s: compact_done,
+            send_fn=fake_send,
+        )
+        self.assertEqual(first["action"], "compacted")
+        self.assertEqual(len(sends), 1)
+
+        same_turn = windows.maybe_compact_session(
+            session,
+            db=self.db,
+            history=turn1,
+            cooldown_seconds=0,
+            poll_interval=0,
+            read_history=lambda s: compact_done,
+            send_fn=fake_send,
+        )
+        self.assertEqual(same_turn["reason"], "same_turn_guard")
+        self.assertEqual(len(sends), 1)
+
+        within_cooldown = windows.maybe_compact_session(
+            session,
+            db=self.db,
+            history=turn2,
+            cooldown_seconds=300,
+            poll_interval=0,
+            read_history=lambda s: compact_done,
+            send_fn=fake_send,
+        )
+        self.assertEqual(within_cooldown["reason"], "cooldown")
+        self.assertEqual(len(sends), 1)
+
+        forced = windows.compact_session(
+            session,
+            db=self.db,
+            before_page=turn2,
+            force=True,
+            poll_interval=0,
+            read_history=lambda s: compact_done,
+            send_fn=fake_send,
+        )
+        self.assertEqual(forced["action"], "compacted")
+        self.assertEqual(len(sends), 2)
+
+    def test_compact_timeout_and_send_failure_degrade_safely(self):
+        high_cu = {"window": {"tokens": 1048576}, "used": {"kind": "report", "usedTokens": 195000}}
+        idle_high = {
+            "working": False,
+            "queuedMessages": [],
+            "actionablePromptIds": [],
+            "latestTurn": {
+                "itemId": "item-1",
+                "turn": {"turnId": "turn-1", "state": "completed", "contextUsage": high_cu},
+            },
+            "items": [],
+        }
+        still_working = {"working": True, "latestTurn": {"itemId": "item-c", "turn": {"state": "running"}}}
+
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, sleep=sleep)
+        with contextlib.redirect_stderr(io.StringIO()), patch.object(windows, "time", clock):
+            timed_out = windows.maybe_compact_session(
+                "sess-timeout",
+                db=self.db,
+                history=idle_high,
+                wait_timeout=0.02,
+                poll_interval=0.005,
+                read_history=lambda s: still_working,
+                send_fn=lambda s, p: {"orcaSessionId": s},
+            )
+            failed_send = windows.maybe_compact_session(
+                "sess-err",
+                db=self.db,
+                history=idle_high,
+                send_fn=lambda s, p: (_ for _ in ()).throw(RuntimeError("send error")),
+            )
+            missing_history = windows.maybe_compact_session(
+                "sess-missing",
+                db=self.db,
+                read_history=lambda s: (_ for _ in ()).throw(TimeoutError("rpc timeout")),
+            )
+        self.assertEqual(timed_out["action"], "timeout")
+        self.assertEqual(failed_send["action"], "failed")
+        self.assertEqual(failed_send["reason"], "send_error")
+        self.assertEqual(missing_history, {"action": "skipped", "reason": "history_unavailable"})
+
+    def test_refreshed_history_must_still_exceed_compaction_watermark(self):
+        def history(tokens, turn_id):
+            return {
+                "working": False,
+                "hasOlder": True,
+                "latestTurn": {
+                    "itemId": turn_id,
+                    "turn": {
+                        "userItemId": "user",
+                        "contextUsage": {
+                            "window": {"tokens": 1048576},
+                            "used": {"kind": "report", "usedTokens": tokens},
+                        },
+                    },
+                },
+                "items": [],
+            }
+
+        result = windows.maybe_compact_session(
+            "sess-refresh",
+            history=history(195_000, "old"),
+            read_history=lambda _: history(30_000, "fresh"),
+            send_fn=lambda *args: self.fail("must not send /compact below the watermark"),
+        )
+        self.assertEqual(result["reason"], "below_threshold")
+        self.assertEqual(result["used_tokens"], 30_000)

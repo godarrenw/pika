@@ -28,8 +28,13 @@ from typing import Any, Iterator
 from urllib.parse import urlencode
 import urllib.request
 
+if __package__:
+    from .private_config import HOME
+else:
+    from private_config import HOME
+
 BEIJING = timezone(timedelta(hours=8))
-PRIVATE = Path(os.environ.get("PIKA_HOME") or Path(__file__).resolve().parents[1]).expanduser() / ".pika-feishu"
+PRIVATE = HOME / ".pika-feishu"
 DEFAULT_LEDGER_DB = PRIVATE / "pika_usage_ledger.sqlite"
 DEFAULT_DIRECT_USAGE_LOG = PRIVATE / "deepseek_direct_usage.jsonl"
 DEFAULT_ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"

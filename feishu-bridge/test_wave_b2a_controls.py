@@ -237,7 +237,10 @@ class OwnerControlTest(unittest.TestCase):
         def submit(func, *args):
             return func(*args)
 
+        # This test checks card state and replay behavior under the callback deadline.
+        clock = SimpleNamespace(monotonic=lambda: 10.0, time=time.time, time_ns=time.time_ns)
         with (
+            patch.object(bridge.card_callbacks, "time", clock),
             patch.object(cards, "open_db", side_effect=lambda: open_inbox(ndb_path)),
             patch.object(bridge._callbacks, "submit", side_effect=submit),
             patch.object(bridge.progress, "replace_card", side_effect=patch_card),

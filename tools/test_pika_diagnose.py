@@ -162,7 +162,8 @@ class DiagnoseTests(unittest.TestCase):
             cli_dir.mkdir()
             script = Path(diagnose.__file__)
             shutil.copyfile(script, cli_dir / script.name)
-            shutil.copyfile(script.with_name("private_config.py"), cli_dir / "private_config.py")
+            for name in ("private_config.py", "pika_deploy_config.py"):
+                shutil.copyfile(script.with_name(name), cli_dir / name)
             shutil.copyfile(diagnose.obs.__file__, cli_dir / "pika_observability.py")
             environment = os.environ.copy()
             environment.pop("PYTHONDONTWRITEBYTECODE", None)

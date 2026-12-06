@@ -233,6 +233,7 @@ class DeploymentTest(unittest.TestCase):
             self.assertEqual(plist["WorkingDirectory"], str(self.root))
             self.assertEqual(plist["Umask"], 0o077)
             self.assertEqual(plist["EnvironmentVariables"]["PIKA_HOME"], str(self.root))
+            self.assertEqual(plist["EnvironmentVariables"]["PIKA_CONFIG"], "")
             self.assertEqual(plist["EnvironmentVariables"]["PIKA_LAUNCHAGENTS_DIR"], str(self.installed))
             self.assertEqual(plist["EnvironmentVariables"]["PIKA_OWNER_OPEN_ID"], "ou_test_owner")
             self.assertEqual(plist["ProgramArguments"], [str(self.python), "-B", str(self.root / script), *args])

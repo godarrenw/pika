@@ -1,5 +1,7 @@
 """Load the deployment TOML, including on older bootstrap interpreters."""
 
+import os
+from pathlib import Path
 import re
 
 try:
@@ -24,6 +26,8 @@ def deployment_environment(document):
         raise ConfigError(
             "[environment] accepts PIKA_* string settings; use the deployment options to select the checkout and LaunchAgents paths"
         )
+    if "PIKA_WORK_GENERATION" in runtime_env:
+        raise ConfigError("PIKA_WORK_GENERATION must be set by each recovery command")
     return runtime_env
 
 
@@ -32,6 +36,27 @@ def read_toml(path):
         if tomllib is not None:
             return tomllib.load(handle)
         return _DeploymentToml(handle.read().decode("utf-8")).parse()
+
+
+def runtime_config_path(home):
+    """Resolve the environment override or the checkout's default TOML."""
+    override = os.environ.get("PIKA_CONFIG")
+    if override == "":
+        return None
+    return home / Path(override).expanduser() if override is not None else home / "deploy/pika.toml"
+
+
+def load_runtime_environment(home):
+    """Fill missing process settings from the private deployment file."""
+    path = runtime_config_path(home)
+    if path is None:
+        return
+    try:
+        document = read_toml(path)
+    except FileNotFoundError:
+        return
+    for key, value in deployment_environment(document).items():
+        os.environ.setdefault(key, value)
 
 
 class _DeploymentToml:

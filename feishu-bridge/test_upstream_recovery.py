@@ -208,6 +208,191 @@ class NetworkTelemetryTest(unittest.TestCase):
             ]
         )
 
+    def test_silent_stall_requires_zero_output_tokens_and_no_visible_assistant_reply(self):
+        zero_usage = {
+            "window": {"tokens": 1048576},
+            "used": {
+                "kind": "estimate",
+                "usage": {
+                    "inputTokens": 274000,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "outputTokens": 0,
+                },
+            },
+        }
+
+        def inspect_raw(items, *, working=False, turn_fields=None):
+            prompt = f"飞书收件 {TICKET}/0。\n" + json.dumps({"content": "核对进展"}, ensure_ascii=False)
+            all_items = [
+                {
+                    "itemId": "user",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": prompt}]},
+                }
+            ] + list(items)
+            turn = {
+                "userItemId": "user",
+                "state": "completed",
+                "outcome": "success",
+                "contextUsage": zero_usage,
+                **(turn_fields or {}),
+            }
+            page = {"working": working, "latestTurn": {"itemId": "turn", "turn": turn}, "items": all_items}
+            with (
+                patch.object(telemetry, "_read_history", return_value=page),
+                patch.object(telemetry, "_current_options", return_value={}),
+            ):
+                return telemetry.inspect_live(OWNER_CHAT, TICKET)
+
+        # True silent stall cases: empty items, reasoning-only, tool-only, hidden assistant text.
+        for label, extra_items in (
+            ("empty", []),
+            (
+                "reasoning_only",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "reasoning",
+                            "blocks": [{"type": "text", "text": "thinking..."}],
+                        },
+                    }
+                ],
+            ),
+            (
+                "tool_only",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {"kind": "tool-call", "name": "read_file", "state": "completed"},
+                    }
+                ],
+            ),
+            (
+                "hidden_assistant",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "hidden": True,
+                            "blocks": [{"type": "text", "text": "internal"}],
+                        },
+                    }
+                ],
+            ),
+            (
+                "internal_visibility",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "visibility": "internal",
+                            "blocks": [{"type": "text", "text": "internal"}],
+                        },
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                res = inspect_raw(extra_items)
+                self.assertTrue(res["silent_stall"])
+                self.assertFalse(res["upstream_network_error"])
+                self.assertEqual(res["recovery_reason"], "silent_stall")
+                self.assertEqual(res["upstream_failure_key"], OWNER_CHAT + "/turn")
+
+        # False cases: NO_REPLY or normal reply, positive outputTokens, working, cancelled, error, network banner.
+        negative_cases = (
+            (
+                "no_reply",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{"type": "text", "text": "NO_REPLY"}],
+                        },
+                    }
+                ],
+                {},
+            ),
+            (
+                "visible_reply",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{"type": "text", "text": "已完成"}],
+                        },
+                    }
+                ],
+                {},
+            ),
+            (
+                "positive_output_tokens",
+                [],
+                {
+                    "turn_fields": {
+                        "contextUsage": {
+                            "window": {"tokens": 1048576},
+                            "used": {"kind": "estimate", "usage": {"inputTokens": 1000, "outputTokens": 12}},
+                        }
+                    }
+                },
+            ),
+            (
+                "report_without_output_tokens",
+                [],
+                {
+                    "turn_fields": {
+                        "contextUsage": {"used": {"kind": "report", "usedTokens": 80000, "windowTokens": 996147}}
+                    }
+                },
+            ),
+            ("still_working", [], {"working": True}),
+            ("cancelled", [], {"turn_fields": {"outcome": "cancelled"}}),
+            (
+                "explicit_turn_error",
+                [],
+                {"turn_fields": {"outcome": "failure", "error": {"message": "Quota exceeded"}}},
+            ),
+            (
+                "error_status_item",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {"kind": "status", "tone": "error", "text": "⚠ failed to construct executor"},
+                    }
+                ],
+                {"turn_fields": {"outcome": "failure"}},
+            ),
+            (
+                "network_banner",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{"type": "text", "text": "⚠ " + ERROR_TEXT}],
+                        },
+                    }
+                ],
+                {},
+            ),
+        )
+        for label, extra_items, kwargs in negative_cases:
+            with self.subTest(negative=label):
+                res = inspect_raw(extra_items, **kwargs)
+                self.assertFalse(res["silent_stall"])
+
 
 class RecoveryTest(unittest.TestCase):
     def setUp(self):
@@ -226,6 +411,7 @@ class RecoveryTest(unittest.TestCase):
         self.open = stack.enter_context(patch.object(windows, "open_window_for_target", side_effect=self.open_window))
         self.histories = {}
         self.history = stack.enter_context(patch.object(telemetry, "_read_history", side_effect=self.history_page))
+        stack.enter_context(patch.object(telemetry.orca_runtime, "call", return_value={}))
         self.db = bridge.open_bridge()
         self.addCleanup(lambda: self.db.close())
         self.event = {
@@ -292,7 +478,7 @@ class RecoveryTest(unittest.TestCase):
         self.set_history(FALLBACK_CHAT, "initializer")
         return {"marker": kwargs["marker"], "session": FALLBACK_CHAT}
 
-    def history_page(self, session, deadline, limit):
+    def history_page(self, session, deadline, limit, *, ticket=None):
         self.assert_unlocked()
         return self.histories[session]
 
@@ -424,6 +610,31 @@ class RecoveryTest(unittest.TestCase):
         self.assertIsNone(self.state())
         self.send.assert_called_once()
         self.open.assert_called_once()
+
+    def test_unsubmitted_fallback_restores_generation_when_worker_lookup_goes_offline(self):
+        from test_telemetry_triage import cli_result
+
+        self.retry_original()
+
+        def open_then_bind_worker(db, **kwargs):
+            result = self.open_window(db, **kwargs)
+            with db:
+                db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+            return result
+
+        self.open.side_effect = open_then_bind_worker
+        with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+            self.failure("retry")
+        self.assertEqual(self.state(), ("fallback_opening", 2, self.now + 10, FALLBACK_CHAT))
+        self.assertEqual(self.db.execute("SELECT generation FROM work WHERE ticket=?", (TICKET,)).fetchone(), (0,))
+        self.send.assert_called_once()
+
+        self.now += 10
+        with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
+        self.open.assert_called_once()
+        self.assertEqual(self.send.call_count, 2)
 
     def test_worker_failure_uses_original_window_turn_for_retry_fence(self):
         self.set_history(OWNER_CHAT, "task")
@@ -962,7 +1173,9 @@ class RecoveryTest(unittest.TestCase):
         ):
             self.failure("fallback", FALLBACK_CHAT)
             with self.db:
-                self.db.execute("UPDATE progress_cards SET task_origin=NULL WHERE ticket=?", (TICKET,))
+                self.db.execute(
+                    "UPDATE progress_cards SET task_origin=NULL, live_translation=NULL WHERE ticket=?", (TICKET,)
+                )
                 self.db.execute(
                     "INSERT OR REPLACE INTO progress_live VALUES (?,?,?,?)", (TICKET, None, None, "Retrying")
                 )
@@ -1128,8 +1341,12 @@ class RecoveryTest(unittest.TestCase):
 
     def test_reopens_database_before_deadline_and_reuses_key_after_lost_commit(self):
         self.failure("original")
+        with self.db:
+            self.db.execute("ALTER TABLE upstream_recoveries DROP COLUMN retry_worker")
+            self.db.execute("ALTER TABLE upstream_recoveries DROP COLUMN compact_operation_id")
         self.db.close()
         self.db = bridge.open_bridge()
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (20261212,))
         self.now += 9
         bridge.quiet_updates(self.db)
         self.send.assert_not_called()
@@ -1155,7 +1372,35 @@ class RecoveryTest(unittest.TestCase):
         self.open.assert_not_called()
         self.assertEqual(self.send.call_count, 2)
 
+    def test_same_version_upgrade_replays_legacy_retry_with_a_bound_worker(self):
+        from test_telemetry_triage import cli_result
+
+        self.failure("original")
+        request_id = "00000000-0000-4000-8000-000000000001"
+        with self.db:
+            self.db.execute("ALTER TABLE upstream_recoveries DROP COLUMN retry_worker")
+            self.db.execute(
+                """UPDATE upstream_recoveries SET stage='retry_dispatching',next_retry_at=0,request_id=?,
+                prompt='Continue the original ticket' WHERE ticket=?""",
+                (request_id, TICKET),
+            )
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.db.close()
+        self.db = bridge.open_bridge()
+        with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
+            bridge.quiet_updates(self.db)
+        self.send.assert_called_once_with(OWNER_CHAT, "Continue the original ticket", request_id)
+        self.assertEqual(self.state()[0], "retried")
+        self.assertEqual(
+            self.db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone(),
+            ("dispatch:ctx_example",),
+        )
+
     def test_restart_reconciles_retry_already_visible_in_orca_queue_without_sending(self):
+        from test_telemetry_triage import cli_result
+
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_previous' WHERE ticket=?", (TICKET,))
         self.failure("original")
         self.now += 10
 
@@ -1166,16 +1411,25 @@ class RecoveryTest(unittest.TestCase):
                 "original",
                 queued=[{"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": prompt}]}}],
             )
+            with self.db:
+                self.db.execute("UPDATE work SET worker='dispatch:ctx_replacement' WHERE ticket=?", (TICKET,))
             raise SystemExit("simulated exit after Orca queued the retry")
 
         self.send.side_effect = crash_after_queue
-        with self.assertRaises(SystemExit):
+        with (
+            patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})),
+            self.assertRaises(SystemExit),
+        ):
             bridge.quiet_updates(self.db)
         self.db.close()
         self.db = bridge.open_bridge()
         bridge.quiet_updates(self.db)
         self.assertEqual(self.state()[0], "retried")
         self.send.assert_called_once()
+        self.assertEqual(
+            self.db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone(),
+            ("dispatch:ctx_replacement",),
+        )
 
     def test_confirmed_send_failure_switches_to_fallback_and_launch_failure_fuses(self):
         self.failure("original")
@@ -1277,3 +1531,770 @@ class OrcaRecoverySendTest(unittest.TestCase):
             self.assertEqual(requests[0], requests[1])
             self.assertEqual(requests[0]["method"], "agent.send")
             self.assertEqual(requests[0]["orchestrationRequestId"], request_id)
+
+
+class SilentStallRecoveryTest(RecoveryTest):
+    def accept_compaction(
+        self, session, send_fn, operation_id="compact-operation-example", *, delivery="admitted_submitted"
+    ):
+        receipt = {"orcaSessionId": session, "chat": {"operationId": operation_id}, "delivery": delivery}
+        with patch.object(windows, "cli", return_value={"status": "accepted", "receipt": receipt}) as cli:
+            send_fn(session, "/compact")
+        cli.assert_called_once_with("agent", "send", "orca_session_id:" + session, "/compact")
+        return "orca:" + operation_id
+
+    def stall(self, turn, session=OWNER_CHAT, *, worker_activity_unknown=False):
+        self.set_history(session, turn)
+        (owner,) = self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone()
+        self.live = {
+            "upstream_network_error": False,
+            "silent_stall": True,
+            "recovery_reason": "silent_stall",
+            "upstream_failure_key": f"{session}/{turn}",
+            "owner_turn_identity": telemetry.history_turn_identity(self.histories[owner]),
+            "session_idle_seconds": 1000,
+            "worker_terminal_state": "",
+            "worker_activity_unknown": worker_activity_unknown,
+        }
+        bridge.quiet_updates(self.db, self.activity)
+
+    def test_silent_stall_waits_while_worker_activity_cannot_be_verified(self):
+        with patch.object(bridge, "finish_progress") as finish:
+            self.stall("stalled-1", worker_activity_unknown=True)
+            finish.assert_not_called()
+        self.assertIsNone(self.state())
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+        self.stall("stalled-1")
+        self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 5, None))
+
+    def test_pending_retry_rechecks_worker_before_compaction_and_delivery(self):
+        from test_telemetry_triage import cli_result
+
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.stall("stalled-1")
+        self.now += 5
+        self.set_history(FALLBACK_CHAT, "child", queued=[{"text": "Follow up"}])
+        unavailable = OSError("worker lookup unavailable")
+        finished = cli_result({"dispatch": {"status": "completed"}})
+        queued = cli_result({"dispatch": {"sessionId": FALLBACK_CHAT, "status": "running"}})
+        with (
+            patch.object(
+                telemetry.subprocess, "run", side_effect=[unavailable, queued, finished, unavailable, finished]
+            ),
+            patch.object(windows, "compact_session", return_value={"action": "settled"}) as compact,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            compact.assert_not_called()
+            self.send_rpc.assert_not_called()
+
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_dispatching", 1))
+            compact.assert_called_once()
+            self.send.assert_not_called()
+
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retried", 1, 0, None))
+            compact.assert_called_once()
+            self.send.assert_called_once()
+            self.assertEqual(self.db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone(), (None,))
+
+    def test_silent_stall_compacts_retries_then_falls_back_to_hot_standby_then_fuses(self):
+        self.stall("stalled-1")
+        self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 5, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRY_WAITING)
+
+        # Backoff not elapsed yet.
+        self.now += 4.9
+        self.stall("stalled-1")
+        self.send.assert_not_called()
+
+        def fake_compact(session, *, db=None, **kwargs):
+            self.assert_unlocked()
+            self.assertEqual(session, OWNER_CHAT)
+            self.assertTrue(kwargs.get("force"))
+            user_item = self.accept_compaction(session, kwargs["send_fn"])
+            self.histories[OWNER_CHAT] = {
+                "working": False,
+                "queuedMessages": [],
+                "hasOlder": False,
+                "latestTurn": {
+                    "itemId": "compact-item",
+                    "turn": {"turnId": "compact-turn", "userItemId": user_item, "state": "completed"},
+                },
+                "items": [
+                    {
+                        "itemId": user_item,
+                        "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                    }
+                ],
+            }
+            return {"action": "compacted", "used_tokens_before": 274000, "used_tokens_after": 32000}
+
+        self.now += 0.2
+        with patch.object(windows, "compact_session", side_effect=fake_compact) as compact_mock:
+            self.stall("stalled-1")
+        compact_mock.assert_called_once()
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.send.call_args.args[0], OWNER_CHAT)
+        self.assertIn("静默恢复1", self.send.call_args.args[1])
+        self.assertIn("/compact", self.send.call_args.args[1])
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED)
+        self.open.assert_not_called()
+
+        # Second silent stall on retried turn opens a default hot-standby window (not forced Codex override).
+        self.stall("stalled-2")
+        self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
+        self.open.assert_called_once()
+        self.assertEqual(self.open.call_args.kwargs["title"], "静默恢复")
+        self.assertNotIn("agent", self.open.call_args.kwargs)
+        self.assertNotIn("model", self.open.call_args.kwargs)
+        self.assertEqual(self.send.call_args.args[0], FALLBACK_CHAT)
+        self.assertIn("静默恢复2", self.send.call_args.args[1])
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_FALLBACK)
+
+        # Third silent stall fuses to orange card and stops further retries.
+        with patch.object(bridge, "finish_progress", wraps=bridge.finish_progress) as finish:
+            self.stall("stalled-3", FALLBACK_CHAT)
+            self.stall("stalled-3", FALLBACK_CHAT)
+            self.assertEqual(finish.call_count, 1)
+        self.assertEqual(self.state(), ("fused", 2, 0, FALLBACK_CHAT))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_FUSED)
+        self.assertEqual(self.cards.call_args.kwargs["header_template"], "orange")
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_silent_stall_compact_error_still_retries_once(self):
+        self.stall("stalled-1")
+        self.now += 5
+        with patch.object(windows, "compact_session", return_value={"action": "failed", "reason": "send_error"}):
+            self.stall("stalled-1")
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
+        self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_silent_stall_does_not_report_compaction_when_history_is_unchanged(self):
+        self.stall("stalled-1")
+        self.now += 5
+        with patch.object(windows, "compact_session", return_value={"action": "settled"}):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
+        self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_silent_stall_retry_reports_confirmed_same_turn_compaction(self):
+        self.stall("stalled-1")
+        self.now += 5
+        with patch.object(windows, "compact_session", return_value={"action": "compacted"}):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED)
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_completed_compaction_with_unlinked_receipt_reports_uncertainty(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def compact(session, **kwargs):
+            with patch.object(
+                windows, "cli", return_value={"status": "accepted", "receipt": {"orcaSessionId": session}}
+            ):
+                kwargs["send_fn"](session, "/compact")
+            self.set_history(session, "compact-item", turn="compact-turn")
+            history = self.histories[session]
+            history["latestTurn"]["turn"].update(userItemId="compact-message", state="completed")
+            history["items"] = [
+                {
+                    "itemId": "compact-message",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            return {"action": "compacted"}
+
+        with patch.object(windows, "compact_session", side_effect=compact) as submit:
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 60
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        submit.assert_called_once()
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_cancelled_compact_turn_retries_without_claiming_success(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def compact(session, **kwargs):
+            user_item = self.accept_compaction(session, kwargs["send_fn"])
+            self.set_history(session, "compact-item", turn="compact-turn")
+            history = self.histories[session]
+            history["latestTurn"]["turn"].update(userItemId=user_item, state="cancelled")
+            history["items"] = [
+                {
+                    "itemId": user_item,
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            return {"action": "settled"}
+
+        with patch.object(windows, "compact_session", side_effect=compact):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.send.assert_called_once()
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
+        self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_resumes_completed_compaction_after_history_read_fails(self):
+        self.stall("stalled-1")
+        self.now += 5
+        read_history = progress_monitor._read_owner_history
+        fail_next_read = False
+
+        def flaky_history(bridge, session):
+            nonlocal fail_next_read
+            if fail_next_read:
+                fail_next_read = False
+                raise progress_monitor.RecoveryHistoryUnavailable()
+            return read_history(bridge, session)
+
+        def compact(session, **kwargs):
+            nonlocal fail_next_read
+            user_item = self.accept_compaction(session, kwargs["send_fn"])
+            fail_next_read = True
+            self.set_history(session, "compact-item", turn="compact-turn")
+            self.histories[session]["latestTurn"]["turn"].update(userItemId=user_item, state="completed")
+            self.histories[session]["items"] = [
+                {
+                    "itemId": user_item,
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            return {"action": "compacted"}
+
+        with (
+            patch.object(windows, "compact_session", side_effect=compact) as compact_call,
+            patch.object(progress_monitor, "_read_owner_history", side_effect=flaky_history),
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            self.send.assert_not_called()
+            bridge.quiet_updates(self.db, self.activity)
+        compact_call.assert_called_once()
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_silent_stall_compact_timeout_defers_once_then_escalates_to_hot_standby(self):
+        self.stall("stalled-1")
+        self.now += 5
+        operation_id = "compact-operation-example"
+
+        def compact_timeout(session, **kwargs):
+            self.accept_compaction(session, kwargs["send_fn"], operation_id)
+            self.histories[OWNER_CHAT] = {
+                "working": True,
+                "fence": 9,
+                "queuedMessages": [],
+                "hasOlder": False,
+                "latestTurn": {"itemId": "compact-stuck", "turn": {"turnId": "compact-turn-9", "userItemId": "u-c"}},
+                "submissions": [
+                    {"clientMessageId": operation_id, "providerItemId": "u-c", "dispatchState": "accepted"}
+                ],
+                "items": [
+                    {
+                        "itemId": "u-c",
+                        "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                    }
+                ],
+            }
+            return {"action": "timeout", "reason": "wait_timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=compact_timeout) as compact_mock:
+            bridge.quiet_updates(self.db, self.activity)
+        compact_mock.assert_called_once()
+        self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+        self.assertEqual(
+            self.db.execute("SELECT compacted FROM upstream_recoveries WHERE ticket=?", (TICKET,)).fetchone(), (2,)
+        )
+        self.send.assert_not_called()
+
+        # After 10s, /compact is still stuck -> cancel best-effort and escalate to hot-standby without re-compacting.
+        self.now += 10
+
+        def cancel_compaction(*args, **kwargs):
+            self.histories[OWNER_CHAT]["working"] = False
+
+        with (
+            patch.object(windows, "compact_session", side_effect=AssertionError("must not re-compact")),
+            patch.object(windows.orca_runtime, "mutate_session", side_effect=cancel_compaction) as cancel,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+        cancel.assert_called_once_with("agentSession.cancel", OWNER_CHAT, 9, {"turnId": "compact-turn-9"}, timeout=4)
+        self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
+        self.open.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_restarted_recovery_never_cancels_or_adopts_manual_compaction(self):
+        self.stall("stalled-1")
+        self.now += 5
+        self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn", working=True)
+        history = self.histories[OWNER_CHAT]
+        history["fence"] = 9
+        history["latestTurn"]["turn"]["userItemId"] = "compact-message"
+        history["items"] = [
+            {
+                "itemId": "compact-message",
+                "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+            }
+        ]
+        with self.db:
+            self.db.execute(
+                "UPDATE upstream_recoveries SET compacted=4,updated_at=? WHERE ticket=?",
+                (self.now, TICKET),
+            )
+        self.db.close()
+        self.db = bridge.open_bridge()
+        with patch.object(windows.orca_runtime, "mutate_session") as cancel:
+            bridge.quiet_updates(self.db, self.activity)
+            self.now += 10
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 10
+            history["working"] = False
+            history["latestTurn"]["turn"]["state"] = "completed"
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 40
+            bridge.quiet_updates(self.db, self.activity)
+        cancel.assert_not_called()
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        self.assertEqual(
+            self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone(), (OWNER_CHAT,)
+        )
+        self.open.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_silent_stall_manual_owner_continuation_during_compact_aborts_recovery(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def owner_interrupts(session, **kwargs):
+            queued = [
+                {
+                    "itemId": self.accept_compaction(session, kwargs["send_fn"], delivery="admitted_queued"),
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            self.set_history(OWNER_CHAT, "manual-msg", turn="manual-turn", working=True, queued=queued)
+            self.histories[OWNER_CHAT]["fence"] = 9
+            return {"action": "timeout"}
+
+        with (
+            patch.object(windows, "compact_session", side_effect=owner_interrupts),
+            patch.object(windows.orca_runtime, "mutate_session") as cancel,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+        cancel.assert_not_called()
+        self.assertEqual(self.state(), ("manual_compaction_pending", 1, 0, None))
+        self.assertEqual(
+            self.db.execute(
+                "SELECT compact_operation_id FROM upstream_recoveries WHERE ticket=?", (TICKET,)
+            ).fetchone(),
+            ("compact-operation-example",),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+            (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED,),
+        )
+        supplement = "c" * 48
+        extra = dict(self.event, message_id="om_extra", reply_to=self.event["message_id"], content="补充：检查手机端")
+        bridge.sent_schema(self.db)
+        bridge.choices.schema(self.db)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
+                (supplement, extra["message_id"], json.dumps(extra)),
+            )
+            bridge.conversation.register(self.db, supplement, extra, bridge.OWNER_SCOPE)
+        with (
+            patch.object(bridge, "_runtime_wake", MagicMock()),
+            patch.object(bridge._acks, "submit"),
+            patch.object(bridge._callbacks, "submit", side_effect=lambda callback: callback()),
+            patch.object(bridge, "quoted_message", return_value=None),
+            patch.object(windows, "send") as forward,
+        ):
+            self.assertTrue(bridge.link_supplement(self.db, supplement, extra, silent=True))
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[0], OWNER_CHAT)
+        self.assertIn(TICKET, forward.call_args.args[1])
+
+        bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state()[:2], ("manual_compaction_pending", 1))
+        owner = self.histories[OWNER_CHAT]
+        owner["queuedMessages"] = []
+        owner["latestTurn"]["turn"]["userItemId"] = "manual-user"
+        owner["items"] = [{"itemId": "manual-user", "body": {"blocks": [{"text": "Continue checking the draft"}]}}]
+        self.now += 10
+        bridge.quiet_updates(self.db, self.activity)
+        self.assertIsNone(self.state())
+        self.assertNotEqual(
+            self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+            (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED,),
+        )
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_model_retry_waits_for_pending_compaction_before_queuing_replacement(self):
+        self.stall("stalled-1")
+        self.now += 5
+        message = {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}
+
+        def queue_compact(session, **kwargs):
+            message["itemId"] = self.accept_compaction(session, kwargs["send_fn"], delivery="admitted_queued")
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=queue_compact):
+            bridge.quiet_updates(self.db, self.activity)
+        self.now += 60
+        bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state()[0], "fused_uncertain")
+        generation = bridge.model_switch.get_work_generation(self.db, TICKET)
+
+        picker = "om_picker"
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_retry_pickers(mid,ticket,source_card) VALUES (?,?,?)", (picker, TICKET, "om_card")
+            )
+        with patch.object(bridge, "notice") as notice, patch.object(bridge, "replace_control_card"):
+            self.assertFalse(
+                bridge.queue_progress_retry(
+                    self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                )
+            )
+            self.assertEqual(notice.call_args.args[1], bridge.RETRY_STOP_UNCONFIRMED)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (0,))
+            self.assertEqual(bridge.model_switch.get_work_generation(self.db, TICKET), generation)
+            self.assertEqual(self.state()[0], "fused_uncertain")
+
+            self.set_history(OWNER_CHAT, "manual-item", turn="manual-turn", working=True)
+            manual = self.histories[OWNER_CHAT]
+            manual["fence"] = 1
+            manual["latestTurn"]["turn"]["userItemId"] = "manual-user"
+            manual["items"] = [
+                {
+                    "itemId": "manual-user",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"text": f"飞书收件 {TICKET}/0。"}]},
+                }
+            ]
+            with self.db:
+                self.db.execute(
+                    "UPDATE upstream_recoveries SET stage='manual_compaction_pending' WHERE ticket=?", (TICKET,)
+                )
+                self.db.execute(
+                    "UPDATE progress_cards SET stage=?,finish_color=NULL WHERE ticket=?",
+                    (progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED, TICKET),
+                )
+
+            def cancel_manual(*args, **kwargs):
+                manual["working"] = False
+                return {"cancelled": True}
+
+            with (
+                patch.object(windows.orca_runtime, "mutate_session", side_effect=cancel_manual) as cancel,
+                patch.object(progress_monitor.time, "sleep"),
+            ):
+                self.assertTrue(
+                    bridge.queue_progress_retry(
+                        self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                    )
+                )
+            cancel.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (1,))
+        self.assertEqual(self.state()[0], "superseded")
+        self.assertEqual(
+            self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+            ("正在继续处理",),
+        )
+
+    def test_late_compaction_refuses_retry_without_replacing_the_executor(self):
+        self.set_history(OWNER_CHAT, "manual")
+        idle = self.histories[OWNER_CHAT]
+        queued = dict(idle, queuedMessages=[{"body": {"blocks": [{"type": "text", "text": "/compact"}]}}])
+        picker = "om_picker"
+        label = progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:example' WHERE ticket=?", (TICKET,))
+            self.db.execute("UPDATE progress_cards SET stage=? WHERE ticket=?", (label, TICKET))
+            self.db.execute(
+                """INSERT INTO upstream_recoveries(ticket,stage,updated_at,compacted)
+                VALUES (?,'manual_compaction_pending',?,4)""",
+                (TICKET, self.now),
+            )
+            self.db.execute(
+                "INSERT INTO progress_retry_pickers(mid,ticket,source_card) VALUES (?,?,?)", (picker, TICKET, "om_card")
+            )
+        generation = bridge.model_switch.get_work_generation(self.db, TICKET)
+        for route in ("card", "slash"):
+            with (
+                self.subTest(route=route),
+                patch.object(telemetry, "_read_history", side_effect=[idle, queued]),
+                patch.object(windows.orca_runtime, "mutate_session") as mutate,
+                patch.object(windows, "cli") as worker_stop,
+                patch.object(bridge, "notice"),
+            ):
+                if route == "card":
+                    self.assertFalse(
+                        bridge.queue_progress_retry(
+                            self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                        )
+                    )
+                else:
+                    slash = dict(self.event, message_id="om_manual", content="/retry sol")
+                    self.assertEqual(
+                        bridge.queue_slash_retry(self.db, "manual", slash, "sol", explicit_origin_ticket=TICKET),
+                        (False, bridge.RETRY_STOP_UNCONFIRMED),
+                    )
+                mutate.assert_not_called()
+                worker_stop.assert_not_called()
+                self.assertEqual(bridge.model_switch.get_work_generation(self.db, TICKET), generation)
+                self.assertEqual(self.state()[0], "manual_compaction_pending")
+                self.assertEqual(
+                    self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(), (label,)
+                )
+                self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (0,))
+
+    def test_model_retry_checks_owner_for_compaction_without_a_recovery_row(self):
+        self.set_history(
+            OWNER_CHAT,
+            "manual-turn",
+            queued=[{"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}],
+        )
+        picker = "om_picker"
+        value = {"ticket": TICKET, "argument": "sol"}
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_retry_pickers(mid,ticket,source_card) VALUES (?,?,?)", (picker, TICKET, "om_card")
+            )
+        with patch.object(bridge, "notice") as notice, patch.object(bridge, "replace_control_card"):
+            for state in ("claimed", "done"):
+                with self.subTest(state=state):
+                    with self.db:
+                        self.db.execute("UPDATE inbox SET state=? WHERE ticket=?", (state, TICKET))
+                    self.assertIsNone(self.state())
+                    self.assertFalse(bridge.queue_progress_retry(self.db, {"message_id": picker}, value, self.event))
+                    self.assertEqual(notice.call_args.args[1], bridge.RETRY_STOP_UNCONFIRMED)
+                    self.assertEqual(
+                        self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (0,)
+                    )
+            self.set_history(OWNER_CHAT, "compaction-complete")
+            self.assertTrue(bridge.queue_progress_retry(self.db, {"message_id": picker}, value, self.event))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (1,))
+
+    def test_silent_recovery_waits_for_owned_compact_queued_behind_manual_compaction(self):
+        self.stall("stalled-1")
+        self.now += 5
+        message = {
+            "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+        }
+
+        def queue_compact(session, **kwargs):
+            message["itemId"] = self.accept_compaction(session, kwargs["send_fn"])
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=queue_compact) as compact:
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.send.assert_not_called()
+            self.now += 10
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.send.assert_not_called()
+            self.now += 10
+            manual = {"itemId": "manual-message", "body": message["body"]}
+            self.set_history(OWNER_CHAT, "manual-item", working=True, queued=[{"body": message["body"]}])
+            history = self.histories[OWNER_CHAT]
+            history["latestTurn"]["turn"]["userItemId"] = manual["itemId"]
+            history["items"] = [manual]
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+
+            self.now += 10
+            self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn", working=True)
+            history = self.histories[OWNER_CHAT]
+            history["latestTurn"]["turn"].update(userItemId=message["itemId"], state="running")
+            history["items"] = [message]
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.send.assert_not_called()
+
+            self.now += 10
+            history["working"] = False
+            history["latestTurn"]["turn"]["state"] = "completed"
+            bridge.quiet_updates(self.db, self.activity)
+        compact.assert_called_once()
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.send.assert_called_once()
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+        self.open.assert_not_called()
+
+    def test_silent_recovery_reports_queued_compact_expiry_during_worker_lookup_outage(self):
+        from test_telemetry_triage import cli_result
+
+        self.stall("stalled-1")
+        self.now += 5
+        message = {
+            "itemId": "compact-message",
+            "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+        }
+
+        def queue_compact(session, **kwargs):
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with (
+            patch.object(windows, "compact_session", side_effect=queue_compact) as compact,
+            patch.object(windows.orca_runtime, "mutate_session") as mutate,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+            self.histories[OWNER_CHAT]["queuedMessages"].append(
+                {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "Follow up"}]}}
+            )
+            self.now += 10
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 50
+            with self.db:
+                self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+            self.set_history(FALLBACK_CHAT, "active-child", working=True)
+            active = cli_result({"dispatch": {"sessionId": FALLBACK_CHAT, "status": "running"}})
+            with patch.object(telemetry.subprocess, "run", return_value=active):
+                bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+                bridge.quiet_updates(self.db, self.activity)
+                self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.UPSTREAM_UNCERTAIN)
+        compact.assert_called_once()
+        mutate.assert_not_called()
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_completed_queued_compaction_survives_worker_lookup_outage_at_deadline(self):
+        from test_telemetry_triage import cli_result
+
+        self.stall("stalled-1")
+        self.now += 5
+        message = {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}
+
+        def queue_compact(session, **kwargs):
+            message["itemId"] = self.accept_compaction(session, kwargs["send_fn"], delivery="admitted_queued")
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=queue_compact):
+            bridge.quiet_updates(self.db, self.activity)
+        self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
+        completed = self.histories[OWNER_CHAT]
+        completed["latestTurn"]["turn"].update(userItemId=message["itemId"], state="completed")
+        completed["items"] = [message]
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.db.close()
+        self.db = bridge.open_bridge()
+        self.now += 60
+        with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+            self.histories[OWNER_CHAT] = {}
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            self.histories[OWNER_CHAT] = completed
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+        self.send.assert_not_called()
+
+        with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.send.assert_called_once()
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_running_compaction_at_deadline_reports_uncertainty_without_cancellation(self):
+        self.stall("stalled-1")
+        with self.db:
+            self.db.execute("UPDATE upstream_recoveries SET compacted=2 WHERE ticket=?", (TICKET,))
+        history = self.histories[OWNER_CHAT]
+        history.update(working=True, fence=1)
+        history["latestTurn"]["turn"]["userItemId"] = "compact-message"
+        history["items"] = [
+            {
+                "itemId": "compact-message",
+                "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+            }
+        ]
+        self.now += 60
+        with patch.object(windows.orca_runtime, "mutate_session") as mutate:
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        mutate.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_restarted_compaction_can_observe_expired_queue_during_worker_lookup_outage(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def crash_after_queue(session, **kwargs):
+            self.histories[session]["queuedMessages"] = [
+                {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}
+            ]
+            raise SystemExit("simulated exit before recording compaction admission")
+
+        with patch.object(windows, "compact_session", side_effect=crash_after_queue), self.assertRaises(SystemExit):
+            bridge.quiet_updates(self.db, self.activity)
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.db.close()
+        self.db = bridge.open_bridge()
+        self.now += 60
+        with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_intervening_owner_turn_prevents_compaction_and_automatic_retry(self):
+        self.stall("stalled-1")
+        self.now += 5
+        newer = {
+            "working": False,
+            "latestTurn": {"itemId": "manual-item", "turn": {"turnId": "manual-turn", "state": "completed"}},
+        }
+
+        def read_newer(session, **kwargs):
+            self.histories[session] = newer
+            self.live = {}
+            return newer
+
+        with (
+            patch.object(windows, "_read_history_page", side_effect=read_newer),
+            patch.object(windows, "send") as send_compact,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertIsNone(self.state())
+        send_compact.assert_not_called()
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_non_owner_silent_stall_finishes_orange_without_owner_recovery(self):
+        self.group_event(sender="ou_member")
+        self.stall("member-stalled")
+        self.assertIsNone(self.state())
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_INTERRUPTED_REPLY)
+        self.assertEqual(self.cards.call_args.kwargs["header_template"], "orange")

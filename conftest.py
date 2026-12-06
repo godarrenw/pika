@@ -43,6 +43,7 @@ def pytest_configure(config):
     root = Path(scratch.name) / "pika"
     root.mkdir()
     env.setenv("PIKA_HOME", str(root))
+    env.setenv("PIKA_CONFIG", "")
     for key, value in TEST_SETTINGS.items():
         env.setenv(key, value)
 
