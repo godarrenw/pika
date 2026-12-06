@@ -1,5 +1,6 @@
 """Sentinel hot paths and failure recovery with isolated SQLite files and stub clients."""
 
+from collections.abc import Mapping
 from contextlib import ExitStack, closing, redirect_stderr
 import io
 import json
@@ -51,24 +52,31 @@ class SentinelRegressionTests(unittest.TestCase):
     def test_10000_context_lookups_in_a_single_chat(self):
         mids = [f"om_{i}" for i in range(10_000)]
         rows = [dict(message_id=mid, ts=1_700_000_000 + i, sender="s", text=str(i)) for i, mid in enumerate(mids)]
-        index = watcher._build_chat_context_index(
+        positions, messages = watcher._build_chat_context_index(
             {"groups": [{"kind": "messages", "chat_id": "oc_lab", "items": rows}]}
         )
+        chat = positions["oc_lab"]
+        accesses = []
 
-        def lookup():
-            return [
-                watcher._recent_context_for(
-                    index, chat_key="oc_lab", message_id=mid, stamp=None, sender_name="s", body="", reply_to_id=None
-                )
-                for mid in mids
-            ]
+        class LookupOnly(Mapping):
+            def __getitem__(self, key):
+                accesses.append(key)
+                return chat[key]
 
-        result = lookup()
-        self.assertEqual(result[0], ((), None))
-        self.assertEqual(result[-1][0], tuple(f"s: {i}" for i in range(9994, 9999)))
-        elapsed = median_ms(lookup)
-        print(f"10k context lookups (prebuilt index, median): {elapsed:.3f} ms", file=sys.stderr)
-        self.assertLessEqual(elapsed, 3.0)
+            def __len__(self):
+                return len(chat)
+
+            def __iter__(self):
+                raise AssertionError("context lookup must not scan the chat")
+
+        index = {"oc_lab": LookupOnly()}, messages
+        for i, mid in enumerate(mids):
+            context = watcher._recent_context_for(
+                index, chat_key="oc_lab", message_id=mid, stamp=None, sender_name="s", body="", reply_to_id=None
+            )
+            self.assertIs(context, chat[mid]["context"])
+            self.assertEqual(context, (tuple(f"s: {j}" for j in range(max(0, i - 5), i)), None))
+        self.assertEqual(accesses, mids)
 
     def trace_bridge_reads(self, statements):
         connect = patrol.connect

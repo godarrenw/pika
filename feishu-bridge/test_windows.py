@@ -971,8 +971,8 @@ class WindowTests(unittest.TestCase):
             },
             {"working": False, "latestTurn": {"itemId": "t1", "turn": {"state": "running", "contextUsage": high_cu}}},
         ]
-        for page in busy_pages:
-            with self.subTest(page=page):
+        for index, page in enumerate(busy_pages):
+            with self.subTest(case=index):
                 res = windows.maybe_compact_session(
                     "sess-busy", db=self.db, history=page, send_fn=lambda *a: self.fail("should not send")
                 )

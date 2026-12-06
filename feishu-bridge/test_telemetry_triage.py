@@ -1079,8 +1079,8 @@ class TelemetryTest(unittest.TestCase):
             ({"worker": {"state": "released"}, "projection": {"outcome": "succeeded"}}, False),
             ({"dispatch": {"status": "dispatched"}, "projection": {"liveness": {"verdict": "dead"}}}, False),
         ]
-        for payload, expected in cases:
-            with self.subTest(payload=payload), patch.object(telemetry, "_cli", return_value=payload):
+        for index, (payload, expected) in enumerate(cases):
+            with self.subTest(case=index), patch.object(telemetry, "_cli", return_value=payload):
                 self.assertEqual(telemetry.is_worker_active("dispatch:ctx_example"), expected)
         with patch.object(telemetry, "_cli", side_effect=OSError("offline")):
             self.assertFalse(telemetry.is_worker_active("dispatch:ctx_example"))
