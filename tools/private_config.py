@@ -5,6 +5,11 @@ import os
 from pathlib import Path
 import re
 
+if __package__:
+    from .pika_deploy_config import load_runtime_environment
+else:
+    from pika_deploy_config import load_runtime_environment
+
 
 def directory(key, default):
     return Path(os.environ.get(key) or default).expanduser().absolute()
@@ -20,6 +25,7 @@ def names_pattern(names):
 
 
 HOME = directory("PIKA_HOME", Path(__file__).resolve().parents[1])
+load_runtime_environment(HOME)
 WORKSPACE_ROOT = directory("PIKA_WORKSPACE_ROOT", Path.home() / "code")
 BRAIN_ROOT = directory("PIKA_LARK_BRAIN_ROOT", WORKSPACE_ROOT / "lark-brain")
 IDEASHELL_ROOT = directory("PIKA_IDEASHELL_ROOT", WORKSPACE_ROOT / "ideashell-pipeline")

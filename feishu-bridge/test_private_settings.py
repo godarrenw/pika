@@ -47,6 +47,7 @@ def test_worker_cli_uses_private_deployment_settings_with_explicit_env_precedenc
     private.mkdir()
     (private / "bridge.json").write_text(json.dumps({"url": "https://connector.orca.dev/hooks/wh_example?key=test"}))
     env = dict(os.environ, PIKA_HOME=str(tmp_path))
+    env.pop("PIKA_CONFIG", None)
     del env["PIKA_WEBHOOK_ID"]
     for override, expected in ((None, True), ("wh_different", False)):
         if override:

@@ -4,9 +4,9 @@ import argparse
 import os
 import sys
 
+from bridge_settings import HOOK_ID as HOOK_ID, PRIVATE
 
 ARTIFACT_COMMANDS = ("send-image", "send-file", "publish-doc")
-HOOK_ID = os.environ.get("PIKA_WEBHOOK_ID", "").strip()
 JOINED = "all_joined"
 
 
@@ -132,6 +132,8 @@ def parse_args(argv=None):
                     route.add_argument("--file-type", choices=("doc", "mp4", "opus", "pdf", "ppt", "stream", "xls"))
         elif cmd in TICKET_COMMANDS or cmd == "clear-typing":
             route.add_argument("ticket")
+            if cmd == "reply":
+                route.add_argument("--final", action="store_true")
             if cmd in ("recall", "attach", "follow"):
                 route.add_argument("argument")
             if cmd == "group-result":
@@ -161,25 +163,10 @@ def print_status(path, cfg, selector):
 def main(argv=None):
     os.umask(0o077)
     args = parse_args(argv)
-    from pathlib import Path
-
-    checkout = Path(__file__).resolve().parents[1]
-    home = Path(os.environ.get("PIKA_HOME") or checkout).expanduser()
-    override = os.environ.get("PIKA_CONFIG")
-    config = Path(override).expanduser() if override else home / "deploy/pika.toml"
-    if override or config.is_file():
-        # Workers run these commands independently of the installed LaunchAgents.
-        sys.path.insert(0, str(checkout))
-        from tools.pika_deploy_config import deployment_environment, read_toml
-
-        for key, value in deployment_environment(read_toml(config)).items():
-            os.environ.setdefault(key, value)
-        global HOOK_ID
-        HOOK_ID = os.environ.get("PIKA_WEBHOOK_ID", "").strip()
     if args.cmd == "status":
         import json
 
-        path = home / ".pika-feishu" / "bridge.json"
+        path = PRIVATE / "bridge.json"
         try:
             cfg = json.loads(path.read_text())
         except FileNotFoundError:

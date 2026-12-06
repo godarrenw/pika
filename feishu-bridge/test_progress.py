@@ -243,7 +243,13 @@ class ProgressTest(IsolatedProgressCase):
         self.assertEqual(summary, goal)
         self.assertEqual(stage, {"tag": "markdown", "content": "结果已在本对话回复。"})
         self.assertIn(progress.QUIET_TEXT, footer["content"])
-        self.assertIsNone(self.db.execute("SELECT * FROM progress_live WHERE ticket=?", (TICKET,)).fetchone())
+        self.assertIsNotNone(self.db.execute("SELECT * FROM progress_live WHERE ticket=?", (TICKET,)).fetchone())
+        self.assertEqual(
+            self.db.execute("SELECT translation_pending FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(), (0,)
+        )
+        self.assertIsNotNone(
+            self.db.execute("SELECT live_translation FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone()[0]
+        )
         self.assertFalse(any("+messages-send" in argv for argv in self.commands))
 
     def test_approval_summary_and_draft_serialize_as_native_markdown(self):
@@ -274,13 +280,14 @@ class ProgressTest(IsolatedProgressCase):
         self.assertEqual(len(buttons), 4)
 
     def test_quiet_private_interval_resets_only_on_new_stage(self):
+        self.assertEqual(progress.QUIET_SECONDS, 75)
         self.enroll(private=True)
         self.act("update", "正在汇总资料")
-        self.now += 210
+        self.now += progress.QUIET_SECONDS - 10
         bridge.quiet_updates(self.db)
         self.assertEqual(len(self.commands), 1)
         self.act("update", "已找到材料，正在核对")
-        self.now += 239
+        self.now += progress.QUIET_SECONDS - 1
         bridge.quiet_updates(self.db)
         self.assertEqual(len(self.commands), 2)
         self.now += 1
@@ -1684,3 +1691,246 @@ class ProgressAndChoicesWaveBTests(IsolatedProgressCase):
                 confirmed = resolved_card(question, original[-1])
                 self.assertLessEqual(len(confirmed["header"]["title"]["content"]), 16)
                 self.assertEqual(confirmed["config"], card["config"])
+
+    def test_reply_guard_downgrades_active_worker_and_allows_final_override(self):
+        import bridge_cli
+
+        with contextlib.closing(bridge.open_bridge()) as db:
+            event = dict(EVENT, chat_type="p2p", chat_id=bridge.OWNER_DM_CHAT, mentions=[], create_time="1800000000000")
+            with db:
+                db.execute(
+                    "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')",
+                    (TICKET, event["message_id"], json.dumps(event)),
+                )
+                bridge.conversation.register(db, TICKET, event, bridge.OWNER_SCOPE)
+                db.execute(
+                    "UPDATE work SET owner_chat=?, worker='dispatch:ctx_busy' WHERE ticket=?",
+                    ("11111111-1111-4111-8111-111111111111", TICKET),
+                )
+            commands = []
+
+            def fake_cli(argv, env, **kw):
+                commands.append(argv)
+                data = {} if "patch" in argv else {"message_id": f"om_g{len(commands)}"}
+                return json.dumps({"ok": True, "data": data}).encode()
+
+            with (
+                patch.object(bridge, "config", return_value={"group": GROUP, "owner_dm": True}),
+                patch.object(bridge, "verify_identity"),
+                patch.object(bridge.feishu_direct, "get_default_client", return_value=None),
+                patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+                patch.object(bridge.task_goal, "ask_magpie", side_effect=lambda _, fallback: fallback),
+                patch.object(
+                    bridge.telemetry,
+                    "_cli",
+                    return_value={"dispatch": {"status": "dispatched"}, "worker": {"state": "ready"}},
+                ),
+            ):
+                stderr = io.StringIO()
+                with patch("sys.stdin", io.StringIO("我将开始排查")), contextlib.redirect_stderr(stderr):
+                    bridge.act(db, TICKET, True, destination="reply")
+                self.assertIn("downgraded_to", stderr.getvalue())
+                self.assertIn("--final", stderr.getvalue())
+                self.assertEqual(
+                    db.execute("SELECT state FROM inbox WHERE ticket=?", (TICKET,)).fetchone(), ("claimed",)
+                )
+                self.assertIsNone(
+                    db.execute("SELECT finish_color FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone()[0]
+                )
+                self.assertIsNone(db.execute("SELECT 1 FROM final_intents WHERE ticket=?", (TICKET,)).fetchone())
+
+                # CLI --final overrides the guard even while worker appears active.
+                with (
+                    patch.object(bridge, "open_bridge", return_value=db),
+                    patch.object(db, "close"),
+                    patch("sys.stdin", io.StringIO("最终结论已确认")),
+                ):
+                    bridge_cli.main(["reply", TICKET, "--final"])
+                self.assertEqual(db.execute("SELECT state FROM inbox WHERE ticket=?", (TICKET,)).fetchone(), ("done",))
+                self.assertEqual(
+                    db.execute("SELECT finish_color FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+                    ("green",),
+                )
+
+            # Terminal worker and unbound worker both close normally without --final.
+            t_done = "b" * 48
+            t_plain = "c" * 48
+            for tid, mid, worker, cli_payload in (
+                (t_done, "om_done", "dispatch:ctx_done", {"dispatch": {"status": "completed"}}),
+                (t_plain, "om_plain", None, None),
+            ):
+                ev = dict(event, message_id=mid)
+                with db:
+                    db.execute(
+                        "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')", (tid, mid, json.dumps(ev))
+                    )
+                    bridge.conversation.register(db, tid, ev, bridge.OWNER_SCOPE)
+                    db.execute(
+                        "UPDATE work SET owner_chat=?, worker=? WHERE ticket=?",
+                        ("11111111-1111-4111-8111-111111111111", worker, tid),
+                    )
+                with (
+                    patch.object(bridge, "config", return_value={"group": GROUP, "owner_dm": True}),
+                    patch.object(bridge, "verify_identity"),
+                    patch.object(bridge.feishu_direct, "get_default_client", return_value=None),
+                    patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+                    patch.object(
+                        bridge.telemetry,
+                        "_cli",
+                        side_effect=(lambda *a, **k: cli_payload) if cli_payload else AssertionError("unexpected cli"),
+                    ),
+                    patch("sys.stdin", io.StringIO("直接结单")),
+                ):
+                    bridge.act(db, tid, True, destination="reply")
+                self.assertEqual(db.execute("SELECT state FROM inbox WHERE ticket=?", (tid,)).fetchone(), ("done",))
+
+    def test_auto_bind_worker_coexisting_panel_and_retained_trace_on_finish(self):
+        with contextlib.closing(bridge.open_bridge()) as db:
+            now = 1800000000
+            event = dict(
+                EVENT, chat_type="p2p", chat_id=bridge.OWNER_DM_CHAT, mentions=[], create_time=str((now - 20) * 1000)
+            )
+            with db:
+                db.execute(
+                    "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')",
+                    (TICKET, event["message_id"], json.dumps(event)),
+                )
+                bridge.conversation.register(db, TICKET, event, bridge.OWNER_SCOPE)
+                db.execute(
+                    "UPDATE work SET owner_chat=? WHERE ticket=?", ("11111111-1111-4111-8111-111111111111", TICKET)
+                )
+            actions_trail = "**最近动作**\n- ✅ 读取 windows.py（1s）\n- 🔄 运行 pytest test_windows.py（15s）"
+            snapshot = {
+                "model": "执行模型：Gemini 4 Hydrogen (Medium)",
+                "action": "▶ 正在运行 pytest test_windows.py",
+                "actions_text": actions_trail,
+                "plan": "**当前计划**\n- ✅ 排查\n- 🔄 单测",
+                "milestone": "刚排查完 windows.py，正在跑单测。",
+                "call_id": "call_1",
+                "discovered_worker": "dispatch:ctx_auto1",
+            }
+            patched = []
+
+            def fake_cli(argv, env, **kw):
+                if "patch" in argv:
+                    patched.append(json.loads(json.loads(argv[argv.index("--data") + 1])["content"]))
+                    return b'{"ok":true,"data":{}}'
+                return json.dumps({"ok": True, "data": {"message_id": f"om_auto{len(patched)}"}}).encode()
+
+            def activity(ticket):
+                return dict(snapshot)
+
+            activity.cache = {}
+            with (
+                patch.object(bridge, "config", return_value={"group": GROUP, "owner_dm": True}),
+                patch.object(bridge, "verify_identity"),
+                patch.object(bridge.feishu_direct, "get_default_client", return_value=None),
+                patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+                patch.object(bridge.task_goal, "ask_magpie", side_effect=lambda _, fallback: fallback),
+                patch("time.time", return_value=now),
+            ):
+                bridge.quiet_updates(db, activity)
+                self.assertEqual(
+                    db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone(), ("dispatch:ctx_auto1",)
+                )
+                # Update snapshot without plan_text -> actions_text fills collapsible panel.
+                snapshot_no_plan = {**snapshot, "plan": "", "call_id": "call_2"}
+
+                def activity2(ticket):
+                    return dict(snapshot_no_plan)
+
+                activity2.cache = dict(activity.cache)
+                with patch("time.time", return_value=now + 5):
+                    bridge.quiet_updates(db, activity2)
+                latest_panel = patched[-1]["body"]["elements"][2]
+                self.assertTrue(latest_panel["expanded"])
+                self.assertEqual(
+                    [el["content"] for el in latest_panel["elements"]],
+                    [
+                        "**最新进展**\n" + snapshot["milestone"],
+                        actions_trail,
+                    ],
+                )
+                # Restore full plan before finishing.
+                with patch("time.time", return_value=now + 10):
+                    bridge.quiet_updates(db, activity)
+
+                # Finish with --final: green card keeps collapsed panel with plan + milestone + actions_text!
+                with (
+                    patch.object(bridge.telemetry, "_cli", return_value={"dispatch": {"status": "completed"}}),
+                    patch("sys.stdin", io.StringIO("已完成全部重构与验收。")),
+                ):
+                    bridge.act(db, TICKET, True, destination="reply")
+
+            final_card = patched[-1]
+            self.assertEqual(final_card["header"]["template"], "green")
+            panel = next(el for el in final_card["body"]["elements"] if el.get("tag") == "collapsible_panel")
+            self.assertIs(panel["expanded"], False)
+            self.assertEqual(
+                [el["content"] for el in panel["elements"]],
+                [
+                    snapshot["plan"],
+                    "**最新进展**\n" + snapshot["milestone"],
+                    actions_trail,
+                ],
+            )
+            self.assertIsNotNone(db.execute("SELECT * FROM progress_live WHERE ticket=?", (TICKET,)).fetchone())
+            self.assertEqual(
+                db.execute(
+                    "SELECT actions_text, translation_pending FROM progress_cards WHERE ticket=?", (TICKET,)
+                ).fetchone(),
+                (actions_trail, 0),
+            )
+            with (
+                patch.object(bridge, "config", return_value={"group": GROUP, "owner_dm": True}),
+                patch.object(bridge, "verify_identity"),
+                patch.object(
+                    bridge.feishu_direct,
+                    "cli_check_output",
+                    side_effect=AssertionError("finished ticket must not repoll"),
+                ),
+            ):
+                self.assertFalse(bridge.quiet_updates(db))
+
+    def test_monitor_progress_enables_detailed_redaction_only_for_owner_channels(self):
+        with contextlib.closing(bridge.open_bridge()) as db:
+            owner_session = "11111111-1111-4111-8111-111111111111"
+            event = dict(EVENT, chat_type="p2p", chat_id=bridge.OWNER_DM_CHAT, mentions=[], create_time="1800000000000")
+            with db:
+                db.execute(
+                    "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')",
+                    (TICKET, event["message_id"], json.dumps(event)),
+                )
+                bridge.conversation.register(db, TICKET, event, bridge.OWNER_SCOPE)
+                db.execute("UPDATE work SET owner_chat=? WHERE ticket=?", (owner_session, TICKET))
+                db.execute(
+                    "INSERT INTO progress_cards(ticket,mode,card,stage,ping_at) VALUES (?,'card','om_dm','处理中',0)",
+                    (TICKET,),
+                )
+            snapshot = {
+                "model": "Gemini 4 Hydrogen (Medium)",
+                "action": "▶ 正在读取 windows.py",
+                "actions_text": "**最近动作**\n- 🔄 读取 windows.py",
+                "plan": "**当前计划**\n- 🔄 核对 windows.py",
+                "milestone": "正在读取 windows.py",
+                "call_id": "call_dm",
+            }
+            commands = []
+            with (
+                patch.object(bridge, "config", return_value={"group": GROUP, "owner_dm": True}),
+                patch.object(bridge, "verify_identity"),
+                patch.object(bridge, "open_bridge", return_value=db),
+                patch.object(bridge.feishu_direct, "get_default_client", return_value=None),
+                patch.object(
+                    bridge.feishu_direct,
+                    "cli_check_output",
+                    side_effect=lambda argv, env, **kw: commands.append(argv) or b'{"ok":true,"data":{}}',
+                ),
+                patch.object(bridge.task_goal, "ask_magpie", side_effect=lambda _, fallback: fallback),
+                patch("telemetry.inspect_live", return_value=snapshot) as inspect,
+                patch("time.sleep", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                bridge.monitor_progress()
+            inspect.assert_called_once_with(owner_session, TICKET, worker=None, detailed=True)
+            self.assertIn("▶ 正在读取 windows.py", commands[-1][commands[-1].index("--data") + 1])

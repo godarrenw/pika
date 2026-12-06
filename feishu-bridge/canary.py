@@ -40,7 +40,7 @@ _COLUMNS = {
     "thread_roots": "chat, alias, root",
     "history": "scope, mid, created, question, answer",
     "choices": "nonce, ticket, chat, card, question, options, selected",
-    "progress_cards": "ticket, mode, card, stage, ping_at, task_title, task_summary",
+    "progress_cards": "ticket, mode, card, stage, ping_at, task_title, task_summary, actions_text, translation_pending",
     "progress_posts": "ticket, kind, body, reserved, mid, thread",
     "progress_stages": "ticket, digest",
     "progress_uncertain": "ticket, operation",
@@ -391,9 +391,9 @@ def _card():
     milestone = "已核对初稿"
     detail = "最近更新 09:05 · Gemini 4 Hydrogen · 正在核对"
     for finished, plan_text, summary, expected in [
-        (False, plan, "**Canary**", ["正在验收", plan, detail]),
+        (False, plan, "**Canary**", ["正在验收", plan, "**最新进展**\n" + milestone, detail]),
         (False, "", "**Canary**", ["正在验收", "**最新进展**\n" + milestone, detail]),
-        (True, plan, stage, [plan, detail]),
+        (True, plan, stage, [plan, "**最新进展**\n" + milestone, detail]),
     ]:
         card = json.loads(
             bridge.progress.card(text, finished=finished, plan_text=plan_text, milestone=milestone, live_detail=detail)
@@ -466,6 +466,22 @@ def _card():
         and "素材图腾：☕ 咖啡（跨群贴此表情收素材）" in totem["content"]
         and detail in footer["content"],
         "totem and live status must be readable footer lines",
+    )
+    actions_trail = "**最近动作**\n- ✅ 读取 windows.py（1s）"
+    trail_card = json.loads(
+        bridge.progress.card(
+            "正在核对",
+            finished=True,
+            actions_text=actions_trail,
+            live_detail=detail,
+        )
+    )
+    trail_panel = trail_card["body"]["elements"][1]
+    _require(
+        trail_panel["tag"] == "collapsible_panel"
+        and trail_panel["expanded"] is False
+        and trail_panel["elements"][0]["content"] == actions_trail,
+        "finished card must preserve action trail inside collapsed panel",
     )
     table = "| 检查 | 结果 |\n| --- | --- |\n| 卡片 | 通过 |"
     _require(bridge.progress.classify_reply_format(table) == "card", "Markdown table should use Card 2.0")

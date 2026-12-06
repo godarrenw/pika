@@ -278,11 +278,13 @@ def preflight(deployment, *, live=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_deployment_args(parser)
+    if os.environ.get("PIKA_HOME"):
+        parser.set_defaults(root=Path(os.environ["PIKA_HOME"]))
     parser.add_argument("--live", action="store_true", help="Also compare loaded launchctl jobs to installed plists")
     parser.add_argument("--json", action="store_true", help="Output check results as JSON")
     args = parser.parse_args(argv)
     try:
-        deployment = load_deployment(args)
+        deployment = load_deployment(args, use_runtime_config=True)
     except (OSError, ValueError, RuntimeError) as exc:
         if args.json:
             print(json.dumps({"exit_code": 2, "checks": [check("configuration", "fail", str(exc))]}, indent=2))

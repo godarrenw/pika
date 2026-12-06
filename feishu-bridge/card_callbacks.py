@@ -780,7 +780,19 @@ def _apply_progress(bridge, db, event, value, version):
     else:
         if action != "refresh":
             detail = bridge.fastpath.handle_instant_action(db, dict(event, action_value=value)) or detail
-        displayed = bridge.progress_live_display(detail, plan, milestone, translated if action == "refresh" else None)
+        saved_actions = None
+        if action != "refresh" and translated:
+            try:
+                saved_actions = json.loads(translated).get("actions_text")
+            except (TypeError, ValueError):
+                saved_actions = None
+        displayed = bridge.progress_live_display(
+            detail,
+            plan,
+            milestone,
+            translated if action == "refresh" else None,
+            actions_text=saved_actions,
+        )
         context = bridge.progress_context(db, ticket, origin)
         if not (_operation_current(db, ticket, version) and bridge.progress_target(db, event, value) == target):
             return False

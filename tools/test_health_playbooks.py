@@ -877,6 +877,7 @@ class OtherProbesTest(ScratchTest):
         with (
             patch.object(watchdog, "lark_brain", return_value=stale_res),
             patch.object(watchdog, "_check_lark_brain_disk", return_value=None),
+            patch.object(watchdog, "_lark_brain_sync_active", return_value=False),
             patch.object(watchdog.net_resilience, "run_with_dual_path", return_value=auth_reply),
             patch.object(watchdog, "run", side_effect=sync_run),
         ):
@@ -888,6 +889,39 @@ class OtherProbesTest(ScratchTest):
         self.assertEqual(second.status, "stale")
         self.assertTrue(second.details.get("heal_cooldown"))
         self.assertEqual(len(kicked), 3)
+
+    def test_heal_lark_brain_treats_active_sync_as_starting(self):
+        brain_root = self.root / "brain"
+        state_dir = brain_root / "state"
+        state_dir.mkdir(parents=True)
+        lock_file = state_dir / "full_sync.lock"
+        stale_res = watchdog.Result(
+            "stale",
+            "stale",
+            [watchdog.Issue("stale:docs", "docs stale")],
+            {"watermarks": {"docs": 1}, "stale_sources": ["docs"], "unknown_sources": []},
+        )
+        auth_reply = reply(
+            stdout=json.dumps(
+                {
+                    "identities": {"user": {"available": True, "status": "ready", "tokenStatus": "valid"}},
+                }
+            )
+        )
+        with lock_file.open("wb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(watchdog._lark_brain_sync_active(brain_root))
+            with (
+                patch.object(watchdog, "LARK_BRAIN_ROOT", brain_root),
+                patch.object(watchdog, "lark_brain", return_value=stale_res),
+                patch.object(watchdog, "_check_lark_brain_disk", return_value=None),
+                patch.object(watchdog.net_resilience, "run_with_dual_path", return_value=auth_reply),
+                patch.object(watchdog, "run", side_effect=AssertionError("should not kickstart")),
+            ):
+                res = watchdog.heal_lark_brain(self.root, now=5000)
+        self.assertEqual(res.status, "starting")
+        self.assertTrue(res.details.get("sync_active"))
+        self.assertFalse(watchdog._lark_brain_sync_active(brain_root))
 
         # Service unreachable -> kickstart -k recovers to healed, then cooldown protects against spam
         service_root = self.root / "service_case"

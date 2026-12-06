@@ -208,6 +208,191 @@ class NetworkTelemetryTest(unittest.TestCase):
             ]
         )
 
+    def test_silent_stall_requires_zero_output_tokens_and_no_visible_assistant_reply(self):
+        zero_usage = {
+            "window": {"tokens": 1048576},
+            "used": {
+                "kind": "estimate",
+                "usage": {
+                    "inputTokens": 274000,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "outputTokens": 0,
+                },
+            },
+        }
+
+        def inspect_raw(items, *, working=False, turn_fields=None):
+            prompt = f"飞书收件 {TICKET}/0。\n" + json.dumps({"content": "核对进展"}, ensure_ascii=False)
+            all_items = [
+                {
+                    "itemId": "user",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": prompt}]},
+                }
+            ] + list(items)
+            turn = {
+                "userItemId": "user",
+                "state": "completed",
+                "outcome": "success",
+                "contextUsage": zero_usage,
+                **(turn_fields or {}),
+            }
+            page = {"working": working, "latestTurn": {"itemId": "turn", "turn": turn}, "items": all_items}
+            with (
+                patch.object(telemetry, "_read_history", return_value=page),
+                patch.object(telemetry, "_current_options", return_value={}),
+            ):
+                return telemetry.inspect_live(OWNER_CHAT, TICKET)
+
+        # True silent stall cases: empty items, reasoning-only, tool-only, hidden assistant text.
+        for label, extra_items in (
+            ("empty", []),
+            (
+                "reasoning_only",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "reasoning",
+                            "blocks": [{"type": "text", "text": "thinking..."}],
+                        },
+                    }
+                ],
+            ),
+            (
+                "tool_only",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {"kind": "tool-call", "name": "read_file", "state": "completed"},
+                    }
+                ],
+            ),
+            (
+                "hidden_assistant",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "hidden": True,
+                            "blocks": [{"type": "text", "text": "internal"}],
+                        },
+                    }
+                ],
+            ),
+            (
+                "internal_visibility",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "visibility": "internal",
+                            "blocks": [{"type": "text", "text": "internal"}],
+                        },
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                res = inspect_raw(extra_items)
+                self.assertTrue(res["silent_stall"])
+                self.assertFalse(res["upstream_network_error"])
+                self.assertEqual(res["recovery_reason"], "silent_stall")
+                self.assertEqual(res["upstream_failure_key"], OWNER_CHAT + "/turn")
+
+        # False cases: NO_REPLY or normal reply, positive outputTokens, working, cancelled, error, network banner.
+        negative_cases = (
+            (
+                "no_reply",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{"type": "text", "text": "NO_REPLY"}],
+                        },
+                    }
+                ],
+                {},
+            ),
+            (
+                "visible_reply",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{"type": "text", "text": "已完成"}],
+                        },
+                    }
+                ],
+                {},
+            ),
+            (
+                "positive_output_tokens",
+                [],
+                {
+                    "turn_fields": {
+                        "contextUsage": {
+                            "window": {"tokens": 1048576},
+                            "used": {"kind": "estimate", "usage": {"inputTokens": 1000, "outputTokens": 12}},
+                        }
+                    }
+                },
+            ),
+            (
+                "report_without_output_tokens",
+                [],
+                {
+                    "turn_fields": {
+                        "contextUsage": {"used": {"kind": "report", "usedTokens": 80000, "windowTokens": 996147}}
+                    }
+                },
+            ),
+            ("still_working", [], {"working": True}),
+            ("cancelled", [], {"turn_fields": {"outcome": "cancelled"}}),
+            (
+                "explicit_turn_error",
+                [],
+                {"turn_fields": {"outcome": "failure", "error": {"message": "Quota exceeded"}}},
+            ),
+            (
+                "error_status_item",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {"kind": "status", "tone": "error", "text": "⚠ failed to construct executor"},
+                    }
+                ],
+                {"turn_fields": {"outcome": "failure"}},
+            ),
+            (
+                "network_banner",
+                [
+                    {
+                        "turnScope": {"turnItemId": "turn"},
+                        "body": {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{"type": "text", "text": "⚠ " + ERROR_TEXT}],
+                        },
+                    }
+                ],
+                {},
+            ),
+        )
+        for label, extra_items, kwargs in negative_cases:
+            with self.subTest(negative=label):
+                res = inspect_raw(extra_items, **kwargs)
+                self.assertFalse(res["silent_stall"])
+
 
 class RecoveryTest(unittest.TestCase):
     def setUp(self):
@@ -962,7 +1147,9 @@ class RecoveryTest(unittest.TestCase):
         ):
             self.failure("fallback", FALLBACK_CHAT)
             with self.db:
-                self.db.execute("UPDATE progress_cards SET task_origin=NULL WHERE ticket=?", (TICKET,))
+                self.db.execute(
+                    "UPDATE progress_cards SET task_origin=NULL, live_translation=NULL WHERE ticket=?", (TICKET,)
+                )
                 self.db.execute(
                     "INSERT OR REPLACE INTO progress_live VALUES (?,?,?,?)", (TICKET, None, None, "Retrying")
                 )
@@ -1277,3 +1464,152 @@ class OrcaRecoverySendTest(unittest.TestCase):
             self.assertEqual(requests[0], requests[1])
             self.assertEqual(requests[0]["method"], "agent.send")
             self.assertEqual(requests[0]["orchestrationRequestId"], request_id)
+
+
+class SilentStallRecoveryTest(RecoveryTest):
+    def stall(self, turn, session=OWNER_CHAT):
+        self.set_history(session, turn)
+        (owner,) = self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone()
+        self.live = {
+            "upstream_network_error": False,
+            "silent_stall": True,
+            "recovery_reason": "silent_stall",
+            "upstream_failure_key": f"{session}/{turn}",
+            "owner_turn_identity": telemetry.history_turn_identity(self.histories[owner]),
+            "session_idle_seconds": 1000,
+            "worker_terminal_state": "",
+        }
+        bridge.quiet_updates(self.db, self.activity)
+
+    def test_silent_stall_compacts_retries_then_falls_back_to_hot_standby_then_fuses(self):
+        self.stall("stalled-1")
+        self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 5, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRY_WAITING)
+
+        # Backoff not elapsed yet.
+        self.now += 4.9
+        self.stall("stalled-1")
+        self.send.assert_not_called()
+
+        def fake_compact(session, *, db=None, **kwargs):
+            self.assert_unlocked()
+            self.assertEqual(session, OWNER_CHAT)
+            self.assertTrue(kwargs.get("force"))
+            self.histories[OWNER_CHAT] = {
+                "working": False,
+                "queuedMessages": [],
+                "hasOlder": False,
+                "latestTurn": {"itemId": "compact-item", "turn": {"turnId": "compact-turn", "userItemId": "u-c"}},
+                "items": [
+                    {
+                        "itemId": "u-c",
+                        "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                    }
+                ],
+            }
+            return {"action": "compacted", "used_tokens_before": 274000, "used_tokens_after": 32000}
+
+        self.now += 0.2
+        with patch.object(windows, "compact_session", side_effect=fake_compact) as compact_mock:
+            self.stall("stalled-1")
+        compact_mock.assert_called_once()
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.send.call_args.args[0], OWNER_CHAT)
+        self.assertIn("静默恢复1", self.send.call_args.args[1])
+        self.assertIn("/compact", self.send.call_args.args[1])
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED)
+        self.open.assert_not_called()
+
+        # Second silent stall on retried turn opens a default hot-standby window (not forced Codex override).
+        self.stall("stalled-2")
+        self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
+        self.open.assert_called_once()
+        self.assertEqual(self.open.call_args.kwargs["title"], "静默恢复")
+        self.assertNotIn("agent", self.open.call_args.kwargs)
+        self.assertNotIn("model", self.open.call_args.kwargs)
+        self.assertEqual(self.send.call_args.args[0], FALLBACK_CHAT)
+        self.assertIn("静默恢复2", self.send.call_args.args[1])
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_FALLBACK)
+
+        # Third silent stall fuses to orange card and stops further retries.
+        with patch.object(bridge, "finish_progress", wraps=bridge.finish_progress) as finish:
+            self.stall("stalled-3", FALLBACK_CHAT)
+            self.stall("stalled-3", FALLBACK_CHAT)
+            self.assertEqual(finish.call_count, 1)
+        self.assertEqual(self.state(), ("fused", 2, 0, FALLBACK_CHAT))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_FUSED)
+        self.assertEqual(self.cards.call_args.kwargs["header_template"], "orange")
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_silent_stall_compact_error_still_retries_once(self):
+        self.stall("stalled-1")
+        self.now += 5
+        with patch.object(windows, "compact_session", return_value={"action": "failed", "reason": "send_error"}):
+            self.stall("stalled-1")
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
+        self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
+
+    def test_silent_stall_compact_timeout_defers_once_then_escalates_to_hot_standby(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def compact_timeout(session, **kwargs):
+            self.histories[OWNER_CHAT] = {
+                "working": True,
+                "fence": 9,
+                "queuedMessages": [],
+                "hasOlder": False,
+                "latestTurn": {"itemId": "compact-stuck", "turn": {"turnId": "compact-turn-9", "userItemId": "u-c"}},
+                "items": [
+                    {
+                        "itemId": "u-c",
+                        "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                    }
+                ],
+            }
+            return {"action": "timeout", "reason": "wait_timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=compact_timeout) as compact_mock:
+            bridge.quiet_updates(self.db, self.activity)
+        compact_mock.assert_called_once()
+        self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+        self.assertEqual(
+            self.db.execute("SELECT compacted FROM upstream_recoveries WHERE ticket=?", (TICKET,)).fetchone(), (2,)
+        )
+        self.send.assert_not_called()
+
+        # After 10s, /compact is still stuck -> cancel best-effort and escalate to hot-standby without re-compacting.
+        self.now += 10
+        with (
+            patch.object(windows, "compact_session", side_effect=AssertionError("must not re-compact")),
+            patch.object(windows.orca_runtime, "mutate_session", return_value={"cancelled": True}) as cancel,
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+        cancel.assert_called_once_with("agentSession.cancel", OWNER_CHAT, 9, {"turnId": "compact-turn-9"}, timeout=4)
+        self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
+        self.open.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_silent_stall_manual_owner_continuation_during_compact_aborts_recovery(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def owner_interrupts(session, **kwargs):
+            self.set_history(OWNER_CHAT, "manual-msg", turn="manual-turn")
+            return {"action": "settled"}
+
+        with patch.object(windows, "compact_session", side_effect=owner_interrupts):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertIsNone(self.state())
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_non_owner_silent_stall_finishes_orange_without_owner_recovery(self):
+        self.group_event(sender="ou_member")
+        self.stall("member-stalled")
+        self.assertIsNone(self.state())
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_INTERRUPTED_REPLY)
+        self.assertEqual(self.cards.call_args.kwargs["header_template"], "orange")

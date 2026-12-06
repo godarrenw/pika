@@ -116,12 +116,41 @@ class DocCommentOrcaDispatchTest(unittest.TestCase):
                 return {"ok": True}
             return {}
 
-        def fake_orca_call(method, params=None):
+        def fake_orca_call(method, params=None, **kwargs):
             if method == "agent.launchReplay":
                 sid = f"00000000-0000-4000-8000-{len(launches) + 1:012d}"
                 launches.append((params["agent"], params["sessionOptions"], sid))
                 created.append((params["prompt"]["text"], sid))
                 return {"outcome": {"kind": "structured", "sessionId": sid}}
+            if method == "agentSession.history":
+                return {
+                    "page": {
+                        "working": False,
+                        "queuedMessages": [],
+                        "actionablePromptIds": [],
+                        "latestTurn": {
+                            "itemId": "t0",
+                            "turn": {
+                                "turnId": "p0",
+                                "state": "completed",
+                                "outcome": "success",
+                                "contextUsage": {
+                                    "window": {"tokens": 1048576},
+                                    "used": {
+                                        "kind": "estimate",
+                                        "usage": {
+                                            "inputTokens": 12000,
+                                            "cacheReadInputTokens": 0,
+                                            "cacheCreationInputTokens": 0,
+                                            "outputTokens": 0,
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        "items": [],
+                    }
+                }
             raise AssertionError(f"unexpected orca_runtime.call: {method}")
 
         with (
@@ -477,6 +506,117 @@ class DocCommentOrcaDispatchTest(unittest.TestCase):
             bridge.recover_doc_comments(self.db)
             bridge.recover_doc_comments(self.db)
         send.assert_called_once()
+
+    def test_reused_doc_comment_session_auto_compacts_over_threshold(self):
+        t1 = _ms(2026, 12, 5, 10, 0)
+        t2 = _ms(2026, 12, 5, 14, 0)
+        p1 = self._notice(
+            comment_id="c1", reply_id="r1", quote="第一段", text="修改第一段", create_time=t1, doc_title="方案"
+        )
+        p2 = self._notice(
+            comment_id="c2", reply_id="r2", quote="第二段", text="修改第二段", create_time=t2, doc_title="方案"
+        )
+        sid = "00000000-0000-4000-8000-000000000099"
+        sent = []
+        history_calls = [
+            {
+                "page": {
+                    "working": False,
+                    "queuedMessages": [],
+                    "actionablePromptIds": [],
+                    "latestTurn": {
+                        "itemId": "t1",
+                        "turn": {
+                            "turnId": "p1",
+                            "state": "completed",
+                            "contextUsage": {
+                                "window": {"tokens": 1048576},
+                                "used": {
+                                    "kind": "estimate",
+                                    "usage": {
+                                        "inputTokens": 195000,
+                                        "cacheReadInputTokens": 0,
+                                        "cacheCreationInputTokens": 0,
+                                        "outputTokens": 0,
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    "items": [],
+                }
+            },
+            {
+                "page": {
+                    "working": False,
+                    "queuedMessages": [],
+                    "actionablePromptIds": [],
+                    "latestTurn": {
+                        "itemId": "t2",
+                        "turn": {
+                            "turnId": "p2",
+                            "userItemId": "u2",
+                            "state": "completed",
+                            "contextUsage": {
+                                "window": {"tokens": 1048576},
+                                "used": {
+                                    "kind": "estimate",
+                                    "usage": {
+                                        "inputTokens": 30000,
+                                        "cacheReadInputTokens": 0,
+                                        "cacheCreationInputTokens": 0,
+                                        "outputTokens": 0,
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    "items": [
+                        {
+                            "itemId": "u2",
+                            "body": {
+                                "kind": "message",
+                                "role": "user",
+                                "blocks": [{"type": "text", "text": "/compact"}],
+                            },
+                        }
+                    ],
+                }
+            },
+        ]
+
+        def fake_cli(*args):
+            if args[:2] == ("bot", "chats"):
+                return {"chats": []}
+            if args[:2] == ("worktree", "show"):
+                return {"botOwned": True, "worktree": {"id": "wt-pika", "path": str(bridge.windows.HOME)}}
+            return {}
+
+        def fake_rpc(method, params=None, **kwargs):
+            if method == "agent.launchReplay":
+                return {"outcome": {"kind": "structured", "sessionId": sid}}
+            if method == "agentSession.history":
+                return history_calls.pop(0)
+            raise AssertionError(f"unexpected orca_runtime.call: {method}")
+
+        with (
+            patch.object(feishu_direct, "get_default_client", return_value=None),
+            patch.object(bridge.windows, "pool_database", return_value=None),
+            patch.object(bridge.windows, "quick_window_available", return_value=False),
+            patch.object(bridge.windows, "cli", side_effect=fake_cli),
+            patch.object(bridge.windows.orca_runtime, "call", side_effect=fake_rpc),
+            patch.object(bridge.windows, "COMPACT_POLL_INTERVAL_SECONDS", 0.0),
+            patch.object(bridge.windows, "send", side_effect=lambda s, p: sent.append((s, p)) or {"orcaSessionId": s}),
+        ):
+            bridge.dispatch_doc_comment_to_orca(self.db, p1)
+            bridge.dispatch_doc_comment_to_orca(self.db, p2)
+
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[0][0], sid)
+        self.assertIn("修改第一段", sent[0][1])
+        self.assertEqual(sent[1], (sid, "/compact"))
+        self.assertEqual(sent[2][0], sid)
+        self.assertIn("修改第二段", sent[2][1])
 
 
 if __name__ == "__main__":

@@ -12,12 +12,30 @@ import private_config
 import sync_feishu_bot_menu as menu
 
 
-def test_blank_id_and_name_never_match_incoming_messages():
-    with patch.dict(os.environ, {}, clear=True):
+def test_blank_id_and_name_never_match_incoming_messages(tmp_path):
+    with patch.dict(os.environ, {"PIKA_HOME": str(tmp_path)}, clear=True):
         settings = runpy.run_path(private_config.__file__)
     assert not settings["OWNER_IDS"]
     assert not settings["OWNER_NAMES"]
     assert not settings["OWNER_MENTION"].search("@unrelated")
+
+
+@pytest.mark.parametrize("source", ["default", "override", "disabled"])
+def test_standalone_tools_load_private_settings_before_resolving_constants(tmp_path, source):
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    config = tmp_path / "custom.toml" if source == "override" else deploy / "pika.toml"
+    config.write_text(
+        '[environment]\nPIKA_OWNER_NAME = "Example Owner"\nPIKA_OWNER_ALIASES = "Example Alias"\n',
+        encoding="utf-8",
+    )
+    env = {"PIKA_HOME": str(tmp_path), "PIKA_OWNER_NAME": "Explicit Owner"}
+    if source != "default":
+        env["PIKA_CONFIG"] = str(config) if source == "override" else ""
+    with patch.dict(os.environ, env, clear=True):
+        settings = runpy.run_path(private_config.__file__)
+    expected = ("Explicit Owner",) if source == "disabled" else ("Explicit Owner", "Example Alias")
+    assert settings["OWNER_NAMES"] == expected
 
 
 def test_missing_destinations_stop_before_reserving_or_delivering(tmp_path):

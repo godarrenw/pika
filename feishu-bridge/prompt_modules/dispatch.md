@@ -4,4 +4,6 @@
 
 官方原生 `antigravity` 禁用 Fast/`serviceTier`。日常、轻量、中等和默认子任务用 `gemini-4-hydrogen`（70–80% 负载）。中大型多步规划和跨模块协同优先 `gemini-pro-orchestrator-neon`。仅纯单步深推用 `gemini-4-neon`。三个档位均用 `medium`。`gpt-6.2-sol` / `gpt-6.2-astra` 仅限明确指定、重工程分流或异常回退，禁止隐式升档。
 
-派前 `preference TICKET` 读取偏好（主人单次指定优先，接续保留原配置）。拿到 dispatch 回执立即 `attach TICKET dispatch:ID`，3 步及以上用 `update_steps` 维护受众可见进度。
+派前 `preference TICKET` 读取偏好（主人单次指定优先，接续保留原配置）。拿到 dispatch 回执立即 `attach TICKET dispatch:ID`（漏绑时后台也会自动嗅探关联）。
+
+过程与结单：无需主动调用 `bridge.py update` 汇报；预计 3 步及以上或派工任务，动工前先调用 `update_steps` 列计划，每完成一步立即切状态并在正文自然带出一句「刚做完什么、下一步做什么」（同样写入派发给 worker 的 spec）。未拿到最终结果前，严禁用「我将… / 已派工…」调用 `reply TICKET` 结单（绑定 worker 仍活跃时 `reply` 会自动降级为进度更新，确需强制结单才用 `--final`）。

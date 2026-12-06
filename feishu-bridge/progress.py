@@ -19,7 +19,7 @@ from feishu_markdown import (
 )
 
 
-QUIET_SECONDS = 240
+QUIET_SECONDS = 75
 LIVE_SECONDS = 3
 FIRST_CARD_SECONDS = 7
 FIRST_CARD_TEXT = "已收到，正在处理中。"
@@ -123,6 +123,7 @@ def _build_card_json(
     live_detail=None,
     plan_text=None,
     milestone=None,
+    actions_text=None,
     task_summary=None,
     totem_label=None,
     controls=None,
@@ -136,8 +137,10 @@ def _build_card_json(
     details = []
     if plan_text:
         details.append({"tag": "markdown", "content": plan_text})
-    elif milestone:
+    if milestone:
         details.append({"tag": "markdown", "content": "**最新进展**\n" + milestone})
+    if actions_text:
+        details.append({"tag": "markdown", "content": actions_text})
     if live_detail and live_detail != hint and not task_summary:
         details.append(notation(str(live_detail)))
     if details or (task_summary and not finished):
@@ -199,6 +202,7 @@ def card(
     live_detail=None,
     plan_text=None,
     milestone=None,
+    actions_text=None,
     title=None,
     header_template=None,
     heading_prefix=None,
@@ -233,6 +237,7 @@ def card(
     )
     cur_plan = sanitize_for_feishu_card(plan_text or "", allow_code_blocks=False)
     cur_milestone = sanitize_for_feishu_card(milestone or "", allow_code_blocks=False)
+    cur_actions = sanitize_for_feishu_card(actions_text or "", allow_code_blocks=False)
     cur_summary = task_summary
     cur_live = live_detail
     if ticket and not finished:
@@ -247,6 +252,7 @@ def card(
             live_detail=cur_live,
             plan_text=cur_plan,
             milestone=cur_milestone,
+            actions_text=cur_actions,
             task_summary=cur_summary,
             totem_label=totem_label,
             controls=buttons,
@@ -263,6 +269,8 @@ def card(
         cur_plan = _truncate_utf8(cur_plan, 2048, "\n…（计划过长已截断）")
     if cur_milestone:
         cur_milestone = _truncate_utf8(cur_milestone, 1024, "…")
+    if cur_actions:
+        cur_actions = _truncate_utf8(cur_actions, 1024, "\n…（轨迹过长已截断）")
     if cur_live:
         cur_live = _truncate_utf8(str(cur_live), 1024, "…")
     rendered = render(cur_text)
@@ -527,6 +535,7 @@ def patch_card(
     live_detail=None,
     plan_text=None,
     milestone=None,
+    actions_text=None,
     title=None,
     header_template=None,
     heading_prefix=None,
@@ -545,6 +554,7 @@ def patch_card(
             live_detail=live_detail,
             plan_text=plan_text,
             milestone=milestone,
+            actions_text=actions_text,
             title=title,
             header_template=header_template,
             heading_prefix=heading_prefix,

@@ -59,13 +59,16 @@ class StageThreeIntegrationTest(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT plan_text FROM progress_live").fetchone(), ("先核对",))
             bridge.flush_finish(self.db, TICKET)
         self.assertEqual(self.db.execute("SELECT finish_pending FROM progress_cards").fetchone(), (0,))
-        self.assertIsNone(self.db.execute("SELECT * FROM progress_live").fetchone())
+        self.assertEqual(
+            self.db.execute("SELECT plan_text, milestone FROM progress_live").fetchone(), ("先核对", "完成一项")
+        )
+        self.assertEqual(self.db.execute("SELECT translation_pending FROM progress_cards").fetchone(), (0,))
         for call in replace.call_args_list:
             summary, stage, panel, footer = json.loads(call.args[1])["body"]["elements"]
             self.assertEqual(summary["content"], "**任务**：处理当前请求")
             self.assertEqual(stage["content"], "已交付")
             self.assertIs(panel["expanded"], False)
-            self.assertEqual(panel["elements"][0]["content"], "先核对")
+            self.assertEqual([el["content"] for el in panel["elements"]], ["先核对", "**最新进展**\n完成一项"])
             self.assertIn("正在检查", footer["content"])
 
     def test_first_card_persists_the_process_already_shown(self):

@@ -841,6 +841,27 @@ def _check_lark_brain_auth(profile=LARK_BRAIN_PROFILE):
     return None
 
 
+def _lark_brain_sync_active(brain_root=None):
+    """Return True when an active lark-brain sync holds SyncLock."""
+    state_dir = Path(brain_root or LARK_BRAIN_ROOT) / "state"
+    for name in ("full_sync.lock", "incremental.lock"):
+        lock_path = state_dir / name
+        try:
+            fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            return True
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return False
+
+
 def _heal_lark_brain_service(root, exc, *, stale_after=STALE_SOURCE, now=None):
     private = Path(root) / ".pika-feishu"
     private.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -965,6 +986,16 @@ def heal_lark_brain(root=ROOT, stale_after=STALE_SOURCE, now=None):
                 "requires_owner": True,
                 "owner_reason": sig,
                 "attempted_actions": [f"已执行 lark-cli auth status --profile={LARK_BRAIN_PROFILE} 核验身份状态"],
+            },
+        )
+    if _lark_brain_sync_active():
+        return Result(
+            "starting",
+            "lark-brain 同步任务正在运行，等待水位更新。",
+            details={
+                **result.details,
+                "sync_active": True,
+                "attempted_actions": ["检测到 lark-brain 同步锁正在被活跃同步进程持有，等待本轮同步完成"],
             },
         )
     sources_to_sync = list(
