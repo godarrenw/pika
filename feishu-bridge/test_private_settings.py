@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import bridge
 import bridge_cli
+import bridge_settings
 import model_switch
 
 
@@ -29,7 +30,7 @@ def test_missing_owner_cannot_authorize_anonymous_messages_or_callbacks():
 
 
 def test_optional_delegate_and_webhook_require_explicit_pins():
-    with patch.object(bridge, "DELEGATE", ""), patch.object(bridge_cli, "HOOK_ID", ""):
+    with patch.object(bridge, "DELEGATE", ""), patch.object(bridge_settings, "HOOK_ID", ""):
         assert not bridge.can_activate_topic({"chat_type": "group", "sender_id": "", "mentions": [{"id": bridge.BOT}]})
         assert not bridge_cli.matches_hook("https://connector.orca.dev/hooks/wh_example?key=test")
 

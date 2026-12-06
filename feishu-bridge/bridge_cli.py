@@ -4,8 +4,6 @@ import argparse
 import os
 import sys
 
-from bridge_settings import HOOK_ID as HOOK_ID, PRIVATE
-
 ARTIFACT_COMMANDS = ("send-image", "send-file", "publish-doc")
 JOINED = "all_joined"
 
@@ -13,6 +11,8 @@ JOINED = "all_joined"
 def matches_hook(url):
     import re
     from urllib.parse import urlsplit
+
+    from bridge_settings import HOOK_ID
 
     if not HOOK_ID or not isinstance(url, str) or not url.isascii() or re.search(r"[\x00-\x20\x7f\\]", url):
         return False
@@ -165,6 +165,8 @@ def main(argv=None):
     args = parse_args(argv)
     if args.cmd == "status":
         import json
+
+        from bridge_settings import PRIVATE
 
         path = PRIVATE / "bridge.json"
         try:

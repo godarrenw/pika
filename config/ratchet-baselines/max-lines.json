@@ -22,7 +22,7 @@
   "feishu-bridge/test_telemetry_triage.py": 1569,
   "feishu-bridge/test_upstream_recovery.py": 1615,
   "feishu-bridge/test_wave2b_bridge_leaves.py": 543,
-  "feishu-bridge/test_wave2c_bridge_core.py": 1134,
+  "feishu-bridge/test_wave2c_bridge_core.py": 1138,
   "feishu-bridge/test_wave_b2a_controls.py": 1401,
   "feishu-bridge/test_windows.py": 1134,
   "feishu-bridge/windows.py": 1611,

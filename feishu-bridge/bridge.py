@@ -34,7 +34,7 @@ import threading
 import time
 import warnings
 import bridge_cli
-from bridge_cli import ARTIFACT_COMMANDS, BundleAttachment as BundleAttachment, HOOK_ID as HOOK_ID, JOINED, matches_hook
+from bridge_cli import ARTIFACT_COMMANDS, BundleAttachment as BundleAttachment, JOINED, matches_hook
 
 BASE = Path(__file__).resolve().parent
 if str(BASE.parent) not in sys.path:
@@ -70,7 +70,7 @@ from tools import pika_observability, sqlite_utils, state_files
 import control_status
 import fastpath
 
-from bridge_settings import APP, BOT, COMMAND_CHAT, DELEGATE, HOME, OWNER, OWNER_DM_CHAT, PRIVATE
+from bridge_settings import APP, BOT, COMMAND_CHAT, DELEGATE, HOME, HOOK_ID as HOOK_ID, OWNER, OWNER_DM_CHAT, PRIVATE
 
 _DEFAULT_PRIVATE = PRIVATE
 CONFIG = PRIVATE / "bridge.json"
