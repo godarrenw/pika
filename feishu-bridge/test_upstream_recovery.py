@@ -1692,6 +1692,36 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED)
         self.assertIn("已先执行 /compact", self.send.call_args.args[1])
 
+    def test_completed_compaction_with_unlinked_receipt_reports_uncertainty(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def compact(session, **kwargs):
+            with patch.object(
+                windows, "cli", return_value={"status": "accepted", "receipt": {"orcaSessionId": session}}
+            ):
+                kwargs["send_fn"](session, "/compact")
+            self.set_history(session, "compact-item", turn="compact-turn")
+            history = self.histories[session]
+            history["latestTurn"]["turn"].update(userItemId="compact-message", state="completed")
+            history["items"] = [
+                {
+                    "itemId": "compact-message",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            return {"action": "compacted"}
+
+        with patch.object(windows, "compact_session", side_effect=compact) as submit:
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 60
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        submit.assert_called_once()
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
     def test_cancelled_compact_turn_retries_without_claiming_success(self):
         self.stall("stalled-1")
         self.now += 5
@@ -1834,8 +1864,11 @@ class SilentStallRecoveryTest(RecoveryTest):
             history["working"] = False
             history["latestTurn"]["turn"]["state"] = "completed"
             bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 40
+            bridge.quiet_updates(self.db, self.activity)
         cancel.assert_not_called()
-        self.assertIsNone(self.state())
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
         self.assertEqual(
             self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone(), (OWNER_CHAT,)
         )
@@ -1862,7 +1895,7 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.send.assert_not_called()
         self.open.assert_not_called()
 
-    def test_silent_recovery_waits_for_compact_queued_behind_unchanged_turn(self):
+    def test_silent_recovery_waits_for_owned_compact_queued_behind_manual_compaction(self):
         self.stall("stalled-1")
         self.now += 5
         message = {
@@ -1883,9 +1916,26 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
             self.send.assert_not_called()
             self.now += 10
-            self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
-            self.histories[OWNER_CHAT]["latestTurn"]["turn"].update(userItemId=message["itemId"], state="completed")
-            self.histories[OWNER_CHAT]["items"] = [message]
+            manual = {"itemId": "manual-message", "body": message["body"]}
+            self.set_history(OWNER_CHAT, "manual-item", working=True, queued=[message])
+            history = self.histories[OWNER_CHAT]
+            history["latestTurn"]["turn"]["userItemId"] = manual["itemId"]
+            history["items"] = [manual]
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+
+            self.now += 10
+            self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn", working=True)
+            history = self.histories[OWNER_CHAT]
+            history["latestTurn"]["turn"].update(userItemId=message["itemId"], state="running")
+            history["items"] = [message]
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.send.assert_not_called()
+
+            self.now += 10
+            history["working"] = False
+            history["latestTurn"]["turn"]["state"] = "completed"
             bridge.quiet_updates(self.db, self.activity)
         compact.assert_called_once()
         self.assertEqual(self.state(), ("retried", 1, 0, None))
@@ -1953,6 +2003,29 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
         mutate.assert_not_called()
         self.send.assert_not_called()
+
+    def test_restarted_compaction_can_observe_expired_queue_during_worker_lookup_outage(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def crash_after_queue(session, **kwargs):
+            self.histories[session]["queuedMessages"] = [
+                {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}
+            ]
+            raise SystemExit("simulated exit before recording compaction admission")
+
+        with patch.object(windows, "compact_session", side_effect=crash_after_queue), self.assertRaises(SystemExit):
+            bridge.quiet_updates(self.db, self.activity)
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.db.close()
+        self.db = bridge.open_bridge()
+        self.now += 60
+        with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        self.send.assert_not_called()
+        self.open.assert_not_called()
 
     def test_intervening_owner_turn_prevents_compaction_and_automatic_retry(self):
         self.stall("stalled-1")

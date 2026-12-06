@@ -612,15 +612,23 @@ def dispatch_recovery(bridge, db, ticket):
         return
     reconciling_compaction = stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4, 5)
     expired = reconciling_compaction and time.time() >= updated_at + SILENT_STALL_COMPACT_RECONCILE_SECONDS
+    expected = json.loads(cursor) if cursor is not None else None
     if stage == "retry_scheduled":
         worker, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
         if worker_active is not False:
             # Real worker activity takes precedence. A confirmed queued compact can expire during an outage.
-            if expired and compacted == 5 and worker_active is None:
-                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+            if expired and worker_active is None:
+                queued = compacted == 5
+                if compacted == 4:
+                    try:
+                        history = _read_owner_history(bridge, owner)
+                        queued = _waiting_for_queued_compact(bridge, history, expected, failure_key, owner)
+                    except RecoveryHistoryUnavailable:
+                        pass
+                if queued:
+                    _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             return
         retry_worker = worker or ""
-    expected = json.loads(cursor) if cursor is not None else None
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
     # State 4 reserves the attempt before sending. State 5 waits for the queued command to start.
@@ -634,8 +642,10 @@ def dispatch_recovery(bridge, db, ticket):
         if _idle_history(owner_history):
             if bridge.windows.is_compact_turn(owner_history):
                 if not _compact_turn_matches_operation(owner_history, compact_operation_id):
-                    with db:
-                        _clear_recovery(db, ticket)
+                    if expired:
+                        _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+                    else:
+                        _wait_for_compaction(db, ticket, cursor)
                     return
                 expected = bridge.telemetry.history_turn_identity(owner_history)
                 cursor = json.dumps(expected)
@@ -664,13 +674,9 @@ def dispatch_recovery(bridge, db, ticket):
             if not _compact_turn_matches_operation(owner_history, compact_operation_id):
                 _wait_for_compaction(db, ticket, cursor)
                 return
-            if compacted in (4, 5):
+            if compacted in (4, 5) or not _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
                 compact_cursor = json.dumps(bridge.telemetry.history_turn_identity(owner_history))
                 _wait_for_compaction(db, ticket, compact_cursor)
-                return
-            if not _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
-                with db:
-                    _clear_recovery(db, ticket)
                 return
             turn = (owner_history.get("latestTurn") or {}).get("turn") or {}
             try:
@@ -740,14 +746,16 @@ def dispatch_recovery(bridge, db, ticket):
                 def send_compact(session, text):
                     nonlocal compact_operation_id
                     receipt = bridge.windows.send(session, text)
+                    queued = isinstance(receipt, dict) and receipt.get("delivery") == "admitted_queued"
                     chat = receipt.get("chat") if isinstance(receipt, dict) else None
                     operation_id = chat.get("operationId") if isinstance(chat, dict) else None
-                    if isinstance(operation_id, str) and operation_id:
+                    operation_id = operation_id if isinstance(operation_id, str) and operation_id else None
+                    if operation_id or queued:
                         with db:
                             changed = db.execute(
-                                """UPDATE upstream_recoveries SET compact_operation_id=?
+                                """UPDATE upstream_recoveries SET compact_operation_id=?,compacted=?
                                 WHERE ticket=? AND stage='retry_scheduled' AND compacted=4""",
-                                (operation_id, ticket),
+                                (operation_id, 5 if queued else 4, ticket),
                             ).rowcount
                         if changed:
                             compact_operation_id = operation_id
@@ -773,7 +781,10 @@ def dispatch_recovery(bridge, db, ticket):
                 owned_compact = _compact_turn_matches_operation(after_history, compact_operation_id)
                 if _idle_history(after_history):
                     compact_turn = bridge.windows.is_compact_turn(after_history)
-                    if (compact_turn and owned_compact) or (not compact_turn and after_identity == expected):
+                    if compact_turn and not owned_compact:
+                        _wait_for_compaction(db, ticket, cursor)
+                        return
+                    if compact_turn or after_identity == expected:
                         expected = after_identity
                         cursor = json.dumps(expected)
                         did_compact = (
