@@ -109,7 +109,9 @@ def _contains(text, phrase):
     return False
 
 
-def _kind(reported):
+def _kind(name, reported):
+    if _norm(name) in {_norm(value) for value in private_config.values("PIKA_FOLDER_WORKSPACES")}:
+        return "folder"
     return "folder" if reported in ("folder", "folder-workspace") else "git"
 
 
@@ -154,7 +156,7 @@ def _repo_rows(runner):
             row["id"],
             row["displayName"],
             row["path"],
-            _kind(row.get("kind")),
+            _kind(row["displayName"], row.get("kind")),
             int(bool(row.get("hiddenAt") or row.get("hidden") or _norm(row["displayName"]) == "phd")),
         )
         for row in payload["repos"]
@@ -172,7 +174,7 @@ def _workspace_rows(rows, repos):
         repo = repos.get(repo_id)
         alias = row.get("displayName") or name
         name = repo["repo_name"] if repo else name
-        kind = _kind(repo["project_type"] if repo else row.get("workspaceKind"))
+        kind = _kind(name, repo["project_type"] if repo else row.get("workspaceKind"))
         hidden = bool(repo["hidden"] if repo else row.get("hidden") or _norm(name) == "phd")
         host = row.get("hostId") or address.get("environment") or "local"
         status = "archived" if row.get("isArchived") else row.get("status", "")
@@ -231,7 +233,7 @@ def _projects(root):
                 continue
             if stat.S_ISDIR(info.st_mode) and not _dataless(info):
                 branch, kind = _git_info(Path(entry.path))
-                rows.append((entry.path, entry.name, branch, info.st_mtime, _kind(kind)))
+                rows.append((entry.path, entry.name, branch, info.st_mtime, _kind(entry.name, kind)))
         return rows
 
 

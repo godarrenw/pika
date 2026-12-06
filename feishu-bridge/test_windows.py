@@ -1132,3 +1132,30 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(failed_send["action"], "failed")
         self.assertEqual(failed_send["reason"], "send_error")
         self.assertEqual(missing_history, {"action": "skipped", "reason": "history_unavailable"})
+
+    def test_refreshed_history_must_still_exceed_compaction_watermark(self):
+        def history(tokens, turn_id):
+            return {
+                "working": False,
+                "hasOlder": True,
+                "latestTurn": {
+                    "itemId": turn_id,
+                    "turn": {
+                        "userItemId": "user",
+                        "contextUsage": {
+                            "window": {"tokens": 1048576},
+                            "used": {"kind": "report", "usedTokens": tokens},
+                        },
+                    },
+                },
+                "items": [],
+            }
+
+        result = windows.maybe_compact_session(
+            "sess-refresh",
+            history=history(195_000, "old"),
+            read_history=lambda _: history(30_000, "fresh"),
+            send_fn=lambda *args: self.fail("must not send /compact below the watermark"),
+        )
+        self.assertEqual(result["reason"], "below_threshold")
+        self.assertEqual(result["used_tokens"], 30_000)

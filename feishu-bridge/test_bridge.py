@@ -1390,6 +1390,7 @@ class BridgeTest(unittest.TestCase):
                 with (
                     patch("sys.stdin", io.StringIO("可公开的修订结果")),
                     patch.object(bridge, "verify_identity"),
+                    patch.object(bridge.telemetry, "_cli", return_value={"dispatch": {"status": "completed"}}),
                     patch("subprocess.check_output", return_value=SEND_OK),
                 ):
                     action(db, first, "reply")

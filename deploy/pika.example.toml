@@ -53,6 +53,7 @@ PIKA_ORCA_BOT_ID = ""
 # PIKA_LARK_BRAIN_ROOT = "/absolute/path/to/lark-brain"
 # PIKA_IDEASHELL_ROOT = "/absolute/path/to/ideashell-pipeline"
 # PIKA_WORKSPACE_ALIASES_FILE = "/absolute/path/to/private-aliases.json"
+# PIKA_FOLDER_WORKSPACES = ""    # Comma-separated display names to classify as folder workspaces.
 # PIKA_IMPORTANT_CONTACTS = ""   # Comma-separated display names.
 # PIKA_BRAIN_OWNER_OPEN_ID = ""  # Owner ID in the archive app, if different.
 # PIKA_BRAIN_PROFILE = ""        # Lark CLI profile used by the archive.

@@ -111,6 +111,8 @@ class Deployment:
         return {
             **self.runtime_env,
             "PIKA_HOME": str(self.root),
+            # The plist already carries the environment selected at install time.
+            "PIKA_CONFIG": "",
             "PIKA_LAUNCHAGENTS_DIR": str(self.launchagents_dir),
             "PATH": os.pathsep.join(self.path),
             "NO_PROXY": NO_PROXY,

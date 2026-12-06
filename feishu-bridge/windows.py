@@ -1485,14 +1485,6 @@ def maybe_compact_session(
         return {"action": "skipped", "reason": "history_unavailable"}
     if not _is_idle_page(page):
         return {"action": "skipped", "reason": "busy"}
-    usage = extract_context_usage(page)
-    if not needs_compaction(usage, token_threshold=token_threshold, window_ratio=window_ratio):
-        return {
-            "action": "skipped",
-            "reason": "below_threshold",
-            "used_tokens": usage["used_tokens"],
-            "window_tokens": usage["window_tokens"],
-        }
     # If prefetched history came from limit=1 without userItemId, refresh with limit=5 so /compact turn is visible.
     user_item_id = ((page.get("latestTurn") or {}).get("turn") or {}).get("userItemId")
     if (
@@ -1510,6 +1502,14 @@ def maybe_compact_session(
             pass
     if is_compact_turn(page):
         return {"action": "skipped", "reason": "already_compacted_turn"}
+    usage = extract_context_usage(page)
+    if not needs_compaction(usage, token_threshold=token_threshold, window_ratio=window_ratio):
+        return {
+            "action": "skipped",
+            "reason": "below_threshold",
+            "used_tokens": usage["used_tokens"],
+            "window_tokens": usage["window_tokens"],
+        }
     return compact_session(
         session,
         db=db,

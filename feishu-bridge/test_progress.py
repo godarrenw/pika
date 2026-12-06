@@ -9,7 +9,7 @@ import tempfile
 import threading
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bridge
 import progress
@@ -647,6 +647,21 @@ class ProgressTest(IsolatedProgressCase):
         self.assertIn("interactive", first)
         self.assertEqual(text, replay)
         self.assertIn("--text=核对资料", text)
+
+    def test_reserved_final_reply_replays_after_worker_is_attached(self):
+        self.enroll()
+        self.send.side_effect = subprocess.TimeoutExpired("reply", 45)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.act("reply", "最终结果")
+        original_request = self.send.call_args.args[0]
+        self.db = self.connect()
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_new' WHERE ticket=?", (TICKET,))
+        self.send.side_effect = self.receipt
+        with patch.object(bridge.telemetry, "is_worker_active", side_effect=AssertionError("already reserved")):
+            self.act("reply", "最终结果")
+        self.assertEqual(self.send.call_args.args[0], original_request)
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (TICKET,)).fetchone(), ("done",))
 
     def test_final_timeout_cannot_change_recipient_or_send_after_expiry(self):
         self.enroll(private=True)
@@ -1726,6 +1741,16 @@ class ProgressAndChoicesWaveBTests(IsolatedProgressCase):
                     return_value={"dispatch": {"status": "dispatched"}, "worker": {"state": "ready"}},
                 ),
             ):
+                with (
+                    patch.object(bridge.telemetry, "_cli", side_effect=TimeoutError("offline")),
+                    patch("sys.stdin", io.StringIO("尚未核对 worker")),
+                    self.assertRaisesRegex(ValueError, "暂无法核对"),
+                ):
+                    bridge.act(db, TICKET, True, destination="reply")
+                self.assertEqual(commands, [])
+                self.assertEqual(
+                    db.execute("SELECT state FROM inbox WHERE ticket=?", (TICKET,)).fetchone(), ("claimed",)
+                )
                 stderr = io.StringIO()
                 with patch("sys.stdin", io.StringIO("我将开始排查")), contextlib.redirect_stderr(stderr):
                     bridge.act(db, TICKET, True, destination="reply")
@@ -1854,6 +1879,21 @@ class ProgressAndChoicesWaveBTests(IsolatedProgressCase):
                 # Restore full plan before finishing.
                 with patch("time.time", return_value=now + 10):
                     bridge.quiet_updates(db, activity)
+
+                terminal = Mock(
+                    return_value=dict(
+                        observed_worker="dispatch:ctx_auto1",
+                        terminal_worker="dispatch:ctx_auto1",
+                        worker_terminal_state="completed",
+                    )
+                )
+                terminal.cache = {}
+                with patch("time.time", return_value=now + 300):
+                    bridge.quiet_updates(db, terminal)
+                self.assertEqual(
+                    db.execute("SELECT actions_text FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+                    (actions_trail,),
+                )
 
                 # Finish with --final: green card keeps collapsed panel with plan + milestone + actions_text!
                 with (

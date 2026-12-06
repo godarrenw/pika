@@ -1550,6 +1550,44 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
         self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
 
+    def test_resumes_completed_compaction_after_history_read_fails(self):
+        self.stall("stalled-1")
+        self.now += 5
+        read_history = progress_monitor._read_owner_history
+        fail_next_read = False
+
+        def flaky_history(bridge, session):
+            nonlocal fail_next_read
+            if fail_next_read:
+                fail_next_read = False
+                raise progress_monitor.RecoveryHistoryUnavailable()
+            return read_history(bridge, session)
+
+        def compact(session, **kwargs):
+            nonlocal fail_next_read
+            fail_next_read = True
+            self.set_history(session, "compact-item", turn="compact-turn")
+            self.histories[session]["latestTurn"]["turn"]["userItemId"] = "compact-message"
+            self.histories[session]["items"] = [
+                {
+                    "itemId": "compact-message",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            return {"action": "compacted"}
+
+        with (
+            patch.object(windows, "compact_session", side_effect=compact) as compact_call,
+            patch.object(progress_monitor, "_read_owner_history", side_effect=flaky_history),
+        ):
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            self.send.assert_not_called()
+            bridge.quiet_updates(self.db, self.activity)
+        compact_call.assert_called_once()
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+
     def test_silent_stall_compact_timeout_defers_once_then_escalates_to_hot_standby(self):
         self.stall("stalled-1")
         self.now += 5
@@ -1596,11 +1634,17 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.now += 5
 
         def owner_interrupts(session, **kwargs):
-            self.set_history(OWNER_CHAT, "manual-msg", turn="manual-turn")
-            return {"action": "settled"}
+            queued = [{"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}]
+            self.set_history(OWNER_CHAT, "manual-msg", turn="manual-turn", working=True, queued=queued)
+            self.histories[OWNER_CHAT]["fence"] = 9
+            return {"action": "timeout"}
 
-        with patch.object(windows, "compact_session", side_effect=owner_interrupts):
+        with (
+            patch.object(windows, "compact_session", side_effect=owner_interrupts),
+            patch.object(windows.orca_runtime, "mutate_session") as cancel,
+        ):
             bridge.quiet_updates(self.db, self.activity)
+        cancel.assert_not_called()
         self.assertIsNone(self.state())
         self.send.assert_not_called()
         self.open.assert_not_called()

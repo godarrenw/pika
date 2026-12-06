@@ -295,12 +295,14 @@ def _owner_session_ready(
     return False
 
 
-def _is_compact_queued(bridge, queued):
-    for item in queued or ():
+def _only_compact_activity(bridge, history):
+    if history.get("actionablePromptIds") or not bridge.windows.is_compact_turn(history):
+        return False
+    for item in history.get("queuedMessages") or ():
         text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
-        if text == "/compact" or text.startswith("/compact "):
-            return True
-    return False
+        if text != "/compact" and not text.startswith("/compact "):
+            return False
+    return True
 
 
 def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner, *, compacted=0):
@@ -308,16 +310,9 @@ def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owne
         return _idle_history(owner_history) and _owner_cursor_matches(
             bridge, owner_history, expected, failure_key, owner
         )
-    queued = owner_history.get("queuedMessages") or ()
-    for item in queued:
-        text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
-        if text != "/compact" and not text.startswith("/compact "):
-            return False
-    if _idle_history(owner_history):
-        return _owner_cursor_matches(
-            bridge, owner_history, expected, failure_key, owner
-        ) or bridge.windows.is_compact_turn(owner_history)
-    return bridge.windows.is_compact_turn(owner_history) or _is_compact_queued(bridge, queued)
+    return _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner) and (
+        _idle_history(owner_history) or _only_compact_activity(bridge, owner_history)
+    )
 
 
 def _clear_recovery(db, ticket):
@@ -495,6 +490,17 @@ def _fallback_delivery(bridge, session, history, prompt):
     return "unknown"
 
 
+def _wait_for_compaction(bridge, db, ticket, history):
+    cursor = json.dumps(bridge.telemetry.history_turn_identity(history))
+    now = time.time()
+    with db:
+        db.execute(
+            """UPDATE upstream_recoveries SET owner_turn=?,compacted=2,next_retry_at=?,
+            updated_at=? WHERE ticket=?""",
+            (cursor, now + UPSTREAM_RETRY_BACKOFF_SECONDS, now, ticket),
+        )
+
+
 def dispatch_recovery(bridge, db, ticket):
     source = _recovery_source(db, ticket)
     if not source:
@@ -522,7 +528,8 @@ def dispatch_recovery(bridge, db, ticket):
     expected = json.loads(cursor) if cursor is not None else None
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
-    if stage == "retry_scheduled" and reason == "silent_stall" and compacted == 2:
+    # State 4 reserves the attempt before sending; only history confirms its outcome.
+    if stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4):
         try:
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
@@ -549,9 +556,14 @@ def dispatch_recovery(bridge, db, ticket):
                 with db:
                     _clear_recovery(db, ticket)
                 return
-        elif bridge.windows.is_compact_turn(owner_history) or _is_compact_queued(
-            bridge, owner_history.get("queuedMessages")
-        ):
+        elif _only_compact_activity(bridge, owner_history):
+            if compacted == 4:
+                _wait_for_compaction(bridge, db, ticket, owner_history)
+                return
+            if not _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
+                with db:
+                    _clear_recovery(db, ticket)
+                return
             turn = (owner_history.get("latestTurn") or {}).get("turn") or {}
             if owner_history.get("working") is True and turn.get("turnId") and owner_history.get("fence") is not None:
                 with contextlib.suppress(*_RECOVERY_ERRORS):
@@ -575,7 +587,7 @@ def dispatch_recovery(bridge, db, ticket):
             if failed_session == owner:
                 with db:
                     db.execute(
-                        "UPDATE upstream_recoveries SET compacted=1,updated_at=? WHERE ticket=?", (time.time(), ticket)
+                        "UPDATE upstream_recoveries SET compacted=4,updated_at=? WHERE ticket=?", (time.time(), ticket)
                     )
                 compact_res = bridge.windows.compact_session(
                     owner,
@@ -604,16 +616,8 @@ def dispatch_recovery(bridge, db, ticket):
                         with db:
                             _clear_recovery(db, ticket)
                         return
-                elif bridge.windows.is_compact_turn(after_history) or _is_compact_queued(
-                    bridge, after_history.get("queuedMessages")
-                ):
-                    cursor = json.dumps(after_identity)
-                    with db:
-                        db.execute(
-                            """UPDATE upstream_recoveries SET owner_turn=?,compacted=2,next_retry_at=?,
-                            updated_at=? WHERE ticket=?""",
-                            (cursor, time.time() + UPSTREAM_RETRY_BACKOFF_SECONDS, time.time(), ticket),
-                        )
+                elif _only_compact_activity(bridge, after_history):
+                    _wait_for_compaction(bridge, db, ticket, after_history)
                     return
                 else:
                     with db:
@@ -876,7 +880,7 @@ def _auto_bind_worker(bridge, db, ticket, live):
         return False
     if current_worker == discovered:
         return False
-    if current_worker and not live.get("worker_terminal_state"):
+    if current_worker and current_worker != live.get("terminal_worker"):
         return False
     if db.in_transaction:
         updated = db.execute(
@@ -1140,7 +1144,7 @@ def progress_live_pending(bridge, detail, plan, milestone):
 
 
 def save_progress_live(
-    bridge, db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None
+    bridge, db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None, worker=None
 ):
     if bridge.windows._has_table(db, "progress_cards"):
         bridge.progress_columns(db)
@@ -1154,6 +1158,8 @@ def save_progress_live(
     payload = {**displayed, "_sources": sources}
     if stored_actions:
         payload["actions_text"] = stored_actions
+    if worker:
+        payload["_worker"] = worker
     pending = (
         int(bridge.progress_live_pending(detail, plan, milestone))
         if pending_translation is None
@@ -1373,7 +1379,16 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                 if bridge.windows._has_table(db, "upstream_recoveries"):
                     _restore_recovery_card_stage(bridge, db, ticket, event)
                 if live:
-                    bridge.save_progress_live(db, ticket, detail, plan, milestone, displayed, actions_text=actions_text)
+                    bridge.save_progress_live(
+                        db,
+                        ticket,
+                        detail,
+                        plan,
+                        milestone,
+                        displayed,
+                        actions_text=actions_text,
+                        worker=live.get("discovered_worker") or live.get("observed_worker"),
+                    )
                 loc = bridge.conversation.location(db, event, bridge.OWNER_SCOPE)
                 bridge.remember_progress_thread(db, event, loc, receipt)
     return bool(candidates)
@@ -1448,6 +1463,7 @@ def refresh_progress_translation(bridge, db, ticket, *, locked=False):
                     displayed,
                     actions_text=actions_text,
                     pending_translation=waiting,
+                    worker=prev_obj.get("_worker") if previous else None,
                 )
             elif mark_settled:
                 db.execute("UPDATE progress_cards SET translation_pending=0 WHERE ticket=?", (ticket,))
@@ -1491,8 +1507,7 @@ def quiet_updates(bridge, db, activity=None, *, cycle=None):
                 bridge.quiet_update(db, activity, ticket, deadline, stage, eligible)
     translations = db.execute("""SELECT ticket FROM progress_cards JOIN inbox USING(ticket)
         JOIN progress_live USING(ticket) WHERE mode='card' AND finish_pending=0
-        AND (state='await_choice'
-             OR (finish_color IS NOT NULL AND (translation_pending=1 OR live_translation IS NULL)))
+        AND (state='await_choice' OR (finish_color IS NOT NULL AND translation_pending=1))
         ORDER BY progress_cards.rowid""").fetchall()
     for (ticket,) in cycle.rows("translate", translations):
         with cycle.ticket(db, "translate", ticket) as acquired:
@@ -1503,7 +1518,7 @@ def quiet_updates(bridge, db, activity=None, *, cycle=None):
 
 def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
     live = activity(ticket) if activity else {}
-    _auto_bind_worker(bridge, db, ticket, live)
+    rebound = _auto_bind_worker(bridge, db, ticket, live)
     legacy_failure = "upstream_network_error" not in live and live.get("network_interrupted")
     silent_legacy_failure = False
     recovering = False
@@ -1534,13 +1549,26 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         live.get(key, "") for key in ("model", "action", "plan", "milestone", "call_id")
     )
     actions_text = live.get("actions_text", "")
+    worker = live.get("discovered_worker") or live.get("observed_worker")
+    terminal_state = str(live.get("worker_terminal_state") or "").strip().lower()
+    if (
+        worker
+        and worker == live.get("terminal_worker")
+        and terminal_state in bridge.NORMAL_WORKER_TERMINAL_STATES
+        and not any((tool, plan, milestone, actions_text))
+    ):
+        previous = db.execute("SELECT live_translation FROM progress_cards WHERE ticket=?", (ticket,)).fetchone()
+        if previous and previous[0] and json.loads(previous[0]).get("_worker") == worker:
+            bridge.refresh_progress_translation(db, ticket, locked=True)
+            return
     fp_fields = [stage, model, tool, plan, milestone, call_id]
     if actions_text:
         fp_fields.append(actions_text)
     fingerprint = bridge.progress.digest(json.dumps(fp_fields))
     now = time.time()
     if (
-        not legacy_failure
+        not rebound
+        and not legacy_failure
         and not silent_legacy_failure
         and deadline is not None
         and deadline > now
@@ -1572,7 +1600,6 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
                 text = bridge.NETWORK_INTERRUPTED if bridge.progress_scope(event) else bridge.NETWORK_INTERRUPTED_REPLY
             bridge.finish_progress(db, ticket, text, "orange")
             return
-        terminal_state = str(live.get("worker_terminal_state") or "").strip().lower()
         abnormal_terminal = bool(terminal_state and terminal_state not in bridge.NORMAL_WORKER_TERMINAL_STATES)
         suspended = recovering or stage in (UPSTREAM_RETRY_WAITING, SILENT_STALL_RETRY_WAITING)
         if not suspended and (
@@ -1610,7 +1637,9 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         db.execute(
             "UPDATE progress_cards SET ping_at=? WHERE ticket=?", (time.time() + bridge.progress.QUIET_SECONDS, ticket)
         )
-        bridge.save_progress_live(db, ticket, detail, plan, milestone, displayed, actions_text=actions_text)
+        bridge.save_progress_live(
+            db, ticket, detail, plan, milestone, displayed, actions_text=actions_text, worker=worker
+        )
         if activity:
             activity.cache[ticket] = fingerprint
 

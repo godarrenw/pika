@@ -388,31 +388,6 @@ _BASENAME_SECRET = re.compile(
     re.I,
 )
 _SECRET_BASENAME_EXT = frozenset({".key", ".pem", ".crt", ".p12", ".pfx", ".secret", ".env"})
-_SENSITIVE_COMMAND_FLAGS = frozenset(
-    {
-        "-h",
-        "--header",
-        "-u",
-        "--user",
-        "-d",
-        "--data",
-        "--data-raw",
-        "--data-binary",
-        "-b",
-        "--cookie",
-        "-f",
-        "--form",
-        "--token",
-        "--secret",
-        "--password",
-        "--api-key",
-        "--key",
-        "--auth",
-        "--authorization",
-        "--cookie-jar",
-        "-c",
-    }
-)
 _SETUP_COMMANDS = frozenset({"cd", "export", "unset", "set", "source", ".", "true"})
 _SAFE_DETAILED_CLI = frozenset(
     {
@@ -744,17 +719,19 @@ def _inspect_dispatch(dispatch_id, deadline):
 
 
 def is_worker_active(worker, *, timeout=1.5):
-    """Return True if a bound dispatch worker is still in a non-terminal active state."""
+    """Return None if a bound dispatch worker's activity could not be verified."""
     if not isinstance(worker, str) or not worker.startswith("dispatch:"):
         return False
     match = _DISPATCH_ID.fullmatch(worker)
     if not match:
-        return False
+        return None
     try:
         info = _inspect_dispatch(match[1], time.monotonic() + timeout)
     except _READ_ERRORS:
+        return None
+    if info.get("terminal_state"):
         return False
-    return bool(info and not info.get("terminal_state") and info.get("is_active"))
+    return True if info.get("is_active") else None
 
 
 def _worker_session(worker, deadline):
@@ -902,44 +879,6 @@ def _command_label(command, *, detailed=False):
     return _COMMAND_LABELS.get(program, "运行命令")
 
 
-def _clean_command_args(args):
-    cleaned = []
-    skip_next = False
-    for index, arg in enumerate(args):
-        if skip_next:
-            skip_next = False
-            continue
-        if not isinstance(arg, str) or not arg:
-            continue
-        low = arg.lower()
-        flag_name, sep, flag_val = low.partition("=")
-        if flag_name in _SENSITIVE_COMMAND_FLAGS or (
-            low.startswith("--")
-            and any(word in flag_name for word in ("token", "secret", "password", "passwd", "key", "auth", "cookie"))
-        ):
-            if not sep and index + 1 < len(args) and not str(args[index + 1]).startswith("-"):
-                skip_next = True
-            continue
-        if _PLAN_SECRET.search(arg) or _PLAN_OPAQUE.search(arg):
-            continue
-        if re.match(r"^(?:https?|ftp|wss?)://", low):
-            continue
-        if arg.startswith("-"):
-            if sep and (flag_val.startswith(("http://", "https://", "/")) or _PLAN_OPAQUE.search(flag_val)):
-                continue
-            cleaned.append(arg)
-            continue
-        if "/" in arg or "\\" in arg or arg.startswith("~"):
-            name = _safe_basename(arg)
-            if name and not _MILESTONE_UNSAFE.search(name):
-                cleaned.append(name)
-            continue
-        if _BASENAME_SECRET.search(arg) or _MILESTONE_UNSAFE.search(arg):
-            continue
-        cleaned.append(arg)
-    return cleaned
-
-
 def _detailed_command_label(command):
     commands = list(_ordered_commands(command))
     if not commands:
@@ -955,59 +894,21 @@ def _detailed_command_label(command):
         selected = commands[-1]
     program = PurePath(selected[0]).name
     args = selected[1:]
-    summary = ""
     if _PYTHON.fullmatch(program):
-        idx = 0
-        while idx < len(args) and args[idx] in ("-B", "-I", "-O", "-OO", "-u", "-E", "-s", "-S", "-q"):
-            idx += 1
-        rest = args[idx:]
-        if rest[:1] == ["-m"] and len(rest) >= 2:
-            mod = rest[1]
-            tail = [a for a in _clean_command_args(rest[2:]) if not a.startswith("-") and a != "discover"]
-            if mod in ("pytest", "py.test"):
-                targets = [t for t in tail if t.endswith(".py") or t.startswith("test")]
-                summary = "运行 pytest" + (" " + " ".join(targets[:2]) if targets else "")
-            elif mod == "unittest":
-                targets = [t for t in tail if t.endswith(".py") or t.startswith("test")]
-                summary = "运行 unittest" + (" " + " ".join(targets[:2]) if targets else "")
-            elif re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", mod) and not _BASENAME_SECRET.search(mod):
-                extra = next((t for t in tail if not t.startswith("-")), "")
-                summary = f"运行 python -m {mod}" + (f" {extra}" if extra else "")
-        elif rest[:1] == ["-c"]:
-            summary = "运行 python -c"
-        elif rest:
-            script = _safe_basename(rest[0]) if ("/" in rest[0] or "\\" in rest[0] or rest[0].endswith(".py")) else ""
-            if script:
-                sub = next((a for a in _clean_command_args(rest[1:]) if not a.startswith("-")), "")
-                summary = f"运行 python {script}" + (f" {sub}" if sub and len(sub) <= 20 else "")
-    elif program in ("pytest", "py.test"):
-        targets = [a for a in _clean_command_args(args) if not a.startswith("-")]
-        summary = "运行 pytest" + (" " + " ".join(targets[:2]) if targets else "")
-    elif program == "git":
-        sub = next((a for a in args if not a.startswith("-")), "")
-        if sub and re.fullmatch(r"[a-z0-9-]{1,20}", sub):
-            files = [a for a in _clean_command_args(args[args.index(sub) + 1 :]) if not a.startswith("-")]
-            summary = f"运行 git {sub}" + (f" {files[0]}" if files else "")
-        else:
-            summary = "运行 git 命令"
-    elif program in ("orca", "${ORCA_CLI_COMMAND:-orca}", "$ORCA_CLI_COMMAND"):
-        subs = [a for a in args if not a.startswith("-") and re.fullmatch(r"[a-z0-9_-]{1,24}", a)][:2]
-        summary = "运行 orca " + " ".join(subs) if subs else "调用 orca 命令"
-    elif program == "lark-cli":
-        subs = [a for a in args if not a.startswith("-") and re.fullmatch(r"[a-z0-9_+-]{1,28}", a)][:2]
-        summary = "调用 lark-cli " + " ".join(subs) if subs else "调用 lark-cli"
-    elif program in ("curl", "wget"):
-        summary = f"运行 {program}"
-    elif program in _SAFE_DETAILED_CLI:
-        clean_tokens = [a for a in _clean_command_args(args) if not a.startswith("-") and len(a) <= 28][:2]
-        summary = f"运行 {program}" + (" " + " ".join(clean_tokens) if clean_tokens else "")
-    if summary:
-        summary = " ".join(summary.split())
-        if len(summary) > 52:
-            summary = summary[:51].rstrip() + "…"
-        if _is_safe_detailed_text(summary):
-            return summary
-    return _command_label(command, detailed=False)
+        args = iter(args)
+        flag = next((arg for arg in args if arg not in ("-B", "-I", "-O", "-OO", "-u", "-E", "-s", "-S", "-q")), "")
+        if flag == "-m":
+            module = next(args, "")
+            if module in ("pytest", "unittest"):
+                return f"运行 {module}"
+        return "运行 python 脚本"
+    if program in ("pytest", "py.test"):
+        return "运行 pytest"
+    if program == "git" and args and args[0] in ("status", "diff", "log", "show", "add", "commit"):
+        return f"运行 git {args[0]}"
+    if program in _SAFE_DETAILED_CLI or program in ("curl", "wget"):
+        return f"运行 {program}"
+    return _command_label(selected, detailed=False)
 
 
 def _tool_name(body):
@@ -2063,6 +1964,7 @@ def _inspect_subworkers(
             "milestone": "",
             "dispatch_id": info.get("dispatch_id") or record.get("dispatch_id", ""),
             "terminal_state": terminal or "",
+            "is_active": info.get("is_active") is True,
             "session_cycle": False,
         }
         session = info.get("session")
@@ -2159,10 +2061,10 @@ def _format_subworker_plan(subworkers, *, extra_plan="", detailed=False):
 
 
 def _pick_discovered_worker(subworkers, active=None):
-    if active and active.get("dispatch_id") and not active.get("terminal_state"):
+    if active and active.get("dispatch_id") and active.get("is_active"):
         return "dispatch:" + active["dispatch_id"]
     for child in reversed(subworkers):
-        if child.get("dispatch_id") and not child.get("terminal_state") and not child.get("session_cycle"):
+        if child.get("dispatch_id") and child.get("is_active") and not child.get("session_cycle"):
             return "dispatch:" + child["dispatch_id"]
     return ""
 
@@ -2259,6 +2161,9 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     worker_terminal = _WORKER_STATE_LOCAL.terminal_state
     dispatch_info = _WORKER_STATE_LOCAL.dispatch_info
     result["worker_terminal_state"] = worker_terminal
+    result["observed_worker"] = worker
+    if worker_terminal:
+        result["terminal_worker"] = worker
     history = {}
     current = dict(dispatch_info.get("launch_options") or {})
     if child and child != session:
@@ -2337,10 +2242,16 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 depth=1,
                 detailed=detailed,
             )
-            owner_active = _active_subworker(owner_subworkers)
+            owner_active = _active_subworker([child for child in owner_subworkers if child.get("is_active")])
             discovered = _pick_discovered_worker(owner_subworkers, owner_active)
             if discovered:
-                result["discovered_worker"] = discovered
+                result.update(discovered_worker=discovered, worker_terminal_state="", session_idle_seconds=None)
+                if not owner_active:
+                    owner_active = next(
+                        child
+                        for child in owner_subworkers
+                        if child.get("dispatch_id") == discovered.removeprefix("dispatch:")
+                    )
             if owner_active:
                 result.update(
                     model=owner_active["model"],
@@ -2349,7 +2260,6 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                     actions=owner_active.get("actions", []),
                     actions_text=owner_active.get("actions_text", ""),
                     session_idle_seconds=None,
-                    worker_terminal_state="",
                 )
                 if include_plan:
                     result["plan"] = _format_subworker_plan(

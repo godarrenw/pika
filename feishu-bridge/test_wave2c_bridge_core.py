@@ -189,10 +189,15 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         db = self.database()
         db.execute("ALTER TABLE progress_cards DROP COLUMN actions_text")
         db.execute("ALTER TABLE progress_cards DROP COLUMN translation_pending")
+        db.execute("INSERT INTO progress_cards(ticket,mode,finish_color) VALUES ('legacy','card','green')")
+        db.execute("INSERT INTO progress_live(ticket,plan_text) VALUES ('legacy','Pending plan')")
         db.execute("PRAGMA user_version=20261211")
         db.commit()
         migrated = self.database()
         self.assertEqual(migrated.execute("PRAGMA user_version").fetchone(), (20261212,))
+        self.assertEqual(
+            migrated.execute("SELECT translation_pending FROM progress_cards WHERE ticket='legacy'").fetchone(), (1,)
+        )
         migrated.execute(
             "INSERT INTO progress_cards(ticket,mode,actions_text,translation_pending) VALUES (?,?,?,?)",
             ("ticket-example", "card", "Reviewed the draft", 1),
@@ -200,7 +205,9 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         migrated.commit()
         reopened = self.database()
         self.assertEqual(
-            reopened.execute("SELECT actions_text,translation_pending FROM progress_cards").fetchone(),
+            reopened.execute(
+                "SELECT actions_text,translation_pending FROM progress_cards WHERE ticket='ticket-example'"
+            ).fetchone(),
             ("Reviewed the draft", 1),
         )
 

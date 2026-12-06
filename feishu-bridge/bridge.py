@@ -217,6 +217,9 @@ def migrate_bridge_intake(db):
 def migrate_bridge_progress_actions(db):
     progress.schema(db)
     progress_columns(db)
+    db.execute("""UPDATE progress_cards SET translation_pending=1
+        WHERE finish_color IS NOT NULL AND EXISTS
+        (SELECT 1 FROM progress_live WHERE progress_live.ticket=progress_cards.ticket)""")
 
 
 def open_bridge(*, busy_timeout=15, deadline=None):
@@ -2398,7 +2401,9 @@ def progress_live_pending(detail, plan, milestone):
     return progress_monitor.progress_live_pending(sys.modules[__name__], detail, plan, milestone)
 
 
-def save_progress_live(db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None):
+def save_progress_live(
+    db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None, worker=None
+):
     return progress_monitor.save_progress_live(
         sys.modules[__name__],
         db,
@@ -2409,6 +2414,7 @@ def save_progress_live(db, ticket, detail, plan, milestone, displayed, *, action
         displayed,
         actions_text=actions_text,
         pending_translation=pending_translation,
+        worker=worker,
     )
 
 
@@ -6403,7 +6409,10 @@ def active_ticket_worker(db, ticket):
     worker = row[0] if row else None
     if not worker:
         return None
-    return worker if telemetry.is_worker_active(worker) else None
+    active = telemetry.is_worker_active(worker)
+    if active is None:
+        raise ValueError("暂无法核对绑定 worker 的状态，请稍后重试。")
+    return worker if active else None
 
 
 def act(
@@ -6601,7 +6610,11 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
             raise ValueError("有新的补充，请先用 updates 读取并合并")
         db.commit()
         downgraded_from_reply = False
-        if destination == "reply" and not final:
+        if (
+            destination == "reply"
+            and not final
+            and not db.execute("SELECT 1 FROM final_intents WHERE ticket=?", (ticket,)).fetchone()
+        ):
             active_worker = active_ticket_worker(db, ticket)
             if active_worker:
                 if not body:

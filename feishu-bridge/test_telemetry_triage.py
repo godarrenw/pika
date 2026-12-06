@@ -1079,11 +1079,12 @@ class TelemetryTest(unittest.TestCase):
             ({"worker": {"state": "released"}, "projection": {"outcome": "succeeded"}}, False),
             ({"dispatch": {"status": "dispatched"}, "projection": {"liveness": {"verdict": "dead"}}}, False),
         ]
+        cases.append(({"dispatch": {"status": "unrecognized"}}, None))
         for index, (payload, expected) in enumerate(cases):
             with self.subTest(case=index), patch.object(telemetry, "_cli", return_value=payload):
                 self.assertEqual(telemetry.is_worker_active("dispatch:ctx_example"), expected)
         with patch.object(telemetry, "_cli", side_effect=OSError("offline")):
-            self.assertFalse(telemetry.is_worker_active("dispatch:ctx_example"))
+            self.assertIsNone(telemetry.is_worker_active("dispatch:ctx_example"))
         self.assertFalse(telemetry.is_worker_active("invalid"))
 
     def test_worker_auto_sniffing_surfaces_dispatch_plan_milestone_and_actions(self):
@@ -1142,8 +1143,28 @@ class TelemetryTest(unittest.TestCase):
         self.assertNotIn("/tmp/example-checkout", live["plan"])
         self.assertIn("已完成 progress.py 调整", live["milestone"])
         self.assertIn("读取 windows.py", live["actions_text"])
-        self.assertIn("运行 pytest test_windows.py", live["actions_text"])
-        self.assertEqual(live["action"], "▶ 正在运行 pytest test_windows.py")
+        self.assertIn("运行 pytest", live["actions_text"])
+        self.assertEqual(live["action"], "▶ 正在运行 pytest")
+
+        with (
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+            patch.object(telemetry, "_inspect_dispatch", side_effect=TimeoutError("offline")),
+        ):
+            self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
+
+        old = {"dispatch_id": "ctx_old", "terminal_state": "completed"}
+        replacement = {"dispatch_id": "ctx_auto1", "session": "auto1", "is_active": True}
+        with (
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+            patch.object(telemetry, "_inspect_dispatch", side_effect=[old, replacement]),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, worker="dispatch:ctx_old", detailed=True)
+        self.assertEqual(live["terminal_worker"], "dispatch:ctx_old")
+        self.assertEqual(live["worker_terminal_state"], "")
+        self.assertEqual(live["discovered_worker"], "dispatch:ctx_auto1")
+
+    def test_detailed_command_label_omits_literal_search_terms(self):
+        self.assertEqual(telemetry._command_label("rg -F SamplePrivateValue", detailed=True), "运行 rg")
 
     def test_tiered_redaction_and_recent_actions_with_timing(self):
         now = 1_800_000_000.0
@@ -1225,11 +1246,11 @@ class TelemetryTest(unittest.TestCase):
         self.assertNotIn("my-token", owner_live["actions_text"])
         self.assertNotIn("example.com", owner_live["actions_text"])
         self.assertIn("- ✅ 修改 progress.py（2s）", owner_live["actions_text"])
-        self.assertIn("- ✅ 运行 pytest test_windows.py（4s）", owner_live["actions_text"])
+        self.assertIn("- ✅ 运行 pytest（4s）", owner_live["actions_text"])
         self.assertIn("- ✅ 运行 curl（0.8s）", owner_live["actions_text"])
-        self.assertIn("- ⚠️ 运行 git diff bridge.py（失败）", owner_live["actions_text"])
-        self.assertIn("- 🔄 运行 pytest test_progress.py（15s）", owner_live["actions_text"])
-        self.assertEqual(owner_live["action"], "▶ 正在运行 pytest test_progress.py")
+        self.assertIn("- ⚠️ 运行 git diff（失败）", owner_live["actions_text"])
+        self.assertIn("- 🔄 运行 pytest（15s）", owner_live["actions_text"])
+        self.assertEqual(owner_live["action"], "▶ 正在运行 pytest")
         detail = telemetry.format_live_detail(
             owner_live["model"],
             owner_live["action"],
@@ -1237,7 +1258,7 @@ class TelemetryTest(unittest.TestCase):
             quiet_text=telemetry.QUIET_TEXT,
             detailed=True,
         )
-        self.assertIn("▶ 正在运行 pytest test_progress.py", detail)
+        self.assertIn("▶ 正在运行 pytest", detail)
         # Transitioning running call to completed records end - start from cache.
         completed_t7 = tool(
             "execute",
