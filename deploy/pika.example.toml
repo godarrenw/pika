@@ -1,0 +1,47 @@
+# Pass a copy with --config, or save it as deploy/pika.toml.
+# Relative paths start at the checkout root. A leading ~ expands to your home.
+[deployment]
+# Defaults to the Python running bootstrap or doctor. Keep virtualenv paths intact.
+# python = "~/.venvs/pika/bin/python"
+# launchagents_dir = "~/Library/LaunchAgents"
+min_free_mib = 512
+
+# PATH for Pika and the external tools it invokes.
+path = [
+  "/Applications/Orca.app/Contents/Resources/bin",
+  "~/.local/bin",
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  "/usr/bin",
+  "/bin",
+  "/usr/sbin",
+  "/sbin",
+]
+
+# Copied into each installed LaunchAgent. Use real values only in deploy/pika.toml.
+# PIKA_HOME is set to the checkout selected by bootstrap.
+[environment]
+PIKA_FEISHU_APP_ID = ""
+PIKA_BOT_OPEN_ID = ""
+PIKA_OWNER_OPEN_ID = ""
+
+# Optional routes. Use IDs from the same Feishu app as the bot.
+PIKA_OWNER_DM_CHAT_ID = ""
+PIKA_COMMAND_CHAT_ID = ""
+PIKA_INBOX_CHAT_ID = ""
+PIKA_DELEGATE_OPEN_ID = ""
+
+# Optional Orca webhook binding and preconfigured conversation windows.
+PIKA_WEBHOOK_ID = ""
+PIKA_WINDOW_AUTOMATION_ID = ""
+PIKA_ORCA_BOT_ID = ""
+
+# Optional local integrations. Use absolute paths for custom directories.
+# PIKA_WORKSPACE_ROOT = "/absolute/path/to/projects"
+# PIKA_LARK_BRAIN_ROOT = "/absolute/path/to/lark-brain"
+# PIKA_IDEASHELL_ROOT = "/absolute/path/to/ideashell-pipeline"
+# PIKA_WORKSPACE_ALIASES_FILE = "/absolute/path/to/private-aliases.json"
+# PIKA_IMPORTANT_CONTACTS = ""   # Comma-separated display names.
+# PIKA_BRAIN_OWNER_OPEN_ID = ""  # Owner ID in the archive app, if different.
+# PIKA_SLURM_HOST = ""          # SSH host for an optional cluster check.
+# PIKA_GPU_HOSTS = ""           # Comma-separated SSH hosts.

@@ -1,0 +1,293 @@
+"""Verify checkpointing, append-safe log rotation and ticket-aware media expiration."""
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import runtime_hygiene as hygiene
+else:
+    import runtime_hygiene as hygiene
+
+
+class RuntimeHygieneTests(unittest.TestCase):
+    def setUp(self):
+        reaper = patch.object(hygiene.orca_reaper, "reap", return_value={})
+        self.reap = reaper.start()
+        self.addCleanup(reaper.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.private = Path(temp.name)
+        self.media = self.private / "media"
+        self.bridge = self.private / "bridge.sqlite"
+        with closing(sqlite3.connect(self.bridge)) as db:
+            db.executescript("""CREATE TABLE inbox(ticket, mid, event, state);
+                CREATE TABLE work(ticket, mid, parent);
+                CREATE TABLE supplement_sources(ticket, media);""")
+
+    def cycle(self, **kwargs):
+        return hygiene.run_hygiene_cycle(private_dir=self.private, **kwargs)
+
+    def test_reaper_report_and_failure_isolation(self):
+        self.assertEqual(self.cycle(dry_run=True)["orca_reaper"], {})
+        self.reap.assert_called_once_with(private_dir=self.private, dry_run=True)
+        self.reap.side_effect = RuntimeError()
+        self.assertEqual(self.cycle()["errors"]["orca_reaper"], "RuntimeError")
+        self.assertNotIn("orca_reaper", self.cycle(reap_orca=False))
+
+    def file(self, name, *, old=True):
+        path = self.media / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"media")
+        if old:
+            stamp = time.time() - 8 * 86400
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def test_checkpoint_passive_and_truncates_large_wal(self):
+        with closing(sqlite3.connect(self.private / "busy.sqlite")) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE payload(data)")
+            db.execute("INSERT INTO payload VALUES (zeroblob(?))", (17 * 1024 * 1024,))
+            db.commit()
+            wal = self.private / "busy.sqlite-wal"
+            with closing(sqlite3.connect(self.private / "busy.sqlite")) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT count(*) FROM payload").fetchone()
+                check = self.cycle()["checkpoints"]["busy.sqlite"]
+                self.assertGreater(check["wal_bytes"], 16 * 1024 * 1024)
+                self.assertEqual(check["passive"][0], 0)
+                self.assertEqual(check["truncate"][0], 1)
+                self.assertEqual(check["busy"], 1)
+                self.assertEqual(check["mx_frame"], check["passive"][1])
+                self.assertEqual(check["backfilled"], check["passive"][2])
+                self.assertGreaterEqual(check["elapsed_ms"], 0)
+                self.assertGreater(wal.stat().st_size, 0)
+            check = self.cycle()["checkpoints"]["busy.sqlite"]
+            self.assertEqual(check["truncate"], [0, 0, 0])
+            self.assertEqual(wal.stat().st_size, 0)
+            self.assertEqual(check["busy"], 0)
+            records = [json.loads(line) for line in (self.private / "hygiene.jsonl").read_text().splitlines()]
+            self.assertEqual(
+                [item["outcome"] for item in records if item["summary"]["database"] == "busy.sqlite"], ["busy", "ok"]
+            )
+            emitted = [item["summary"] for item in records if item["summary"]["database"] == "busy.sqlite"][-1]
+            self.assertEqual(
+                emitted,
+                {key: check[key] for key in ("wal_bytes", "mx_frame", "backfilled", "busy", "elapsed_ms")}
+                | {"database": "busy.sqlite"},
+            )
+
+    def test_log_rotation_preserves_inode_and_two_archives(self):
+        log = self.private / "listener.log"
+        with log.open("ab", buffering=0) as writer:
+            inode = log.stat().st_ino
+            for generation in range(4):
+                line = f"generation {generation}\n".encode()
+                writer.write(line)
+                self.assertEqual(self.cycle(max_log_bytes=8)["rotated_logs"], {"listener.log": len(line)})
+                self.assertEqual(log.stat().st_ino, inode)
+            writer.write(b"still open")
+        self.assertEqual(log.read_bytes(), b"still open")
+        for version in (1, 2):
+            self.assertEqual(log.with_suffix(f".log.{version}").read_text(), f"generation {4 - version}\n")
+
+        self.assertFalse(log.with_suffix(".log.3").exists())
+
+    def test_log_replaced_during_rotation_preserves_both_logs(self):
+        log = self.private / "listener.log"
+        previous = self.private / "previous.log"
+        log.write_text("existing log")
+        replace = os.replace
+
+        def swap(source, target):
+            replace(source, target)
+            if target == log.with_suffix(".log.1"):
+                replace(log, previous)
+                log.write_text("new log")
+
+        with patch.object(hygiene.os, "replace", side_effect=swap):
+            self.assertIsNone(hygiene._rotate(log, 1, False))
+        self.assertEqual(previous.read_text(), "existing log")
+        self.assertEqual(log.read_text(), "new log")
+        self.assertEqual(log.with_suffix(".log.1").read_text(), "existing log")
+
+    def test_protects_open_ticket_quotes_and_linked_supplement_media(self):
+        active = self.file("om_open/input.pdf")
+        quoted = self.file("om_quote/image.png")
+        linked = self.file("om_addition/input.docx")
+        nested_path = self.file("om_forwarded/forwarded.jpg")
+        expired = self.file("om_closed/expired.txt")
+        current = self.file("om_unknown/fresh.zip", old=False)
+        with closing(sqlite3.connect(self.bridge)) as db, db:
+            db.executemany(
+                "INSERT INTO inbox VALUES (?,?,?,?)",
+                [
+                    ("parent", "om_open", json.dumps({"reply_to": "om_quote"}), "await_choice"),
+                    ("child", "om_addition", "{}", "linked"),
+                    ("closed", "om_closed", "{}", "done"),
+                ],
+            )
+            db.execute("INSERT INTO work VALUES ('child','om_addition','parent')")
+            db.execute(
+                "INSERT INTO supplement_sources VALUES (?,?)",
+                ("child", json.dumps({"attachments": [{"path": str(nested_path.resolve())}]})),
+            )
+        report = self.cycle()
+        self.assertEqual((report["media_files"], report["media_bytes"]), (1, 5))
+        self.assertFalse(expired.exists())
+        self.assertTrue(all(path.exists() for path in (active, quoted, linked, nested_path, current)))
+
+    def test_dry_run_and_locked_bridge_preserve_media(self):
+        expired = self.file("om_closed/expired.txt")
+        log = self.private / "sentinel.log"
+        log.write_text("oversized")
+        with patch.object(hygiene.gc, "collect") as collector:
+            report = self.cycle(max_log_bytes=1, dry_run=True)
+            collector.assert_not_called()
+        self.assertEqual(report["media_files"], 1)
+        self.assertEqual(report["rotated_logs"], {"sentinel.log": 9})
+        self.assertTrue(expired.exists())
+        self.assertFalse(log.with_suffix(".log.1").exists())
+        with closing(sqlite3.connect(self.bridge)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.cycle()["errors"]["media"], "OperationalError")
+        self.assertTrue(expired.exists())
+
+    def test_media_scan_and_unlink_allow_callback_writer_to_acquire_lock(self):
+        expired = self.file("om_closed/expired.txt")
+        scandir = os.scandir
+        unlink = os.unlink
+        callback_phases = []
+        with closing(sqlite3.connect(self.bridge, timeout=0)) as callback:
+
+            def callback_write(phase):
+                with callback:
+                    callback.execute("BEGIN IMMEDIATE")
+                    callback.execute("INSERT INTO inbox VALUES (?,NULL,NULL,'done')", (phase,))
+                callback_phases.append(phase)
+
+            def scan(arg):
+                callback_write("scan")
+                return scandir(arg)
+
+            def remove(name, *, dir_fd):
+                callback_write("unlink")
+                # A new download can reuse the old name while the reservation is being removed.
+                expired.write_bytes(b"new upload")
+                return unlink(name, dir_fd=dir_fd)
+
+            with (
+                patch.object(hygiene.os, "scandir", side_effect=scan),
+                patch.object(hygiene.os, "unlink", side_effect=remove),
+            ):
+                self.assertEqual(hygiene._clean_media(self.private, self.media, time.time() - 86400, False), (1, 5))
+        self.assertEqual(callback_phases, ["scan", "scan", "unlink"])
+        self.assertEqual(expired.read_bytes(), b"new upload")
+        self.assertEqual(list(expired.parent.iterdir()), [expired])
+
+    def test_new_reference_and_changed_inode_after_scan_are_preserved(self):
+        protected = self.file("quoted.pdf")
+        changed = self.file("replaced.pdf")
+        candidates = hygiene._media_candidates
+
+        def scan(fd, cutoff):
+            result = list(candidates(fd, cutoff))
+            with closing(sqlite3.connect(self.bridge, timeout=0)) as callback, callback:
+                callback.execute(
+                    "INSERT INTO inbox VALUES ('new','om_open',?,'claimed')",
+                    (json.dumps({"path": str(protected.resolve())}),),
+                )
+            changed.unlink()
+            changed.write_bytes(b"new data")
+            return result
+
+        with patch.object(hygiene, "_media_candidates", side_effect=scan):
+            self.assertEqual(hygiene._clean_media(self.private, self.media, time.time() - 86400, False), (0, 0))
+        self.assertEqual(protected.read_bytes(), b"media")
+        self.assertEqual(changed.read_bytes(), b"new data")
+
+    def test_orphaned_reservation_is_retried(self):
+        expired = self.file("om_closed/expired.txt")
+        with patch.object(hygiene.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                hygiene._clean_media(self.private, self.media, time.time() - 86400, False)
+        self.assertFalse(expired.exists())
+        self.assertEqual(len(list(expired.parent.glob(".pika-expired-*"))), 1)
+        self.assertEqual(self.cycle()["media_files"], 1)
+        self.assertEqual(list(expired.parent.iterdir()), [])
+
+    def test_managed_legacy_logs_rotate_and_stale_archives_are_removed(self):
+        names = ("watchdog.log", "creation.log", "logs/auth-feishu", "logs/auth-cli.jsonl")
+        for name in names:
+            path = self.private / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"legacy data")
+            path.with_name(path.name + ".3").write_bytes(b"old")
+        report = self.cycle(max_log_bytes=5)
+        self.assertEqual(report["rotated_logs"], dict.fromkeys(names, 11))
+        self.assertEqual(report["pruned_logs"], {name + ".3": 3 for name in names})
+        for name in names:
+            path = self.private / name
+            self.assertEqual(path.read_bytes(), b"")
+            self.assertEqual(path.with_name(path.name + ".1").read_bytes(), b"legacy data")
+
+    def test_global_cap_prunes_old_archives_before_active_logs(self):
+        logs_only = self.private / "logs-only"
+        logs_only.mkdir()
+        old = logs_only / "bridge.jsonl.2"
+        old.write_bytes(b"old" * 5)
+        os.utime(old, (1, 1))
+        recent = logs_only / "sentinel.jsonl.1"
+        recent.write_bytes(b"new" * 5)
+        active = logs_only / "bridge.jsonl"
+        active.write_bytes(b"active" * 4)
+        with patch.object(hygiene.observability, "TOTAL_LOG_BYTES", 40):
+            dry = hygiene.run_hygiene_cycle(private_dir=logs_only, dry_run=True, reap_orca=False)
+            self.assertTrue(old.exists())
+            report = hygiene.run_hygiene_cycle(private_dir=logs_only, reap_orca=False)
+        self.assertEqual(dry["pruned_logs"], {"bridge.jsonl.2": 15})
+        self.assertEqual(report["pruned_logs"], dry["pruned_logs"])
+        self.assertFalse(old.exists())
+        self.assertEqual(recent.read_bytes(), b"new" * 5)
+        self.assertEqual(active.read_bytes(), b"active" * 4)
+
+    def test_64_mib_exhaustion_trims_only_owned_logs(self):
+        protected = {}
+        for name in ("deepseek_direct_usage.jsonl", "command_audit.jsonl", "unknown.jsonl"):
+            for suffix in ("", ".1", ".3"):
+                path = self.private / (name + suffix)
+                protected[path] = path.name.encode()
+                path.write_bytes(protected[path])
+                os.utime(path, (1, 1))
+        active = self.private / "bridge.jsonl"
+        cap = 64 * 1024 * 1024
+        with active.open("wb") as log:
+            log.truncate(cap + 1)
+        report = self.cycle()
+        self.assertEqual(report["pruned_logs"], {"bridge.jsonl": cap + 1})
+        self.assertEqual(active.read_bytes(), b"")
+        for path, content in protected.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_symlink_directories_are_skipped_and_invalid_event_is_fail_closed(self):
+        expired = self.file("om_closed/expired.txt")
+        link = self.media / "alias"
+        link.symlink_to(expired.parent, target_is_directory=True)
+        with closing(sqlite3.connect(self.bridge)) as db, db:
+            db.execute("INSERT INTO inbox VALUES ('open', 'om_open', 'broken json', 'claimed')")
+        report = self.cycle()
+        self.assertEqual(report["errors"]["media"], "JSONDecodeError")
+        self.assertTrue(expired.exists())
+        self.assertTrue(link.is_symlink())
+
+
+if __name__ == "__main__":
+    unittest.main()

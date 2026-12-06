@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+inheritance: true
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: true
+    base_branches: [".*"]
+  path_filters:
+    - "!.cache/**"
+    - "!memory/**"
+    - "!**/*.db"
+    - "!**/*.sqlite"
+  path_instructions:
+    - path: "{feishu-bridge,tools}/**"
+      instructions: |
+        Flag hardcoded personal Feishu open IDs (ou_), chat IDs (oc_), and absolute
+        paths into a developer's home. Clearly synthetic test identifiers are fine.
+        Flag new modules named utils.py, helpers.py, or common.py. Require an
+        explicit finite timeout on blocking subprocess.run calls, including aliases.
+    - path: "{feishu-bridge,tools}/test_*.py"
+      instructions: |
+        Apply docs/agents-md-refs/test-antipatterns.md. Exercise the caller's entry
+        point and assert literal expected output, wire requests, or persisted state.
+        Flag tests that only count mock calls or compute the expectation with the
+        production helper under test. Exercise SQLite transactions with a temporary
+        real schema. For replay, check both the durable outcome and delivery count.
+  pre_merge_checks:
+    custom_checks:
+      - name: Card fixtures use mock data only
+        mode: error
+        instructions: |
+          Fail if changes under scripts/card_fixtures/ include real messages,
+          personal identifiers, local home paths, account details, or credentials
+          in fixture inputs or rendered captures. Pass when all data is synthetic
+          or the PR does not change this directory.

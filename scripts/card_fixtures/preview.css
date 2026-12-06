@@ -1,0 +1,66 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #202438;
+  background: #f5f6fa;
+}
+body { margin: 0; display: grid; grid-template-columns: 214px minmax(0, 1fr); min-height: 100vh }
+aside { background: #fff; border-right: 1px solid #dcdfeb; padding: 32px 18px }
+.brand { font-size: 16px; font-weight: 700; padding: 0 8px 25px; white-space: nowrap }
+.brand span { color: #9a9eae; margin: 0 3px }
+nav { display: grid; gap: 24px }
+.group h2, .comparison h2 { font-size: 13px; margin: 0 0 10px; font-weight: 650; color: #576076 }
+.group h2 { padding-left: 9px }
+.group a { display: block; font-size: 14px; text-decoration: none; color: #424859; padding: 7px 9px; border-radius: 6px }
+.group a:hover, .group a:focus-visible { background: #f2f3fa }
+main { min-width: 0; padding: 44px clamp(16px, 3vw, 56px) 60px }
+.fixture { display: none; max-width: 950px; margin: 0 auto }
+.fixture:target, main:not(:has(.fixture:target)) .fixture:first-child { display: block }
+.heading { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border-bottom: 1px solid #d9ddea; padding-bottom: 22px; margin-bottom: 26px }
+.heading code { color: #646c83; font: 12px ui-monospace, monospace }
+h1 { font-size: clamp(24px, 3vw, 34px); line-height: 1.15; margin: 6px 0 0; letter-spacing: -.035em }
+.json { color: #34449c; font-size: 13px; text-underline-offset: 3px }
+.comparison { display: grid; grid-template-columns: minmax(0, 560px) minmax(0, 360px); gap: 24px; align-items: start }
+.card { min-width: 0; border: 1px solid #d9dfe8; border-radius: 12px; overflow: hidden;
+  box-shadow: 0 2px 5px #242f4c0b; background: #fff; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere }
+.card header { background: #e7efff; color: #214cab; padding: 12px 14px }
+.card .orange { background: #fff0da; color: #864a0b }
+.card .green { background: #e3f4e9; color: #21603a }
+.card .grey { background: #edf0f4; color: #434956 }
+.card .indigo { background: #eeebfc; color: #493999 }
+.card .wathet { background: #e1f4fb; color: #206783 }
+.card h3 { margin: 0; font-size: 16px }
+.card small { display: block; margin-top: 2px }
+.body { padding: 8px 12px 12px }
+.stack { display: grid; gap: 8px; min-width: 0 }
+.columns { display: flex; gap: 8px }
+.columns > * { flex: 1 1 0 }
+.md, .paragraph { white-space: pre-wrap }
+.md code { font: .92em ui-monospace, monospace; padding: 1px 3px; background: #eef0f5; border-radius: 3px }
+.notation { font-size: 12px }
+.muted, .notation { color: #646b79 }
+hr { border: 0; border-top: 1px solid #dee2ea; width: 100%; margin: 4px 0 }
+button, input, textarea { font: inherit; border: 1px solid #cdd1da; border-radius: 6px; background: white; color: inherit }
+button { min-width: 0; width: 100%; padding: 4px 6px; line-height: 1.4; opacity: 1 }
+button.primary_filled { background: #3370ff; color: white; border-color: #3370ff }
+button.danger { color: #b42a31; border-color: #f2b9b9 }
+input, textarea { display: block; padding: 8px; width: 100%; resize: vertical }
+details { border: 1px solid #d9dfe8; border-radius: 6px; padding: 8px }
+summary { cursor: pointer; font-weight: 600 }
+details[open] summary { margin-bottom: 6px }
+@media (max-width: 1050px) {
+  body { display: block }
+  aside { padding: 14px 20px; border: 0; border-bottom: 1px solid #dcdfeb }
+  .brand { padding: 0 0 10px }
+  nav { display: flex; flex-wrap: wrap; gap: 6px 18px }
+  .group { display: flex; align-items: baseline; flex-wrap: wrap }
+  .group h2 { margin: 0; padding: 0 }
+  .group a { padding: 4px 6px }
+}
+@media (max-width: 680px) {
+  main { padding-top: 24px }
+  .comparison { grid-template-columns: minmax(0, 1fr) }
+  .comparison > :last-child { width: min(100%, 360px) }
+}

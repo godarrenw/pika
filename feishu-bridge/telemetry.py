@@ -1,0 +1,1633 @@
+"""Read local Orca progress and format display labels and sanitized plans."""
+
+from datetime import datetime, timezone
+from html import escape
+import json
+from pathlib import PurePath
+import re
+import shlex
+import subprocess
+import threading
+import time
+
+import orca_runtime
+from progress import QUIET_TEXT
+from tools import pika_observability
+
+
+MODEL_LABELS = {
+    "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+    "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-opus-5.5": "Claude Opus 5.5",
+    "opus-5-5": "Claude Opus 5.5",
+    "opus-5.5": "Claude Opus 5.5",
+    "group/6.2-astra-flash-fallback": "GPT-6.2 Astra（可回退 Flash）",
+    "group/6.2-sol-flash-fallback": "GPT-6.2 Sol（可回退 Flash）",
+    "group/remote-6.2-astra": "Codex GPT-6.2 Astra",
+    "group/remote-6.2-sol": "Codex GPT-6.2 Sol",
+    "gpt-6.2-astra": "GPT-6.2 Astra",
+    "gpt-6.2-sol": "GPT-6.2 Sol",
+    "deepseek-flash": "DeepSeek Flash",
+}
+EFFORT_LABELS = {
+    "none": "None",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra High",
+    "max": "Max",
+    "ultra": "Ultra",
+}
+_TOOL_GROUPS = {
+    "运行命令": (
+        "execute",
+        "execute_command",
+        "exec",
+        "exec_command",
+        "run_command",
+        "shell",
+        "bash",
+        "terminal",
+        "send_command_input",
+        "command_status",
+        "write_stdin",
+    ),
+    "读取文件": ("read", "read_file", "view_file", "read_text_file"),
+    "写入文件": ("write", "write_file", "write_to_file", "create_file"),
+    "编辑文件": ("edit", "edit_file", "apply_patch", "replace_file_content", "multi_replace_file_content"),
+    "读取图片": ("view_image", "open_image"),
+    "检索网络资料": (
+        "web",
+        "web.run",
+        "web_search",
+        "search_web",
+        "search_query",
+        "web_fetch",
+        "fetch_url",
+        "read_url_content",
+        "open_url",
+        "browser_subagent",
+    ),
+    "检索资料": (
+        "grep",
+        "rg",
+        "grep_search",
+        "search_files",
+        "find_by_name",
+        "find_files",
+        "glob",
+        "list_dir",
+        "list_files",
+        "list_directory",
+    ),
+    "协调子代理": (
+        "invoke_subagent",
+        "spawn_agent",
+        "send_input",
+        "wait_agent",
+        "resume_agent",
+        "close_agent",
+        "followup_task",
+    ),
+    "调用工具": ("call_mcp_tool", "list_mcp_resources", "read_mcp_resource", "tool_search"),
+    "更新计划": ("update_steps", "update_plan", "task_boundary"),
+    "确认选项": ("request_user_input",),
+}
+TOOL_LABELS = {name: label for label, names in _TOOL_GROUPS.items() for name in names}
+TOOL_LABELS["apply_patch"] = "修改代码"
+_COMMAND_LABELS = {
+    "git": "运行 git 命令",
+    "lark-cli": "调用 lark-cli",
+    "orca": "调用 orca 命令",
+    "pytest": "运行单元测试",
+    "py.test": "运行单元测试",
+    "unittest": "运行单元测试",
+}
+_FILE_EXTENSIONS = {
+    "图片": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tiff", ".heic"},
+    "Python 文件": {".py", ".pyw", ".pyi"},
+    "文档": {".md", ".rst", ".txt", ".pdf", ".doc", ".docx", ".rtf", ".odt"},
+    "配置": {".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".env"},
+    "脚本": {".sh", ".bash", ".zsh", ".ps1", ".js", ".ts", ".rb"},
+}
+_FILE_TYPES = {ext: kind for kind, extensions in _FILE_EXTENSIONS.items() for ext in extensions}
+_FILE_LABELS = {
+    "读取文件": {
+        "图片": "读取图片",
+        "Python 文件": "读取 Python 文件",
+        "文档": "读取文档",
+        "配置": "读取配置",
+        "脚本": "读取脚本",
+    },
+    "写入文件": {
+        "Python 文件": "写入脚本",
+        "脚本": "写入脚本",
+        "文档": "写入文档",
+        "配置": "写入配置",
+        "图片": "写入图片",
+    },
+    "编辑文件": {
+        "Python 文件": "修改代码",
+        "脚本": "编辑脚本",
+        "文档": "编辑文档",
+        "配置": "编辑配置",
+        "图片": "编辑图片",
+    },
+}
+_PYTHON = re.compile(r"python(?:[23](?:\.[0-9]+)*)?")
+_RUNNING = {"running", "in_progress", "in-progress", "inProgress"}
+_COMPLETE = {"completed", "complete", "success", "succeeded", "done", "finished"}
+_FAILED = {"failed", "error", "cancelled", "canceled", "rejected", "declined"}
+_DONE_WORKERS = {
+    "done",
+    "completed",
+    "finished",
+    "failed",
+    "stopped",
+    "lost",
+    "exited",
+    "abandoned",
+    "cancelled",
+    "canceled",
+    "released",
+}
+_ORCA = "/Applications/Orca.app/Contents/Resources/bin/orca"
+_READ_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+_MAX_LOOKUP_SECONDS = 1.5
+_MAX_CHILD_WORKERS = 4
+_DISPATCH_ID = re.compile(r"(?:dispatch:)?([A-Za-z0-9_-]{1,128})")
+_FOLLOW_UP_KEYS = ("latestDispatchId", "followUpDispatchId", "nextDispatchId")
+_HIDDEN = "[已隐藏]"
+_PATH_ROOT = r"(?:(?:/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$))|~/)"
+_PLAN_PATH = re.compile(
+    rf"""(["'`])(?:file://)?{_PATH_ROOT}.*?\1|“(?:file://)?{_PATH_ROOT}[^”]*”"""
+    rf"""|‘(?:file://)?{_PATH_ROOT}[^’]*’|(?:file://)?{_PATH_ROOT}(?:\\ |[^\s<>"'`”’)\]，。；、])*"""
+)
+_SECRET_NAME = (
+    r"(?:[-a-z0-9_]*(?:token|cookie|password|secret)|authorization|"
+    r"[-a-z0-9_]*[_-]key|api[ ]key|apikey|key)"
+)
+_PLAN_SECRET = re.compile(
+    rf"""(?ix)(?<![a-z0-9_-])(?:--{_SECRET_NAME}(?:\s*=\s*|\s+)|{_SECRET_NAME}["']?"""
+    r"""(?:\s*[:=：]\s*|\s+(?=(?:Bearer|Basic|Digest)\s|["'`]|[A-Z0-9_/+=.-]{6,})))"""
+    r"""(?:Bearer\s+|Basic\s+|Digest\s+)?(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s;,，。；、)\]]+)"""
+    r"""(?:,[ \t]*[\w-]+=(?:"[^"]*"|[^\s,，。；、]+))*"""
+    r"""(?:[;][ \t]*[\w-]+=[^\s;,，。；、]+)*"""
+)
+_PLAN_OPAQUE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:https?://[^\s<>\"'`]+|[0-9a-f]{16,}|(?:sk|ghp|github_pat|xox[baprs])[-_][\w-]{8,}"
+    r"|eyJ[\w-]+\.[\w-]+\.[\w-]+|(?:Bearer|Basic)\s+[\w/+=.-]+)"
+)
+_PLAN_MARKUP = re.compile(r"([\\`*_{}\[\]()#+!|~$])")
+_PLAN_STATUS = {"done": "✅", "completed": "✅", "in_progress": "🔄", "pending": "⬜", "skipped": "⏭️", "failed": "⚠️"}
+_MILESTONE_PLACEHOLDER = re.compile(r"(?i)\s*(?:NO_REPLY|就绪|待命(?:（等待飞书投递）|\(等待飞书投递\))?)[\s。.!！]*")
+_UPSTREAM_NETWORK_ERROR = re.compile(
+    r"There was a network issue connecting to the server(?:, please try again\.)?|"
+    r"There was a network issue connecting to the server[.!]"
+)
+UPSTREAM_NETWORK_ERROR_TEXT = "There was a network issue connecting to the server, please try again."
+_ANTIGRAVITY_NETWORK_BANNER = "⚠ " + UPSTREAM_NETWORK_ERROR_TEXT
+_ANTIGRAVITY_LOCATION_BANNER = "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+_ECHO_REQUEST = re.compile(
+    r"(?i)^(?:(?:please|can you|could you)\s+)*(?:repeat|echo|quote|recite|reproduce|copy)\b"
+    r"[^:。？！?]{0,70}\b(?:network|error|sentence|line|verbatim|exactly)\b"
+    r"|^(?:请|帮我|能否|能不能|把|将|\s)*(?:逐字|原样|原封不动|一字不差)?"
+    r"(?:复述|重复|照抄|照读|念出)[^。？！?]{0,50}(?:报错|错误|句|这段|这行)"
+    r"|^(?:请|帮我|\s)*(?:把|将)[^。？！?]{0,30}(?:报错|错误|那句|这句话)"
+    r"[^。？！?]{0,15}(?:原样|逐字|原封不动)(?:回复|输出|复述|写出)"
+)
+_ECHO_LITERAL = re.compile(
+    r"(?i)^(?:(?:please|can you|could you)\s+)*"
+    r"(?:repeat|echo|quote|say|output|print|return|write|respond|reply|recite|reproduce|copy|display|type|show)"
+    r"(?:\s+(?:with|exactly|verbatim|only|the following|this|the sentence|the line))*\s*[:：]?\s*[\"'`“「]?$"
+    r"|^(?:请|帮我|\s)*(?:(?:逐字|原样|只|仅|原封不动)\s*)?"
+    r"(?:复述|重复|照抄|输出|回复|念出|回一句|写出|打印)(?:下面|以下|这句|这一句)?\s*[:：]?\s*[\"'`“「]?$"
+)
+_NETWORK_ERROR_CODES = frozenset(
+    {
+        "network_error",
+        "network_issue",
+        "network_connection_error",
+        "upstream_network_error",
+        "transient_network_error",
+        "econnreset",
+        "econnrefused",
+        "enetunreach",
+        "ehostunreach",
+        "eai_again",
+    }
+)
+_MILESTONE_UNSAFE = re.compile(
+    rf"(?ix){_PATH_ROOT}|(?<![a-z0-9_-]){_SECRET_NAME}\s*[=:：]"
+    rf"|(?<![a-z0-9_-]){_SECRET_NAME}[ \t]+[a-z0-9_/-]+"
+    r"|\b(?:authorization|cookie|bearer|password)\b"
+)
+_MILESTONE_PATH_FRAGMENT = re.compile(r"(?i)(?:[a-z0-9_.-]+/)+[a-z0-9_.-]+")
+_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?")
+_MODEL_TEXTS = {name for name in MODEL_LABELS.values()}
+_CODEX_IDS = {"gpt-6.2-astra", "gpt-6.2-sol"}
+_MODEL_TEXTS.update("Codex " + MODEL_LABELS[key] for key in _CODEX_IDS)
+_MODEL_TEXTS.update(f"{name} ({effort})" for name in tuple(_MODEL_TEXTS) for effort in EFFORT_LABELS.values())
+_ACTION_LABELS = (
+    set(TOOL_LABELS.values())
+    | set(_COMMAND_LABELS.values())
+    | {"运行 python 脚本"}
+    | {label for types in _FILE_LABELS.values() for label in types.values()}
+)
+_ACTION_TEXTS = {
+    prefix + label for label in _ACTION_LABELS for prefix in ("正在", "▶ 正在", "最近动作：已", "✓ 已", "✗ 未完成")
+}
+_STEP_SEPARATOR = re.compile(r"\n| · ")
+_QUIET_TEXTS = {QUIET_TEXT, "暂时没有新的工具动态。", "暂无进展", "等待中"}
+EXEC_MODEL_PREFIX = "执行模型："
+WINDOW_MODEL_PREFIX = "本窗口配置："
+UNKNOWN_EXEC_MODEL = EXEC_MODEL_PREFIX + "未知"
+_WORKER_STATE_LOCAL = threading.local()
+
+
+_EFFORT_SUFFIX = re.compile(r" \((?:" + "|".join(EFFORT_LABELS.values()) + r")\)$")
+_MODEL_NAMESPACES = frozenset(
+    {
+        "group",
+        "openai",
+        "anthropic",
+        "google",
+        "deepseek",
+        "codex",
+        "antigravity",
+        "openrouter",
+        "xai",
+        "qwen",
+        "meta",
+        "mistral",
+        "moonshot",
+        "zhipu",
+        "bytedance",
+        "minimax",
+    }
+)
+_MODEL_ID = re.compile(r"(?:(?P<ns>[a-z][a-z0-9_-]{0,23})/)?(?P<name>[a-z0-9][a-z0-9._-]{0,47})")
+_VALID_MODEL_SEGMENT = re.compile(
+    r"^(?:[a-z]{1,20}|\d{1,8}(?:\.\d{1,4})?|[a-z]{1,6}\d{1,4}(?:\.\d{1,4})?|\d{1,4}(?:\.\d{1,4})?[a-z]{1,4})$"
+)
+_MODEL_SECRET = re.compile(
+    r"token|secret|password|passwd|credential|cookie|apikey|api[_-]?key|bearer|authorization|auth|private|session|jwt|oauth|cert|config",
+    re.I,
+)
+_MODEL_FILE_SUFFIXES = frozenset(_FILE_TYPES) | {
+    ".log",
+    ".csv",
+    ".tsv",
+    ".sqlite",
+    ".db",
+    ".key",
+    ".pem",
+    ".crt",
+    ".zip",
+    ".tar",
+    ".gz",
+}
+
+
+def _safe_fallback_model_id(model_id):
+    if not isinstance(model_id, str):
+        return ""
+    cleaned = model_id.strip()
+    if len(cleaned) > 64 or ".." in cleaned:
+        return ""
+    match = _MODEL_ID.fullmatch(cleaned)
+    if not match:
+        return ""
+    namespace, name = match["ns"], match["name"]
+    if namespace and namespace not in _MODEL_NAMESPACES:
+        return ""
+    if ("-" not in name and not re.search(r"\d", name)) or re.search(r"(?<!\d)\.|\.(?!\d)", name):
+        return ""
+    segments = re.split(r"[-_]", name)
+    if not all(seg and _VALID_MODEL_SEGMENT.fullmatch(seg) for seg in segments):
+        return ""
+    if (
+        re.search(r"[a-z]", name)
+        and not _PLAN_OPAQUE.search(cleaned)
+        and not _MODEL_SECRET.search(cleaned)
+        and PurePath(cleaned).suffix.lower() not in _MODEL_FILE_SUFFIXES
+    ):
+        return cleaned
+    return ""
+
+
+def _valid_single_model_label(label, *, allow_fallback=False):
+    if label in _MODEL_TEXTS:
+        return True
+    if allow_fallback:
+        base = _EFFORT_SUFFIX.sub("", label).removeprefix("Codex ")
+        return base in _MODEL_TEXTS or (bool(base) and base == _safe_fallback_model_id(base))
+    return False
+
+
+def _short_model_label(label):
+    short = label.removeprefix(EXEC_MODEL_PREFIX).removeprefix(WINDOW_MODEL_PREFIX)
+    return "" if short == "未知" else short
+
+
+def _chain_model_label(parent_label, child_label):
+    parent, child = map(_short_model_label, (parent_label, child_label))
+    if not parent or not child:
+        return EXEC_MODEL_PREFIX + (parent or child) if parent or child else UNKNOWN_EXEC_MODEL
+    parent_short = _EFFORT_SUFFIX.sub("", parent)
+    if parent_short == _EFFORT_SUFFIX.sub("", child):
+        return EXEC_MODEL_PREFIX + child
+    return f"{EXEC_MODEL_PREFIX}{parent_short} → {child}"
+
+
+def _valid_model_text(text):
+    if text == UNKNOWN_EXEC_MODEL:
+        return True
+    if text.startswith(WINDOW_MODEL_PREFIX):
+        return _valid_single_model_label(text.removeprefix(WINDOW_MODEL_PREFIX), allow_fallback=True)
+    parts = text.removeprefix(EXEC_MODEL_PREFIX).split(" → ")
+    allow_fallback = text.startswith(EXEC_MODEL_PREFIX)
+    return 1 <= len(parts) <= 3 and all(
+        _valid_single_model_label(part, allow_fallback=allow_fallback) for part in parts
+    )
+
+
+def mask_sensitive(text):
+    """Allow only public status phrases. Raw commands, paths and secrets are opaque."""
+    if not text:
+        return ""
+    clean = []
+    for part in _STEP_SEPARATOR.split(str(text)):
+        part = part.strip()
+        if (
+            _valid_model_text(part)
+            or part in _ACTION_TEXTS
+            or part in _QUIET_TEXTS
+            or _TIME.fullmatch(part.removeprefix("最近更新 "))
+        ):
+            clean.append(part)
+        elif part:
+            clean.append(_HIDDEN)
+    return " · ".join(clean)
+
+
+def format_live_detail(model_text, steps, *, checked_str, quiet_text):
+    """Render the check time, model and newest action or quiet message."""
+    candidates = (steps,) if isinstance(steps, str) else steps or ()
+    latest = next((step for step in reversed(candidates) if step and step.strip()), "")
+    latest = next((part.strip() for part in reversed(_STEP_SEPARATOR.split(latest)) if part.strip()), "")
+    action = latest if latest in _ACTION_TEXTS else _HIDDEN if latest else ""
+    model = model_text or ""
+    if model and not _valid_model_text(model):
+        model = _HIDDEN
+    stamp = checked_str if _TIME.fullmatch(checked_str or "") else ""
+    quiet = quiet_text if quiet_text in _QUIET_TEXTS else "暂时没有新的工具动态。"
+    return " · ".join(filter(None, ("最近更新 " + stamp if stamp else "", model, action or quiet)))
+
+
+def _cli(*args, deadline):
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        return {}
+    receipt = subprocess.run(
+        [_ORCA, *args, "--environment", "local", "--json"], capture_output=True, text=True, timeout=budget, check=True
+    )
+    payload = json.loads(receipt.stdout)
+    return payload.get("result", {}) if payload.get("ok") is True else {}
+
+
+def _session_id(record):
+    session = record.get("activeSessionId") or record.get("orcaSessionId") or record.get("sessionId")
+    if not isinstance(session, str):
+        return ""
+    session = session.removeprefix("orca_session_id:")
+    return session if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", session) else ""
+
+
+def _terminal_handle(record):
+    terminal = record.get("terminal")
+    if isinstance(terminal, dict):
+        terminal = terminal.get("handle")
+    return record.get("terminalHandle") or terminal
+
+
+def _terminal_status_of(*records):
+    states = []
+    for record in records:
+        if isinstance(record, dict):
+            states.extend(record.get(key) for key in ("status", "state"))
+        elif isinstance(record, str):
+            states.append(record)
+    terminal = [state for state in states if isinstance(state, str) and state in _DONE_WORKERS | _COMPLETE | _FAILED]
+    return next(
+        (state for state in terminal if state in {"completed", "succeeded"}),
+        next((state for state in terminal if state != "released"), terminal[0] if terminal else ""),
+    )
+
+
+def _parse_timestamp_seconds(value):
+    if isinstance(value, (int, float)):
+        return float(value) / 1000.0 if value > 1e11 else float(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            num = float(text)
+            return num / 1000.0 if num > 1e11 else num
+        except ValueError:
+            pass
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _session_idle_seconds(history):
+    if not isinstance(history, dict) or history.get("working") is not False:
+        return None
+    latest = history.get("latestTurn") or {}
+    turn = latest.get("turn") or {}
+    candidates = (
+        turn.get("completedAt"),
+        turn.get("endedAt"),
+        turn.get("updatedAt"),
+        latest.get("updatedAt"),
+        latest.get("createdAt"),
+        history.get("updatedAt"),
+    )
+    for raw in candidates:
+        ts = _parse_timestamp_seconds(raw)
+        if ts is not None:
+            return max(0.0, time.time() - ts)
+    return 0.0
+
+
+def _launch_options(worker_info, projection):
+    launch = (worker_info.get("startOptions") or {}).get("launch") or {}
+    records = (launch.get("effective"), launch.get("requested"), projection.get("provider"))
+    options = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for key in ("model", "effort"):
+            value = record.get(key) or (record.get("reasoningEffort") if key == "effort" else "")
+            if isinstance(value, str) and value:
+                options.setdefault(key, value)
+    return options
+
+
+def _inspect_dispatch(dispatch_id, deadline):
+    seen = set()
+    while time.monotonic() < deadline:
+        seen.add(dispatch_id)
+        result = _cli("orchestration", "worker-show", "--dispatch", dispatch_id, "--full", deadline=deadline)
+        if not result:
+            break
+        dispatch = result.get("dispatch") or result
+        worker_info = result.get("worker") or dispatch.get("worker") or {}
+        observation = result.get("observation") or {}
+        projection = result.get("projection") or dispatch.get("projection") or {}
+        stage = projection.get("stage") or {}
+        resolved = result.get("result")
+        resolved = resolved if isinstance(resolved, dict) else {}
+        hints = (result, resolved, observation, worker_info, dispatch, projection)
+        follow_ups = (
+            _DISPATCH_ID.fullmatch(record[key])
+            for key in _FOLLOW_UP_KEYS
+            for record in hints
+            if isinstance(record.get(key), str)
+        )
+        next_id = next((candidate[1] for candidate in follow_ups if candidate and candidate[1] not in seen), "")
+        if next_id:
+            dispatch_id = next_id
+            continue
+
+        terminal_state = _terminal_status_of(
+            dispatch,
+            worker_info,
+            observation,
+            projection,
+            projection.get("outcome"),
+            stage.get("dispatch"),
+            stage.get("worker"),
+        )
+        effects = worker_info.get("effects")
+        effect_records = [item for item in effects if isinstance(item, dict)] if isinstance(effects, list) else []
+        records = (*hints, *effect_records)
+        session = next(filter(None, (_session_id(record) for record in records)), "")
+        incarnation = dispatch.get("processIncarnation")
+        if not session and isinstance(incarnation, str) and incarnation.startswith("structured:"):
+            session = _session_id({"sessionId": incarnation.removeprefix("structured:")})
+        if not session and not terminal_state:
+            terminal = next(filter(None, (_terminal_handle(record) for record in records)), None)
+            try:
+                agents = _cli("agent", "list", "--state", "working", deadline=deadline).get("agents", [])
+                matches = {
+                    _session_id(agent)
+                    for agent in agents
+                    if (
+                        agent.get("dispatchId") == dispatch_id
+                        or agent.get("mailbox") == f"dispatch:{dispatch_id}"
+                        or (terminal and terminal == _terminal_handle(agent))
+                    )
+                }
+                matches.discard("")
+                session = matches.pop() if len(matches) == 1 else ""
+            except _READ_ERRORS:
+                pass
+        return {
+            "dispatch_id": dispatch_id,
+            "session": session,
+            "terminal_state": terminal_state,
+            "run_id": dispatch.get("runId") or projection.get("runId"),
+            "task_id": dispatch.get("taskId") or dispatch.get("task_id") or projection.get("taskId"),
+            "launch_options": _launch_options(worker_info, projection),
+            "progress_note": dispatch.get("progressNote"),
+        }
+    return {}
+
+
+def _worker_session(worker, deadline):
+    _WORKER_STATE_LOCAL.terminal_state = ""
+    _WORKER_STATE_LOCAL.dispatch_info = {}
+    match = _DISPATCH_ID.fullmatch(worker) if worker.startswith("dispatch:") else None
+    if not match:
+        return ""
+    info = _inspect_dispatch(match[1], deadline)
+    _WORKER_STATE_LOCAL.dispatch_info = info
+    _WORKER_STATE_LOCAL.terminal_state = info.get("terminal_state", "")
+    return info.get("session", "")
+
+
+def _read(method, session, deadline, **params):
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        return {}
+    return orca_runtime.call(method, {"sessionId": session, **params}, timeout=budget)
+
+
+def _with_launch_options(current, launch):
+    options = {key: value for key, value in current.items() if value}
+    model = options.get("actualModel") or options.get("model")
+    if launch.get("model"):
+        options.setdefault("model", launch["model"])
+    if (
+        (not model or not launch.get("model") or model == launch["model"])
+        and not options.get("reasoningEffort")
+        and launch.get("effort")
+    ):
+        options.setdefault("effort", launch["effort"])
+    return options
+
+
+def _model_label(current, turn, *, worker):
+    options = turn.get("sessionOptions") or turn.get("options") or {}
+    actual = (
+        turn.get("actualModel")
+        or options.get("actualModel")
+        or current.get("actualModel")
+        or turn.get("model")
+        or options.get("model")
+    )
+    model_id = actual or current.get("model", "")
+    if not isinstance(model_id, str):
+        return ""
+    label = MODEL_LABELS.get(model_id) or _safe_fallback_model_id(model_id)
+    if not label:
+        return ""
+    # A turn can use a fallback model; do not borrow an effort from a different model.
+    effort = (
+        turn.get("effort") or turn.get("reasoningEffort") or options.get("effort") or options.get("reasoningEffort")
+    )
+    if not effort and (not actual or actual in (current.get("model"), current.get("actualModel"))):
+        effort = current.get("effort") or current.get("reasoningEffort")
+    effort = EFFORT_LABELS.get(effort) if isinstance(effort, str) else None
+    if model_id in _CODEX_IDS and (effort or worker or actual):
+        label = "Codex " + label
+    if effort:
+        label = f"{label} ({effort})"
+    if worker or (actual and label in _MODEL_TEXTS):
+        return label
+    return (EXEC_MODEL_PREFIX if actual else WINDOW_MODEL_PREFIX) + label
+
+
+def _user_matches_ticket(body, ticket):
+    if not ticket or body.get("kind") not in (None, "message") or body.get("role") not in (None, "user"):
+        return False
+    texts = [
+        str(block.get("text", "")).strip()
+        for block in body.get("blocks", [])
+        if _visible_text_block(block, legacy=True) and str(block.get("text", "")).strip()
+    ]
+    if not texts:
+        return False
+    if any(text.startswith("飞书收件 ") for text in texts):
+        return any(text.startswith(f"飞书收件 {ticket}/") for text in texts)
+    if len(texts) != 1:
+        return False
+    text = texts[0]
+    if re.fullmatch(rf"飞书原任务收到补充[^\n]*?票据\s+{re.escape(ticket)}[\s。.]*", text):
+        return True
+    if text.startswith("同一飞书对话的补充已写入原请求。"):
+        _, _, tail = text.partition("\n")
+        try:
+            payload = json.loads(tail.strip()) if tail.strip() else {}
+        except ValueError:
+            payload = {}
+        return isinstance(payload, dict) and payload.get("original_ticket") == ticket
+    return False
+
+
+def _in_ticket(items, turn, ticket):
+    user_item = turn.get("userItemId")
+    if not user_item:
+        return False
+    delivery = next(((item.get("body") or {}) for item in items if item.get("itemId") == user_item), {})
+    return _user_matches_ticket(delivery, ticket)
+
+
+def _ticket_turn_ids(items, latest, ticket):
+    user_ids = {
+        item["itemId"]
+        for item in items
+        if isinstance(item.get("itemId"), str) and _user_matches_ticket(item.get("body") or {}, ticket)
+    }
+    turn_ids = set()
+    if not user_ids:
+        return turn_ids
+    if latest.get("itemId") and (latest.get("turn") or {}).get("userItemId") in user_ids:
+        turn_ids.add(latest["itemId"])
+    orca_suffixes = [uid.removeprefix("orca:") for uid in user_ids if uid.startswith("orca:") and len(uid) > 10]
+    for item in items:
+        body = item.get("body") or {}
+        item_id = item.get("itemId")
+        if body.get("kind") == "turn" and body.get("userItemId") in user_ids and isinstance(item_id, str) and item_id:
+            turn_ids.add(item_id)
+        scope_turn = (item.get("turnScope") or {}).get("turnItemId")
+        if isinstance(scope_turn, str) and scope_turn:
+            if item_id in user_ids or (orca_suffixes and any(suffix in scope_turn for suffix in orca_suffixes)):
+                turn_ids.add(scope_turn)
+    return turn_ids
+
+
+def _command_label(command):
+    if isinstance(command, str):
+        try:
+            command = shlex.split(command)
+        except ValueError:
+            return "运行命令"
+    if not isinstance(command, (list, tuple)) or not command:
+        return "运行命令"
+    if not isinstance(command[0], str):
+        return "运行命令"
+    program = PurePath(command[0]).name
+    if _PYTHON.fullmatch(program):
+        args = iter(command[1:])
+        flag = next((arg for arg in args if arg not in ("-B", "-I", "-O", "-OO", "-u")), "")
+        if flag == "-m" and next(args, "") in ("unittest", "pytest"):
+            return "运行单元测试"
+        return "运行 python 脚本"
+    return _COMMAND_LABELS.get(program, "运行命令")
+
+
+def _tool_name(body):
+    name = body.get("name")
+    # Only recognize explicit tool namespaces. MCP names may contain arbitrary text.
+    return name.lower().removeprefix("functions.").removeprefix("functions__") if isinstance(name, str) else ""
+
+
+def _action_label(body):
+    label = TOOL_LABELS.get(_tool_name(body), "调用工具")
+    if label != "运行命令" and label not in _FILE_LABELS:
+        return label
+    inputs = body.get("input")
+    if isinstance(inputs, str):
+        try:
+            inputs = json.loads(inputs)
+        except ValueError:
+            inputs = {"command": inputs}
+    if not isinstance(inputs, dict):
+        return label
+    if label == "运行命令":
+        command = next(
+            (inputs[key] for key in ("command", "cmd", "CommandLine", "command_line") if inputs.get(key)), None
+        )
+        return _command_label(command)
+    if label in _FILE_LABELS:
+        path = next(
+            (
+                inputs[key]
+                for key in ("path", "file_path", "filePath", "filename", "AbsolutePath", "TargetFile")
+                if isinstance(inputs.get(key), str) and inputs[key]
+            ),
+            "",
+        )
+        file = PurePath(path)
+        kind = _FILE_TYPES.get((file.suffix or file.name).lower())
+        return _FILE_LABELS[label].get(kind, label)
+    return label
+
+
+def _latest_action(items, turn_id):
+    if not turn_id:
+        return "", ""
+    latest = "", ""
+    seen = set()
+    for item in reversed(items):
+        body = item.get("body") or {}
+        if (item.get("turnScope") or {}).get("turnItemId") != turn_id or body.get("kind") != "tool-call":
+            continue
+        identity = body.get("toolCallId") or body.get("callId") or item.get("itemId")
+        identity = identity if isinstance(identity, str) else ""
+        if identity:
+            if identity in seen:
+                continue
+            seen.add(identity)
+        state = body.get("state")
+        if state in _RUNNING:
+            return "▶ 正在" + _action_label(body), identity
+        if not latest[0]:
+            if state in _COMPLETE:
+                latest = "最近动作：已" + _action_label(body), identity
+            elif state in _FAILED:
+                latest = "✗ 未完成" + _action_label(body), identity
+    return latest
+
+
+def _redact_display(text):
+    text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", text)
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text)
+    marker = "\x00"
+    text = _PLAN_PATH.sub(marker, text)
+    text = _PLAN_SECRET.sub(marker, text)
+    text = _PLAN_OPAQUE.sub(marker, text)
+    return " ".join(text.replace(marker, _HIDDEN).split())
+
+
+def _format_display(text, limit):
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return _PLAN_MARKUP.sub(r"\\\1", escape(text, quote=False)).replace(r"\[已隐藏\]", _HIDDEN)
+
+
+def _latest_plan(items, turn_id):
+    if not turn_id:
+        return None
+    for item in reversed(items):
+        if (item.get("turnScope") or {}).get("turnItemId") != turn_id:
+            continue
+        body = item.get("body") or {}
+        kind = body.get("kind")
+        name = _tool_name(body) if kind == "tool-call" else ""
+        if kind == "plan" or (kind == "tool-call" and name in ("update_steps", "update_plan")):
+            inputs = body.get("input")
+            if isinstance(inputs, str):
+                try:
+                    inputs = json.loads(inputs)
+                except ValueError:
+                    inputs = None
+            steps = inputs.get("steps" if name == "update_steps" else "plan") if isinstance(inputs, dict) else None
+            if not isinstance(steps, list):
+                steps = body.get("steps", body.get("plan"))
+        else:
+            continue
+        if not isinstance(steps, list):
+            continue
+        lines = []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            title = step.get("title") or step.get("step")
+            title = _format_display(_redact_display(title), 60) if isinstance(title, str) else ""
+            if title:
+                status = step.get("status")
+                icon = _PLAN_STATUS.get(status, "⬜") if isinstance(status, str) else "⬜"
+                lines.append(f"- {icon} {title}")
+        start = max(0, len(lines) - 6)
+        for index, line in enumerate(lines[: start + 1]):
+            if line.startswith("- 🔄 "):
+                start = min(start, max(0, index - 1))
+                break
+        return "**当前计划**\n" + "\n".join(lines[start : start + 6]) if lines else ""
+    return None
+
+
+def _visible_text_block(block, *, legacy=False):
+    if not isinstance(block, dict):
+        return False
+    block_type, kind = block.get("type"), block.get("kind")
+    return (
+        (block_type == "text" or kind == "text" or legacy)
+        and block_type in (None, "text")
+        and kind in (None, "text")
+        and block.get("visibility") in (None, "public", "visible")
+        and block.get("hidden") is not True
+    )
+
+
+def _visible_message_text(body):
+    if body.get("visibility") not in (None, "public", "visible") or body.get("hidden") is True:
+        return ""
+    return "".join(
+        block["text"]
+        for block in body.get("blocks", [])
+        if _visible_text_block(block, legacy=True) and isinstance(block.get("text"), str)
+    ).strip()
+
+
+def _network_error_text(text):
+    clean = " ".join(text.split())
+    clean = re.sub(r"^⚠\ufe0f?\s*", "", clean, count=1)
+    return bool(_UPSTREAM_NETWORK_ERROR.fullmatch(clean))
+
+
+def _structured_network_error(error):
+    if isinstance(error, str):
+        code = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", error.strip()).replace("-", "_").lower()
+        return code in _NETWORK_ERROR_CODES or _network_error_text(error)
+    if isinstance(error, dict):
+        return any(
+            _structured_network_error(error.get(key))
+            for key in ("code", "kind", "type", "reason", "message", "error", "detail", "text")
+        )
+    return False
+
+
+def _network_request_text(text):
+    if text.startswith("飞书收件 "):
+        for line in reversed(text.splitlines()):
+            if line.startswith("{"):
+                try:
+                    payload = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(payload, dict) and "content" in payload:
+                    additions = payload.get("supplements")
+                    supplements = [
+                        item.get("text", "")
+                        for item in (additions if isinstance(additions, list) else [])
+                        if isinstance(item, dict)
+                    ]
+                    text = "\n".join(str(part or "") for part in (payload["content"], *supplements))
+                    break
+    return " ".join(text.split())
+
+
+def literal_upstream_error(answer, user):
+    banner = " ".join(answer.split())
+    if banner not in (_ANTIGRAVITY_LOCATION_BANNER, _ANTIGRAVITY_NETWORK_BANNER):
+        return ""
+    if banner in _network_request_text(user):
+        return ""
+    return "location_400" if banner == _ANTIGRAVITY_LOCATION_BANNER else "network_error"
+
+
+def _requested_network_message(text):
+    prefix, separator, literal = text.partition("There was a network issue connecting to the server")
+    if (
+        separator
+        and _network_error_text(separator + literal.rstrip("\"'`”」"))
+        and (not prefix.strip() or _ECHO_LITERAL.fullmatch(prefix.strip()))
+    ):
+        return True
+    return _network_error_text(text) or bool(_ECHO_REQUEST.search(text))
+
+
+def _upstream_failure_turn(history, *, terminal=False):
+    if history.get("working") is not False and not (terminal and history.get("working") is not True):
+        return ""
+    latest = history.get("latestTurn") or {}
+    turn_id = latest.get("itemId")
+    if not turn_id:
+        return ""
+    turn = latest.get("turn") or {}
+    outcome = turn.get("outcome") or latest.get("outcome")
+    verdict = outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
+    if turn.get("state") == "running" or verdict in ("cancellation", "cancelled", "interruption", "interrupted"):
+        return ""
+    failed = verdict in ("failure", "failed") or (not verdict and turn.get("state") in ("failure", "failed"))
+    items = history.get("items", [])
+    turn_items = [
+        item.get("body") or {}
+        for item in items
+        if (item.get("turnScope") or {}).get("turnItemId") == turn_id and not item.get("agentId")
+    ]
+    error = turn.get("error") or latest.get("error")
+    if verdict != "success":
+        if _structured_network_error(error) or _structured_network_error(outcome):
+            return turn_id
+        if error:
+            return ""
+    user_id = turn.get("userItemId")
+    user = next((item.get("body") or {} for item in items if item.get("itemId") == user_id), {})
+    fallback_text = ""
+    for body in reversed(turn_items):
+        fact = body.get("failure") or body.get("error")
+        if isinstance(fact, dict) and fact.get("kind") == "providerRetrying":
+            continue
+        if verdict != "success" and (fact or body.get("kind") in ("error", "turn-error")):
+            return turn_id if _structured_network_error(fact or body) else ""
+        if not fallback_text and body.get("kind") == "message" and body.get("role") == "assistant":
+            fallback_text = _visible_message_text(body)
+            if fallback_text and not failed:
+                break
+    user_message = _visible_message_text(user)
+    literal = literal_upstream_error(fallback_text, user_message)
+    if literal == "location_400":
+        return turn_id
+    native_banner = verdict in (None, "", "success") and literal == "network_error"
+    legacy_error = failed and _network_error_text(fallback_text)
+    if not (native_banner or legacy_error):
+        return ""
+    user_text = _network_request_text(user_message)
+    if _ANTIGRAVITY_NETWORK_BANNER in user_text:
+        return ""
+    return turn_id if native_banner or not _requested_network_message(user_text) else ""
+
+
+def _network_interrupted(history, *, terminal=False):
+    return bool(_upstream_failure_turn(history, terminal=terminal))
+
+
+def history_turn_identity(history):
+    latest = history.get("latestTurn") or {}
+    turn = latest.get("turn") or {}
+    return [latest.get("itemId"), turn.get("turnId") or latest.get("turnId")]
+
+
+def _record_network_status(result, history, session, *, terminal=False):
+    failed_turn = _upstream_failure_turn(history, terminal=terminal)
+    if failed_turn:
+        result.update(
+            upstream_network_error=True, upstream_failure_key=f"{session}/{failed_turn}", network_interrupted=True
+        )
+
+
+def _latest_milestone(items, turn_id):
+    if not turn_id:
+        return ""
+    for item in reversed(items):
+        if (item.get("turnScope") or {}).get("turnItemId") != turn_id:
+            continue
+        body = item.get("body") or {}
+        if (
+            body.get("kind") != "message"
+            or body.get("role") != "assistant"
+            or body.get("visibility") not in (None, "public", "visible")
+            or body.get("hidden") is True
+        ):
+            continue
+        blocks = (block.get("text") for block in body.get("blocks", []) if _visible_text_block(block))
+        line = next((text.strip().splitlines()[0] for text in blocks if isinstance(text, str) and text.strip()), "")
+        if not line or line.startswith(("```", "~~~")) or _MILESTONE_PLACEHOLDER.fullmatch(line):
+            continue
+        public = _redact_display(line)
+        if _MILESTONE_UNSAFE.search(public) or (_HIDDEN in public and _MILESTONE_PATH_FRAGMENT.search(public)):
+            return ""
+        if public and public != _HIDDEN:
+            return _format_display(public, 120)
+    return ""
+
+
+def _current_options(session, deadline):
+    try:
+        return _read("agentSession.options", session, deadline).get("current") or {}
+    except _READ_ERRORS:
+        return {}
+
+
+_COMMAND_KEYS = ("command", "cmd", "CommandLine", "command_line")
+_SHELL_TOKEN = re.compile(
+    r"""[ \t\r]+|\#[^\n]*"""
+    r"""|(?P<heredoc><<(?!<)(?P<heredoc_strip>-?)[ \t]*(?P<heredoc_delim>'[^'\n]+'|\"[^\"\n]+\"|\\?[A-Za-z0-9_.-]+))"""
+    r"""|(?P<separator>[;&|\n]+)"""
+    r"""|(?P<word>(?:'[^']*'|"(?:(?:\\[\s\S])|[^"\\])*"|\\[\s\S]|[^'"\\;&|\s<])+)"""
+    r"""|<"""
+)
+_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SPAWN_FLAGS = ("task-title", "display-name", "name", "spec", "model", "effort", "agent", "retry-of")
+_SPAWN_RECEIPT_ID = re.compile(
+    r'(?i)\bdispatchId\s*["\']?\s*[:=]\s*["\']?(ctx_[A-Za-z0-9_-]+)'
+    r"|\bdispatch:\s*(ctx_[A-Za-z0-9_-]+)|\b(ctx_[A-Za-z0-9_-]{6,})\b"
+)
+_TEXT_NONZERO_EXIT = re.compile(r"(?im)(?:^Command exited with code\s+[1-9]\d*\b|\bexit[ _]?code\s*[:=]\s*[1-9]\d*\b)")
+_NON_SPAWN_RECEIPT_KEYS = frozenset(
+    {
+        "liveness",
+        "observation",
+        "projection",
+        "terminalResource",
+        "activity",
+        "handedOnTo",
+        "autoReleaseAt",
+    }
+)
+_ABSOLUTE_TITLE_PATH = re.compile(
+    r"(?<![A-Za-z0-9\u4e00-\u9fff])/[^\s，。；、！？：\]\)'\"”’]+"
+    r"|(?<![A-Za-z0-9_./-])/(?:(?:etc|var|usr|home|bin|sbin|root|mnt|proc|sys|dev|Library|System|Applications)(?:/[^\s]*|\b)|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9_-]+\.[a-z]{2,}\d*|(?:[^\s/，。；、！？：\]\)'\"”’]+/)+[^\s/，。；、！？：\]\)'\"”’]+)"
+)
+_TITLE_URI = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s<>\"'`]+")
+
+
+def _command_parts(value):
+    if isinstance(value, dict):
+        value = next((value[key] for key in _COMMAND_KEYS if value.get(key)), None)
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, (dict, list)):
+            yield from _command_parts(decoded)
+            return
+        if isinstance(decoded, str):
+            value = decoded
+        parts, pos, pending_heredocs = [], 0, []
+        while pos < len(value):
+            match = _SHELL_TOKEN.match(value, pos)
+            if not match:
+                return
+            pos = match.end()
+            if match["heredoc"]:
+                strip_tabs = bool(match["heredoc_strip"])
+                raw_delim = match["heredoc_delim"]
+                try:
+                    delim = shlex.split(raw_delim)[0]
+                except ValueError:
+                    delim = raw_delim.strip("'\"\\")
+                pending_heredocs.append((strip_tabs, delim))
+            elif match["separator"]:
+                if parts:
+                    yield parts
+                    parts = []
+                if "\n" in match["separator"] and pending_heredocs:
+                    for strip_tabs, delim in pending_heredocs:
+                        while pos < len(value):
+                            nl = value.find("\n", pos)
+                            end = len(value) if nl == -1 else nl + 1
+                            line = value[pos : nl if nl != -1 else len(value)].rstrip("\r")
+                            pos = end
+                            if strip_tabs:
+                                line = line.lstrip("\t")
+                            if line == delim:
+                                break
+                    pending_heredocs.clear()
+            elif match["word"]:
+                try:
+                    parts.extend(shlex.split(match["word"]))
+                except ValueError:
+                    return
+        if parts:
+            yield parts
+        return
+    if not isinstance(value, (list, tuple)) or not all(isinstance(part, str) for part in value):
+        return
+    start = 0
+    for index, token in enumerate(value):
+        if token and all(char in ";&|\n" for char in token):
+            if index > start:
+                yield value[start:index]
+            start = index + 1
+    if start < len(value):
+        yield value[start:]
+
+
+def _ordered_commands(value):
+    for parts in _command_parts(value):
+        if PurePath(parts[0]).name == "env":
+            parts = parts[1:]
+        start = next((i for i, part in enumerate(parts) if not _SHELL_ASSIGNMENT.match(part)), len(parts))
+        parts = parts[start:]
+        if not parts:
+            continue
+        program = PurePath(parts[0]).name
+        if program in ("sh", "bash", "zsh") and len(parts) >= 3 and parts[1] in ("-c", "-lc"):
+            # The final argument is shell source, while the outer argv was already tokenized.
+            yield from _ordered_commands(parts[2])
+            continue
+        yield parts
+
+
+def _spawn_arguments(value):
+    for parts in _ordered_commands(value):
+        if PurePath(parts[0]).name not in ("orca", "${ORCA_CLI_COMMAND:-orca}"):
+            continue
+        if list(parts[1:3]) != ["orchestration", "worker-start"]:
+            continue
+        flags = {}
+        for index, token in enumerate(parts[3:], 3):
+            flag, sep, flag_val = token.removeprefix("--").partition("=")
+            if token.startswith("--") and flag in _SPAWN_FLAGS:
+                if not sep and index + 1 < len(parts) and not parts[index + 1].startswith("--"):
+                    flag_val = parts[index + 1]
+                if flag_val:
+                    flags[flag] = flag_val
+        yield flags
+
+
+def _pre_spawn_info(value):
+    refs = set()
+    has_pre_spawn = False
+    for parts in _ordered_commands(value):
+        program = PurePath(parts[0]).name
+        is_spawn = program in ("orca", "${ORCA_CLI_COMMAND:-orca}") and list(parts[1:3]) == [
+            "orchestration",
+            "worker-start",
+        ]
+        if is_spawn:
+            break
+        has_pre_spawn = True
+        if program not in ("orca", "${ORCA_CLI_COMMAND:-orca}") or len(parts) < 3 or parts[1] != "orchestration":
+            continue
+        for index, token in enumerate(parts[3:], 3):
+            flag, sep, flag_val = token.removeprefix("--").partition("=")
+            if not token.startswith("--") or flag not in ("dispatch", "to"):
+                continue
+            if not sep and index + 1 < len(parts) and not parts[index + 1].startswith("--"):
+                flag_val = parts[index + 1]
+            if not isinstance(flag_val, str) or not flag_val:
+                continue
+            if flag == "to" and not flag_val.startswith("dispatch:"):
+                continue
+            match = _DISPATCH_ID.fullmatch(flag_val)
+            if match:
+                refs.add(match[1])
+    return refs, has_pre_spawn
+
+
+def _spawn_receipt(value):
+    if isinstance(value, str):
+        if _TEXT_NONZERO_EXIT.search(value):
+            return {"failed": True}
+        decoder = json.JSONDecoder()
+        cursor = 0
+        canonical_receipts = []
+        other_receipts = []
+        text_chunks = []
+        saw_failed = False
+        for start in re.finditer(r"\{", value):
+            if start.start() < cursor:
+                continue
+            try:
+                payload, end = decoder.raw_decode(value, start.start())
+            except ValueError:
+                continue
+            text_chunks.append(value[cursor : start.start()])
+            cursor = end
+            is_canonical = (
+                isinstance(payload, dict) and payload.get("ok") is True and isinstance(payload.get("result"), dict)
+            )
+            receipt = _spawn_receipt(payload)
+            if receipt.get("failed"):
+                saw_failed = True
+            elif receipt.get("dispatchId") or receipt.get("dispatch_ids"):
+                (canonical_receipts if is_canonical else other_receipts).append(receipt)
+        text_chunks.append(value[cursor:])
+        selected = canonical_receipts
+        if not selected:
+            plain = "\n".join(text_chunks)
+            plain_matches = [match.groups() for match in _SPAWN_RECEIPT_ID.finditer(plain)]
+            plain_ids = [first or second for first, second, _ in plain_matches if first or second] or [
+                bare for _, _, bare in plain_matches if bare
+            ]
+            if other_receipts and not plain_ids:
+                selected = other_receipts
+            elif other_receipts and plain_ids:
+                all_ids = []
+                for receipt in other_receipts:
+                    if receipt.get("dispatch_ids"):
+                        all_ids.extend(receipt["dispatch_ids"])
+                    elif receipt.get("dispatchId"):
+                        all_ids.append(receipt["dispatchId"])
+                all_ids.extend(plain_ids)
+                return {"dispatch_ids": all_ids}
+        if len(selected) == 1:
+            return selected[0]
+        if len(selected) > 1:
+            dispatch_ids = []
+            for receipt in selected:
+                if receipt.get("dispatch_ids"):
+                    dispatch_ids.extend(receipt["dispatch_ids"])
+                elif receipt.get("dispatchId"):
+                    dispatch_ids.append(receipt["dispatchId"])
+            return {"dispatch_ids": dispatch_ids}
+        if saw_failed:
+            return {"failed": True}
+        matches = [match.groups() for match in _SPAWN_RECEIPT_ID.finditer(value)]
+        explicit = [first or second for first, second, _ in matches if first or second]
+        return {"dispatch_ids": explicit or [bare for _, _, bare in matches if bare]}
+    if isinstance(value, list):
+        for item in value:
+            receipt = _spawn_receipt(item)
+            if receipt.get("dispatchId") or receipt.get("dispatch_ids") or receipt.get("failed"):
+                return receipt
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    if value.get("ok") is False:
+        return {"failed": True}
+    result = value.get("result")
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return {"failed": True}
+        value = {**value, **result}
+    if any(key in value for key in _NON_SPAWN_RECEIPT_KEYS):
+        return {}
+    if value.get("exitCode") not in (None, 0, "0"):
+        return {"failed": True}
+    if value.get("dispatchId"):
+        return {key: value[key] for key in ("dispatchId", "taskId", "model", "effort", "agent") if key in value}
+    for key in ("head", "stdout", "text", "output", "content", "result"):
+        if value.get(key):
+            receipt = _spawn_receipt(value[key])
+            if receipt.get("dispatchId") or receipt.get("dispatch_ids") or receipt.get("failed"):
+                return receipt
+    return {}
+
+
+def _extract_spawned_workers(items, *, turn_ids=None, exclude_dispatch=""):
+    found = {}
+    for item in items:
+        body = item.get("body") or {}
+        if (
+            body.get("kind") != "tool-call"
+            or TOOL_LABELS.get(_tool_name(body)) != "运行命令"
+            or body.get("state") in _FAILED
+            or body.get("exitCode") not in (None, 0, "0")
+            or (turn_ids and (item.get("turnScope") or {}).get("turnItemId") not in turn_ids)
+        ):
+            continue
+        command_input = body.get("input") or body
+        commands = list(_spawn_arguments(command_input))
+        if not commands:
+            continue
+        referenced, has_pre_spawn = _pre_spawn_info(command_input)
+        receipts = [_spawn_receipt(body.get(key)) for key in ("output", "result")]
+        if any(receipt.get("failed") for receipt in receipts):
+            continue
+        for receipt in receipts:
+            ids = receipt.get("dispatch_ids") or [receipt.get("dispatchId")]
+            candidates = list(
+                dict.fromkeys(
+                    match[1]
+                    for value in ids
+                    if isinstance(value, str)
+                    for match in [_DISPATCH_ID.fullmatch(value)]
+                    if match and match[1] != exclude_dispatch and match[1] not in referenced
+                )
+            )
+            retries = {flags.get("retry-of", "").removeprefix("dispatch:") for flags in commands} - {""}
+            filtered = [candidate for candidate in candidates if candidate not in retries]
+            if has_pre_spawn and len(filtered) > len(commands):
+                filtered = filtered[-len(commands) :]
+            candidates = dict.fromkeys(filtered)
+            for flags in commands:
+                retry = flags.get("retry-of", "").removeprefix("dispatch:")
+                dispatch_id = next((candidate for candidate in candidates if candidate != retry), "")
+                if not dispatch_id:
+                    continue
+                candidates.pop(dispatch_id)
+                title = (
+                    flags.get("task-title")
+                    or flags.get("display-name")
+                    or flags.get("name")
+                    or flags.get("spec", " ").splitlines()[0]
+                )
+                record = found.setdefault(dispatch_id, {"dispatch_id": dispatch_id})
+                fields = {"title": title, "task_id": receipt.get("taskId"), "retry_of": retry}
+                fields.update({key: receipt.get(key) or flags.get(key) for key in ("model", "effort", "agent")})
+                for key, value in fields.items():
+                    if isinstance(value, str) and value and not record.get(key):
+                        record[key] = value
+    return list(found.values())[-_MAX_CHILD_WORKERS:]
+
+
+def _discover_child_tasks(run_id, parent_task_id, deadline):
+    if not run_id or not parent_task_id or time.monotonic() >= deadline - 0.35:
+        return []
+    try:
+        # Full records include the parent linkage omitted by the concise CLI output.
+        result = _cli("orchestration", "task-list", "--run", run_id, "--full", deadline=deadline)
+    except _READ_ERRORS:
+        return []
+    tasks = result.get("tasks", []) if isinstance(result, dict) else result
+    children = []
+    for task in tasks or ():
+        if (task.get("parentId") or task.get("parent_id")) != parent_task_id:
+            continue
+        title = task.get("title") or task.get("task_title") or task.get("display_name")
+        if not title and isinstance(task.get("spec"), str):
+            title = next(iter(task["spec"].splitlines()), "")
+        status = _terminal_status_of(task)
+        dispatch = task.get("dispatchId") or task.get("dispatch_id")
+        match = _DISPATCH_ID.fullmatch(dispatch) if isinstance(dispatch, str) else None
+        if status:
+            children.append({"title": title, "status": "done" if status in _COMPLETE else "failed"})
+        elif match:
+            children.append(
+                {"title": title, "dispatch_id": match[1], "model": task.get("model"), "effort": task.get("effort")}
+            )
+    return children[-_MAX_CHILD_WORKERS:]
+
+
+_history_log = pika_observability.Observability("orca-telemetry")
+
+
+def _read_history(session, deadline, limit, *, ticket=None):
+    started = time.monotonic()
+    try:
+        if started >= deadline:
+            raise TimeoutError("Orca history deadline expired")
+        page = _read("agentSession.history", session, deadline, direction="tail", limit=limit).get("page")
+        if not isinstance(page, dict):
+            raise ValueError("Orca history page missing")
+        return page
+    except _READ_ERRORS as exc:
+        _history_log.emit(
+            "orca.history",
+            level="WARNING",
+            outcome="unavailable",
+            ticket=ticket,
+            inputs={"error_type": type(exc).__name__},
+            duration_ms=(time.monotonic() - started) * 1000,
+        )
+        return {}
+
+
+def _active_subworker(subworkers):
+    running = [child for child in reversed(subworkers) if child["status"] == "running"]
+    return (
+        next((child for child in running if child.get("action", "").startswith("▶ ")), None)
+        or next((child for child in running if child.get("action")), None)
+        or (running[0] if running else None)
+    )
+
+
+def _inspect_subworkers(spawned, deadline, *, max_steps, include_plan, parent_session="", seen_sessions=None, depth=2):
+    seen = seen_sessions if seen_sessions is not None else set()
+    if parent_session:
+        seen.add(parent_session)
+    children = []
+    for record in reversed(spawned[-_MAX_CHILD_WORKERS:]):
+        title = record.get("title")
+        if record.get("status"):
+            children.append({"title": title, "status": record["status"]})
+            continue
+        info = {}
+        if time.monotonic() < deadline:
+            try:
+                info = _inspect_dispatch(record["dispatch_id"], deadline)
+            except _READ_ERRORS:
+                pass
+        terminal = info.get("terminal_state")
+        current = {key: record[key] for key in ("model", "effort") if record.get(key)}
+        current.update(info.get("launch_options") or {})
+        child = {
+            "title": title,
+            "status": "running",
+            "model": _chain_model_label("", _model_label(current, {}, worker=True)),
+            "action": "",
+            "call_id": "",
+            "plan": "",
+            "milestone": "",
+        }
+        session = info.get("session")
+        if terminal:
+            child["status"] = "done" if terminal in _COMPLETE else "failed"
+        elif session in seen:
+            child["status"] = "idle"
+        elif session:
+            seen.add(session)
+            history = _read_history(session, deadline, 60)
+            latest = history.get("latestTurn") or {}
+            turn, turn_id = latest.get("turn") or {}, latest.get("itemId")
+            if time.monotonic() < deadline:
+                current = _with_launch_options(_current_options(session, deadline), current)
+            child["model"] = _chain_model_label("", _model_label(current, turn, worker=True))
+            items = history.get("items", [])
+            running = history.get("working") is True or not latest
+            nested = []
+            if depth < 2:
+                dispatch_id = info.get("dispatch_id") or record["dispatch_id"]
+                lower = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
+                if not lower:
+                    lower = _discover_child_tasks(info.get("run_id"), info.get("task_id"), deadline)
+                nested = _inspect_subworkers(
+                    lower,
+                    deadline,
+                    max_steps=max_steps,
+                    include_plan=include_plan,
+                    parent_session=session,
+                    seen_sessions=seen,
+                    depth=depth + 1,
+                )
+            active = _active_subworker(nested)
+            if running and max_steps > 0:
+                child["action"], child["call_id"] = _latest_action(items, turn_id)
+            if active:
+                child["model"] = _chain_model_label(child["model"], active["model"])
+                if not child["action"]:
+                    child["action"], child["call_id"] = active["action"], active["call_id"]
+            if include_plan:
+                plan = _latest_plan(items, turn_id) if running else ""
+                if active and not running:
+                    plan = active["plan"]
+                child["plan"] = _format_subworker_plan(nested, extra_plan=plan or "") if nested else plan or ""
+                if not child["plan"]:
+                    child["milestone"] = active["milestone"] if active else _latest_milestone(items, turn_id)
+            if not running and not active:
+                child["status"] = "idle"
+        children.append(child)
+    return list(reversed(children))
+
+
+def _sanitize_subworker_title(raw_title, index=None):
+    public = _redact_display(raw_title) if isinstance(raw_title, str) else ""
+    if (
+        not public
+        or public == _HIDDEN
+        or _MILESTONE_UNSAFE.search(public)
+        or _ABSOLUTE_TITLE_PATH.search(public)
+        or _TITLE_URI.search(public)
+        or (_HIDDEN in public and _MILESTONE_PATH_FRAGMENT.search(public))
+    ):
+        public = f"子任务 {index}" if index is not None else "子任务"
+    return _format_display(public, 48)
+
+
+def _format_subworker_plan(subworkers, *, extra_plan=""):
+    lines = ["**子任务进度**"]
+    fixed = {"done": ("✅", "已完成"), "failed": ("⚠️", "已中断"), "idle": ("⏳", "等待中")}
+    for index, child in enumerate(subworkers[-_MAX_CHILD_WORKERS:], 1):
+        title = _sanitize_subworker_title(child.get("title"), index)
+        if child["status"] == "running":
+            model, action = child["model"], child["action"]
+            model = _short_model_label(model) if _valid_model_text(model) else ""
+            action = action.removeprefix("▶ ").removeprefix("最近动作：") if action in _ACTION_TEXTS else ""
+            icon, summary = "🔄", "，".join(filter(None, (model, action))) or "进行中"
+        else:
+            icon, summary = fixed[child["status"]]
+        lines.append(f"- {icon} {title}（{summary}）")
+    return "\n".join(lines) + ("\n\n" + extra_plan if extra_plan else "")
+
+
+def _inspect(session, ticket, worker, max_steps, *, include_plan):
+    deadline = time.monotonic() + _MAX_LOOKUP_SECONDS
+    result = {
+        "model": "",
+        "action": "",
+        "plan": "",
+        "milestone": "",
+        "call_id": "",
+        "worker_terminal_state": "",
+        "session_idle_seconds": None,
+        "upstream_network_error": False,
+    }
+    if not worker:
+        if not session:
+            return result
+        current = _current_options(session, deadline)
+        result["model"] = _model_label(current, {}, worker=False)
+        history = _read_history(session, deadline, 100, ticket=ticket)
+        result["owner_turn_identity"] = history_turn_identity(history)
+        latest, items = history.get("latestTurn") or {}, history.get("items", [])
+        turn, turn_id = latest.get("turn") or {}, latest.get("itemId")
+        result["session_idle_seconds"] = _session_idle_seconds(history)
+        ticket_turns = _ticket_turn_ids(items, latest, ticket)
+        latest_in_ticket = bool(turn_id and turn_id in ticket_turns)
+        spawned = _extract_spawned_workers(items, turn_ids=ticket_turns) if ticket_turns else []
+        subworkers = _inspect_subworkers(
+            spawned, deadline, max_steps=max_steps, include_plan=include_plan, parent_session=session, depth=1
+        )
+        active = _active_subworker(subworkers)
+        if active:
+            result.update(
+                model=active["model"], action=active["action"], call_id=active["call_id"], session_idle_seconds=None
+            )
+            if include_plan:
+                result["plan"] = _format_subworker_plan(subworkers, extra_plan=active["plan"])
+                result["milestone"] = active.get("milestone", "") if not result["plan"] else ""
+            return result
+        if not latest_in_ticket:
+            if include_plan and subworkers:
+                result["plan"] = _format_subworker_plan(subworkers)
+            return result
+        _record_network_status(result, history, session)
+        if history.get("working") is True:
+            result["model"] = _model_label(current, turn, worker=False) or result["model"]
+            if max_steps > 0:
+                result["action"], result["call_id"] = _latest_action(items, turn_id)
+            if include_plan:
+                result["plan"] = _latest_plan(items, turn_id) or ""
+                if not result["plan"] and not subworkers:
+                    result["milestone"] = _latest_milestone(items, turn_id)
+        if include_plan and subworkers:
+            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"])
+        return result
+
+    _WORKER_STATE_LOCAL.terminal_state = ""
+    _WORKER_STATE_LOCAL.dispatch_info = {}
+    try:
+        child = _worker_session(worker, deadline)
+    except _READ_ERRORS:
+        child = ""
+    worker_terminal = _WORKER_STATE_LOCAL.terminal_state
+    dispatch_info = _WORKER_STATE_LOCAL.dispatch_info
+    result["worker_terminal_state"] = worker_terminal
+    history = {}
+    current = dict(dispatch_info.get("launch_options") or {})
+    if child and child != session:
+        history = _read_history(child, deadline, 100, ticket=ticket)
+        current = _with_launch_options(_current_options(child, deadline), current)
+    latest, items = history.get("latestTurn") or {}, history.get("items", [])
+    turn_id = latest.get("itemId")
+    result["model"] = _chain_model_label("", _model_label(current, latest.get("turn") or {}, worker=True))
+    worker_working = history.get("working") is True
+    result["session_idle_seconds"] = _session_idle_seconds(history)
+    worker_plan = None
+    if worker_working:
+        if max_steps > 0:
+            result["action"], result["call_id"] = _latest_action(items, turn_id)
+        if include_plan:
+            worker_plan = _latest_plan(items, turn_id)
+            result["plan"] = worker_plan or ""
+            if not worker_plan:
+                result["milestone"] = _latest_milestone(items, turn_id)
+
+    subworkers = []
+    if not worker_terminal:
+        dispatch_id = dispatch_info.get("dispatch_id") or worker.removeprefix("dispatch:")
+        spawned = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
+        if not spawned:
+            spawned = _discover_child_tasks(dispatch_info.get("run_id"), dispatch_info.get("task_id"), deadline)
+        subworkers = _inspect_subworkers(
+            spawned,
+            deadline,
+            max_steps=max_steps,
+            include_plan=include_plan,
+            parent_session=child,
+            seen_sessions={session, child} - {"", None},
+        )
+    active_child = _active_subworker(subworkers)
+    if active_child:
+        result["model"] = _chain_model_label(result["model"], active_child["model"])
+        if not result["action"]:
+            result["action"], result["call_id"] = active_child["action"], active_child["call_id"]
+        result["session_idle_seconds"] = None
+        if include_plan:
+            extra_plan = result["plan"] if worker_working else active_child["plan"]
+            result["plan"] = _format_subworker_plan(subworkers, extra_plan=extra_plan)
+            result["milestone"] = ""
+        return result
+    if worker_working and (subworkers or not include_plan or worker_plan is not None):
+        if include_plan and subworkers:
+            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"])
+            result["milestone"] = ""
+        return result
+
+    owner_history = _read_history(session, deadline, 100, ticket=ticket) if session else {}
+    result["owner_turn_identity"] = history_turn_identity(owner_history)
+    latest = owner_history.get("latestTurn") or {}
+    items = owner_history.get("items", [])
+    if owner_history.get("working") and _in_ticket(items, latest.get("turn") or {}, ticket):
+        result["session_idle_seconds"] = None
+        turn_id = latest.get("itemId")
+        if include_plan and not result["plan"]:
+            result["plan"] = _latest_plan(items, turn_id) or ""
+            if result["plan"]:
+                result["milestone"] = ""
+            elif not result["milestone"]:
+                result["milestone"] = _latest_milestone(items, turn_id)
+        if not worker_working and max_steps > 0:
+            result["action"], result["call_id"] = _latest_action(items, turn_id)
+    else:
+        owner_turn = latest.get("turn") or {}
+        _record_network_status(result, history, child, terminal=bool(worker_terminal))
+        if not result["upstream_network_error"] and not worker_working and _in_ticket(items, owner_turn, ticket):
+            _record_network_status(result, owner_history, session)
+        if subworkers and include_plan:
+            result["plan"] = _format_subworker_plan(subworkers)
+            result["milestone"] = ""
+        if not worker_working and result["session_idle_seconds"] is None:
+            result["session_idle_seconds"] = _session_idle_seconds(owner_history)
+    return result
+
+
+def inspect_live(session, ticket, worker=None, max_steps=3):
+    """Return display fields from the local, scoped Orca turn."""
+    return _inspect(session, ticket, worker, max_steps, include_plan=True)
+
+
+def inspect(session, ticket, worker=None, max_steps=1):
+    """Return the model and one action. A nonpositive max_steps disables activity."""
+    result = _inspect(session, ticket, worker, max_steps, include_plan=False)
+    return result["model"], result["action"]

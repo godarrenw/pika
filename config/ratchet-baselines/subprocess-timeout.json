@@ -1,0 +1,24 @@
+{
+  "feishu-bridge/bridge.py": {
+    "document_runner.run a932820637ac98cc": 2,
+    "reply_bundle.runner a932820637ac98cc": 1,
+    "send_artifact.upload_runner a932820637ac98cc": 1
+  },
+  "feishu-bridge/test_ledger_canary.py": {
+    "LedgerTest.test_cli_record_show_and_upsert 2046cc6bc05073fd": 1,
+    "LedgerTest.test_cli_record_show_and_upsert ad774d06e8198d6f": 1
+  },
+  "feishu-bridge/test_media_delivery.py": {
+    "MediaTests.test_real_child_enforces_file_size_during_write 7093bc16ddfc6fc5": 1
+  },
+  "tools/test_nerve_digest.py": {
+    "DigestTests.test_help_skips_runtime_imports 90998ad71492d505": 1
+  },
+  "tools/test_projects_learner.py": {
+    "ScratchTest.cli 5e7a280d8e7e920c": 1
+  },
+  "tools/test_state_persistence.py": {
+    "StateFileTest.test_crash_orphan_cleaned_on_next_write c0c5393be37abe6d": 1,
+    "StateFileTest.test_processes_append_all_records_exactly_once.append ed190a6dfbfe8f9f": 1
+  }
+}
