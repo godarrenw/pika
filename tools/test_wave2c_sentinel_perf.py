@@ -265,6 +265,16 @@ class SentinelRegressionTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(db.execute("SELECT cursor FROM watermarks").fetchone()[0])["messages"], stamp + 1
             )
+        # The scan can return at its deadline before its workers release their slots.
+        slots = watcher._JEV_SLOTS
+        acquired = 0
+        try:
+            for _ in range(watcher.JEV_CONCURRENCY):
+                self.assertTrue(slots.acquire(timeout=3), "the first scan must release every worker slot")
+                acquired += 1
+        finally:
+            for _ in range(acquired):
+                slots.release()
         watcher.clear_triage_cache()
         with (
             patch.dict(watcher.SOURCES, {source: watcher._brain}, clear=True),
