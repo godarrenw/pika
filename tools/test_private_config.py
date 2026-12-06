@@ -45,6 +45,16 @@ def test_standalone_tools_load_private_settings_before_resolving_constants(tmp_p
     assert settings["OWNER_NAMES"] == expected
 
 
+def test_recovery_generation_cannot_come_from_deployment_defaults(tmp_path):
+    config = tmp_path / "runtime.toml"
+    config.write_text('[environment]\nPIKA_WORK_GENERATION = "7"\n', encoding="utf-8")
+    with (
+        patch.dict(os.environ, {"PIKA_HOME": str(tmp_path), "PIKA_CONFIG": str(config)}, clear=True),
+        pytest.raises(ValueError, match="set by each recovery command"),
+    ):
+        runpy.run_path(private_config.__file__)
+
+
 def test_missing_destinations_stop_before_reserving_or_delivering(tmp_path):
     sender = Mock()
     with pytest.raises(ValueError), patch.object(inbox_cards, "INBOX_CHAT_ID", ""):

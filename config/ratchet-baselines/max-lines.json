@@ -9,17 +9,17 @@
   "feishu-bridge/media.py": 716,
   "feishu-bridge/model_switch.py": 1016,
   "feishu-bridge/progress.py": 682,
-  "feishu-bridge/progress_monitor.py": 2067,
-  "feishu-bridge/telemetry.py": 2318,
+  "feishu-bridge/progress_monitor.py": 2069,
+  "feishu-bridge/telemetry.py": 2342,
   "feishu-bridge/test_bridge.py": 2989,
   "feishu-bridge/test_doc_comment_orca.py": 623,
   "feishu-bridge/test_fastpath.py": 821,
   "feishu-bridge/test_feishu_direct.py": 1041,
   "feishu-bridge/test_media_delivery.py": 936,
   "feishu-bridge/test_model_switch.py": 1018,
-  "feishu-bridge/test_progress.py": 1976,
+  "feishu-bridge/test_progress.py": 1983,
   "feishu-bridge/test_task_progress_totems.py": 1243,
-  "feishu-bridge/test_telemetry_triage.py": 1590,
+  "feishu-bridge/test_telemetry_triage.py": 1598,
   "feishu-bridge/test_upstream_recovery.py": 1659,
   "feishu-bridge/test_wave2b_bridge_leaves.py": 543,
   "feishu-bridge/test_wave2c_bridge_core.py": 1145,
@@ -48,5 +48,5 @@
   "tools/test_projects_learner.py": 625,
   "tools/test_state_persistence.py": 546,
   "tools/test_wave_b_liveness_ux.py": 612,
-  "tools/workspace_atlas.py": 838
+  "tools/workspace_atlas.py": 844
 }

@@ -166,10 +166,13 @@ class WorkspaceAtlasTests(unittest.TestCase):
         self.model.assert_not_called()
 
     def test_configured_display_name_overrides_git_workspace_kind(self):
+        self.refresh()
+        query = "甲项目这次新做一项修改"
+        self.assertEqual(self.resolve(query)["project_type"], "git")
         with patch.dict(os.environ, {"PIKA_FOLDER_WORKSPACES": "ＳＡＭＰＬＥ_alpha-next, Other Example"}):
-            self.refresh()
-        packet = self.resolve("甲项目这次新做一项修改")
-        self.assertEqual((packet["project_type"], packet["launch_mode"]), ("folder", "reuse_existing_serial"))
+            packet = self.resolve(query)
+            self.assertEqual((packet["project_type"], packet["launch_mode"]), ("folder", "reuse_existing_serial"))
+        self.assertEqual(self.resolve(query)["project_type"], "git")
 
     def test_fuzzy_downloads_match_offline_and_retention_is_rolling(self):
         self.refresh()

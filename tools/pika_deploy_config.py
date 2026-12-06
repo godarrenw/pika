@@ -26,6 +26,8 @@ def deployment_environment(document):
         raise ConfigError(
             "[environment] accepts PIKA_* string settings; use the deployment options to select the checkout and LaunchAgents paths"
         )
+    if "PIKA_WORK_GENERATION" in runtime_env:
+        raise ConfigError("PIKA_WORK_GENERATION must be set by each recovery command")
     return runtime_env
 
 

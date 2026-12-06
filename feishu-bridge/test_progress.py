@@ -1894,6 +1894,13 @@ class ProgressAndChoicesWaveBTests(IsolatedProgressCase):
                     db.execute("SELECT actions_text FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
                     (actions_trail,),
                 )
+                terminal.return_value["session_idle_seconds"] = 901
+                with patch("time.time", return_value=now + 950):
+                    bridge.quiet_updates(db, terminal)
+                self.assertEqual(
+                    db.execute("SELECT finish_color FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+                    ("orange",),
+                )
 
                 # Finish with --final: green card keeps collapsed panel with plan + milestone + actions_text!
                 with (

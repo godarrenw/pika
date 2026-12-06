@@ -1551,6 +1551,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
     actions_text = live.get("actions_text", "")
     worker = live.get("discovered_worker") or live.get("observed_worker")
     terminal_state = str(live.get("worker_terminal_state") or "").strip().lower()
+    preserve_snapshot = False
     if (
         worker
         and worker == live.get("terminal_worker")
@@ -1558,9 +1559,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         and not any((tool, plan, milestone, actions_text))
     ):
         previous = db.execute("SELECT live_translation FROM progress_cards WHERE ticket=?", (ticket,)).fetchone()
-        if previous and previous[0] and json.loads(previous[0]).get("_worker") == worker:
-            bridge.refresh_progress_translation(db, ticket, locked=True)
-            return
+        preserve_snapshot = bool(previous and previous[0] and json.loads(previous[0]).get("_worker") == worker)
     fp_fields = [stage, model, tool, plan, milestone, call_id]
     if actions_text:
         fp_fields.append(actions_text)
@@ -1610,6 +1609,9 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             )
         ):
             bridge.finish_progress(db, ticket, "处理已中断，请核对或回复重试。", "orange")
+            return
+        if preserve_snapshot:
+            bridge.refresh_progress_translation(db, ticket, locked=True)
             return
         checked = time.strftime("%H:%M:%S", time.localtime(time.time()))
         detail = bridge.telemetry.format_live_detail(

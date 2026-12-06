@@ -1963,6 +1963,8 @@ def _inspect_subworkers(
             "plan": "",
             "milestone": "",
             "dispatch_id": info.get("dispatch_id") or record.get("dispatch_id", ""),
+            "run_id": info.get("run_id"),
+            "task_id": info.get("task_id"),
             "terminal_state": terminal or "",
             "is_active": info.get("is_active") is True,
             "session_cycle": False,
@@ -2060,12 +2062,34 @@ def _format_subworker_plan(subworkers, *, extra_plan="", detailed=False):
     return "\n".join(lines) + ("\n\n" + extra_plan if extra_plan else "")
 
 
-def _pick_discovered_worker(subworkers, active=None):
-    if active and active.get("dispatch_id") and active.get("is_active"):
-        return "dispatch:" + active["dispatch_id"]
-    for child in reversed(subworkers):
-        if child.get("dispatch_id") and child.get("is_active") and not child.get("session_cycle"):
-            return "dispatch:" + child["dispatch_id"]
+def _pick_discovered_worker(subworkers, active, ticket, deadline):
+    if not ticket:
+        return ""
+    ticket_ref = re.compile(rf"(?<![a-zA-Z0-9_]){re.escape(ticket)}(?![a-zA-Z0-9_])")
+    tasks_by_run = {}
+    candidates = [child for child in reversed(subworkers) if child is not active]
+    if active:
+        candidates.insert(0, active)
+    for child in candidates:
+        dispatch_id, run_id, task_id = (child.get(key) for key in ("dispatch_id", "run_id", "task_id"))
+        if not (dispatch_id and run_id and task_id and child.get("is_active")) or child.get("session_cycle"):
+            continue
+        if run_id not in tasks_by_run:
+            try:
+                records = _cli("orchestration", "task-list", "--run", run_id, "--full", deadline=deadline)
+            except _READ_ERRORS:
+                records = {}
+            tasks = records.get("tasks") if isinstance(records, dict) else None
+            tasks_by_run[run_id] = tasks if isinstance(tasks, list) else []
+        for task in tasks_by_run[run_id]:
+            if (
+                isinstance(task, dict)
+                and task.get("id") == task_id
+                and (task.get("dispatchId") or task.get("dispatch_id")) == dispatch_id
+                and isinstance(task.get("spec"), str)
+                and ticket_ref.search(task["spec"])
+            ):
+                return "dispatch:" + dispatch_id
     return ""
 
 
@@ -2109,7 +2133,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             detailed=detailed,
         )
         active = _active_subworker(subworkers)
-        result["discovered_worker"] = _pick_discovered_worker(subworkers, active)
+        result["discovered_worker"] = _pick_discovered_worker(subworkers, active, ticket, deadline)
         if active:
             result.update(
                 model=active["model"],
@@ -2243,7 +2267,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 detailed=detailed,
             )
             owner_active = _active_subworker([child for child in owner_subworkers if child.get("is_active")])
-            discovered = _pick_discovered_worker(owner_subworkers, owner_active)
+            discovered = _pick_discovered_worker(owner_subworkers, owner_active, ticket, deadline)
             if discovered:
                 result.update(discovered_worker=discovered, worker_terminal_state="", session_idle_seconds=None)
                 if not owner_active:

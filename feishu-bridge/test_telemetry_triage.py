@@ -1123,18 +1123,19 @@ class TelemetryTest(unittest.TestCase):
                 return options("gemini-pro-orchestrator-neon", effort="medium")
             return pages[params["sessionId"]]
 
+        active_dispatch = {
+            "dispatch_id": "ctx_auto1",
+            "session": "auto1",
+            "terminal_state": "",
+            "is_active": True,
+            "run_id": "run_example",
+            "task_id": "task_example",
+        }
+        task = {"id": "task_example", "dispatch_id": "ctx_auto1", "spec": f"Complete Feishu ticket {TICKET}."}
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(
-                telemetry,
-                "_inspect_dispatch",
-                return_value={
-                    "dispatch_id": "ctx_auto1",
-                    "session": "auto1",
-                    "terminal_state": "",
-                    "is_active": True,
-                },
-            ),
+            patch.object(telemetry, "_inspect_dispatch", return_value=active_dispatch),
+            patch.object(telemetry, "_cli", return_value={"tasks": [task]}),
         ):
             live = telemetry.inspect_live(OWNER, TICKET, detailed=True)
         self.assertEqual(live["discovered_worker"], "dispatch:ctx_auto1")
@@ -1152,11 +1153,18 @@ class TelemetryTest(unittest.TestCase):
         ):
             self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
 
-        old = {"dispatch_id": "ctx_old", "terminal_state": "completed"}
-        replacement = {"dispatch_id": "ctx_auto1", "session": "auto1", "is_active": True}
         with (
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
-            patch.object(telemetry, "_inspect_dispatch", side_effect=[old, replacement]),
+            patch.object(telemetry, "_inspect_dispatch", return_value=active_dispatch),
+            patch.object(telemetry, "_cli", return_value={"tasks": [dict(task, spec="An unrelated request")]}),
+        ):
+            self.assertEqual(telemetry.inspect_live(OWNER, TICKET)["discovered_worker"], "")
+
+        old = {"dispatch_id": "ctx_old", "terminal_state": "completed"}
+        with (
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+            patch.object(telemetry, "_inspect_dispatch", side_effect=[old, active_dispatch]),
+            patch.object(telemetry, "_cli", return_value={"tasks": [task]}),
         ):
             live = telemetry.inspect_live(OWNER, TICKET, worker="dispatch:ctx_old", detailed=True)
         self.assertEqual(live["terminal_worker"], "dispatch:ctx_old")
