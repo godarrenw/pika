@@ -1066,6 +1066,21 @@ def is_compact_turn(page):
     return False
 
 
+def compact_turn_succeeded(page):
+    if not is_compact_turn(page):
+        return False
+    latest = page.get("latestTurn") or {}
+    turn = latest.get("turn") or {}
+    state = str(turn.get("state") or "").strip().lower()
+    success = {"completed", "succeeded", "success"}
+    if (state and state not in success) or turn.get("error") or latest.get("error"):
+        return False
+    outcome = turn.get("outcome") or latest.get("outcome")
+    if isinstance(outcome, dict):
+        outcome = outcome.get("status") or outcome.get("kind")
+    return str(outcome).strip().lower() in success if outcome else state in success
+
+
 def extract_context_usage(page):
     """Extract normalized token counts from agentSession.history page."""
     if not isinstance(page, dict):
@@ -1360,51 +1375,33 @@ def compact_session(
         after_usage = extract_context_usage(page)
         last_after_usage = after_usage
         after_identity = _turn_identity(page)
-        if after_identity != before_identity or is_compact_turn(page):
-            _write_compact_state(
-                db,
-                session,
-                last_turn_id=before_turn_key,
-                post_turn_id=after_usage["turn_key"],
-                compacted_at=time.time(),
-                outcome="compacted",
-            )
-            _log_compact(
-                "compacted",
-                session=session,
-                before=before_usage["used_tokens"],
-                after=after_usage["used_tokens"],
-                window=after_usage["window_tokens"],
-            )
-            return {
-                "action": "compacted",
-                "used_tokens_before": before_usage["used_tokens"],
-                "used_tokens_after": after_usage["used_tokens"],
-                "window_tokens": after_usage["window_tokens"],
-                "turn_key": after_usage["turn_key"],
-            }
-        if (
-            before_usage["used_tokens"] is not None
+        compact_turn = is_compact_turn(page)
+        tokens_reduced = (
+            after_identity == before_identity
+            and before_usage["used_tokens"] is not None
             and after_usage["used_tokens"] is not None
             and after_usage["used_tokens"] < before_usage["used_tokens"]
-        ):
+        )
+        if after_identity != before_identity or compact_turn or tokens_reduced:
+            confirmed = compact_turn_succeeded(page) if compact_turn else tokens_reduced
+            outcome = "compacted" if confirmed else "settled"
             _write_compact_state(
                 db,
                 session,
                 last_turn_id=before_turn_key,
                 post_turn_id=after_usage["turn_key"],
                 compacted_at=time.time(),
-                outcome="compacted",
+                outcome=outcome,
             )
             _log_compact(
-                "compacted",
+                outcome,
                 session=session,
                 before=before_usage["used_tokens"],
                 after=after_usage["used_tokens"],
                 window=after_usage["window_tokens"],
             )
             return {
-                "action": "compacted",
+                "action": outcome,
                 "used_tokens_before": before_usage["used_tokens"],
                 "used_tokens_after": after_usage["used_tokens"],
                 "window_tokens": after_usage["window_tokens"],
@@ -1412,7 +1409,7 @@ def compact_session(
             }
         unchanged_idle_polls += 1
         if saw_activity or time.monotonic() >= started + grace or (resolved_poll <= 0 and unchanged_idle_polls >= 5):
-            outcome = "compacted" if saw_activity else "settled"
+            outcome = "settled"
             _write_compact_state(
                 db,
                 session,

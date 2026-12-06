@@ -50,7 +50,7 @@ UPSTREAM_UNCERTAIN = "自动恢复的投递结果待确认，请先核对原窗�
 UPSTREAM_UNCERTAIN_REPLY = "自动恢复的投递结果待确认，可回复继续。"
 SILENT_STALL_RETRY_WAITING = "窗口未产生有效回复，将在 5 秒后自动压缩上下文并续跑重试（1/2）"
 SILENT_STALL_RETRIED = "已自动压缩上下文并续跑原窗口，正在继续处理"
-SILENT_STALL_RETRIED_NO_COMPACT = "已自动续跑原窗口（压缩未生效），正在继续处理"
+SILENT_STALL_RETRIED_NO_COMPACT = "已自动续跑原窗口（未确认上下文压缩），正在继续处理"
 SILENT_STALL_FALLBACK = "原窗口重试仍无输出，已自动切换新窗口继续处理"
 SILENT_STALL_FUSED = "自动压缩续跑与新窗口重投均未产生有效回复，已停止自动重试，可点击换模型重试或回复继续。"
 SILENT_STALL_FUSED_REPLY = "自动压缩续跑与新窗口重投均未产生有效回复，已停止自动重试，可回复继续。"
@@ -547,12 +547,12 @@ def dispatch_recovery(bridge, db, ticket):
             if bridge.windows.is_compact_turn(owner_history):
                 expected = bridge.telemetry.history_turn_identity(owner_history)
                 cursor = json.dumps(expected)
-                compacted = 1
-                did_compact = True
+                did_compact = bridge.windows.compact_turn_succeeded(owner_history)
+                compacted = 1 if did_compact else 3
                 with db:
                     db.execute(
-                        "UPDATE upstream_recoveries SET owner_turn=?,compacted=1,updated_at=? WHERE ticket=?",
-                        (cursor, time.time(), ticket),
+                        "UPDATE upstream_recoveries SET owner_turn=?,compacted=?,updated_at=? WHERE ticket=?",
+                        (cursor, compacted, time.time(), ticket),
                     )
             elif _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
                 compacted = 3
@@ -594,10 +594,7 @@ def dispatch_recovery(bridge, db, ticket):
                 _start_fallback(db, ticket, failure_key, cursor, reason=reason)
             stage = "fallback_opening"
         elif _waiting_for_queued_compact(bridge, owner_history, expected, failure_key, owner):
-            if compacted == 5:
-                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
-            else:
-                _wait_for_compaction(bridge, db, ticket, owner_history, queued=True)
+            _wait_for_compaction(bridge, db, ticket, owner_history, queued=True)
             return
         else:
             with db:
@@ -642,7 +639,7 @@ def dispatch_recovery(bridge, db, ticket):
                     if after_identity == expected or compact_turn:
                         expected = after_identity
                         cursor = json.dumps(expected)
-                        did_compact = compact_turn or (compact_res or {}).get("action") == "compacted"
+                        did_compact = compact_turn and bridge.windows.compact_turn_succeeded(after_history)
                         compacted = 1 if did_compact else 3
                         with db:
                             db.execute(

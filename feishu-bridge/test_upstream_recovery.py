@@ -1499,7 +1499,10 @@ class SilentStallRecoveryTest(RecoveryTest):
                 "working": False,
                 "queuedMessages": [],
                 "hasOlder": False,
-                "latestTurn": {"itemId": "compact-item", "turn": {"turnId": "compact-turn", "userItemId": "u-c"}},
+                "latestTurn": {
+                    "itemId": "compact-item",
+                    "turn": {"turnId": "compact-turn", "userItemId": "u-c", "state": "completed"},
+                },
                 "items": [
                     {
                         "itemId": "u-c",
@@ -1559,6 +1562,29 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
         self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
 
+    def test_cancelled_compact_turn_retries_without_claiming_success(self):
+        self.stall("stalled-1")
+        self.now += 5
+
+        def compact(session, **kwargs):
+            self.set_history(session, "compact-item", turn="compact-turn")
+            history = self.histories[session]
+            history["latestTurn"]["turn"].update(userItemId="compact-message", state="cancelled")
+            history["items"] = [
+                {
+                    "itemId": "compact-message",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
+            return {"action": "settled"}
+
+        with patch.object(windows, "compact_session", side_effect=compact):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.send.assert_called_once()
+        self.assertEqual(self.cards.call_args.args[1], progress_monitor.SILENT_STALL_RETRIED_NO_COMPACT)
+        self.assertNotIn("已先执行 /compact", self.send.call_args.args[1])
+
     def test_resumes_completed_compaction_after_history_read_fails(self):
         self.stall("stalled-1")
         self.now += 5
@@ -1576,7 +1602,7 @@ class SilentStallRecoveryTest(RecoveryTest):
             nonlocal fail_next_read
             fail_next_read = True
             self.set_history(session, "compact-item", turn="compact-turn")
-            self.histories[session]["latestTurn"]["turn"]["userItemId"] = "compact-message"
+            self.histories[session]["latestTurn"]["turn"].update(userItemId="compact-message", state="completed")
             self.histories[session]["items"] = [
                 {
                     "itemId": "compact-message",
@@ -1706,8 +1732,12 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
             self.send.assert_not_called()
             self.now += 10
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.send.assert_not_called()
+            self.now += 10
             self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
-            self.histories[OWNER_CHAT]["latestTurn"]["turn"]["userItemId"] = message["itemId"]
+            self.histories[OWNER_CHAT]["latestTurn"]["turn"].update(userItemId=message["itemId"], state="completed")
             self.histories[OWNER_CHAT]["items"] = [message]
             bridge.quiet_updates(self.db, self.activity)
         compact.assert_called_once()
