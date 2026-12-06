@@ -831,7 +831,7 @@ def dispatch_recovery(bridge, db, ticket):
 
 
 def observe_upstream_failure(bridge, db, ticket, event, live):
-    if not _authorized_recovery(bridge, event):
+    if live.get("worker_activity_unknown") or not _authorized_recovery(bridge, event):
         return False
     row = db.execute("SELECT stage,failed_turn,reason FROM upstream_recoveries WHERE ticket=?", (ticket,)).fetchone()
     stage, previous, previous_reason = row or ("", None, None)
@@ -1647,7 +1647,11 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             bridge.finish_progress(db, ticket, text, "orange")
             return
         abnormal_terminal = bool(terminal_state and terminal_state not in bridge.NORMAL_WORKER_TERMINAL_STATES)
-        suspended = recovering or stage in (UPSTREAM_RETRY_WAITING, SILENT_STALL_RETRY_WAITING)
+        suspended = (
+            recovering
+            or live.get("worker_activity_unknown")
+            or stage in (UPSTREAM_RETRY_WAITING, SILENT_STALL_RETRY_WAITING)
+        )
         if not suspended and (
             abnormal_terminal
             or (

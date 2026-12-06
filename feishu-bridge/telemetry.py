@@ -1513,6 +1513,8 @@ def history_turn_identity(history):
 
 
 def _record_network_status(result, history, session, *, terminal=False):
+    if result.get("worker_activity_unknown"):
+        return
     failed_turn = _upstream_failure_turn(history, terminal=terminal)
     if failed_turn:
         result.update(
@@ -1953,6 +1955,7 @@ def _inspect_subworkers(
     ticket_ref = re.compile(rf"(?<![a-zA-Z0-9_]){re.escape(ticket)}(?![a-zA-Z0-9_])") if ticket else None
     tasks_by_run = {} if tasks_by_run is None else tasks_by_run
     children = []
+    activity_unknown = False
     for record in reversed(spawned[-_MAX_CHILD_WORKERS:]):
         title = record.get("title")
         if record.get("status"):
@@ -1964,9 +1967,12 @@ def _inspect_subworkers(
                 info = _inspect_dispatch(record["dispatch_id"], deadline)
             except _READ_ERRORS:
                 pass
-        if ticket_ref and not _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task):
-            continue
         terminal = info.get("terminal_state")
+        if ticket_ref:
+            matches = _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task)
+            if not matches:
+                activity_unknown |= matches is None and not terminal
+                continue
         current = {key: record[key] for key in ("model", "effort") if record.get(key)}
         current.update(info.get("launch_options") or {})
         child = {
@@ -2007,7 +2013,7 @@ def _inspect_subworkers(
                 lower = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
                 if not lower:
                     lower = _discover_child_tasks(info.get("run_id"), info.get("task_id"), deadline)
-                nested = _inspect_subworkers(
+                nested, nested_unknown = _inspect_subworkers(
                     lower,
                     deadline,
                     max_steps=max_steps,
@@ -2020,6 +2026,7 @@ def _inspect_subworkers(
                     parent_task=(info.get("run_id"), info.get("task_id")),
                     tasks_by_run=tasks_by_run,
                 )
+                activity_unknown |= nested_unknown
             active = _active_subworker(nested)
             if running and max_steps > 0:
                 child["action"], child["call_id"] = _latest_action(items, turn_id, detailed=detailed)
@@ -2045,7 +2052,7 @@ def _inspect_subworkers(
             if not running and not active:
                 child["status"] = "idle"
         children.append(child)
-    return list(reversed(children))
+    return list(reversed(children)), activity_unknown
 
 
 def _sanitize_subworker_title(raw_title, index=None):
@@ -2082,16 +2089,20 @@ def _format_subworker_plan(subworkers, *, extra_plan="", detailed=False):
 
 
 def _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task):
+    """Return None when Orca cannot confirm the task record."""
     dispatch_id, run_id, task_id = (info.get(key) for key in ("dispatch_id", "run_id", "task_id"))
     if not (dispatch_id and run_id and task_id):
-        return False
+        return None
     if run_id not in tasks_by_run:
         try:
             records = _cli("orchestration", "task-list", "--run", run_id, "--full", deadline=deadline)
         except _READ_ERRORS:
             records = {}
         tasks = records.get("tasks") if isinstance(records, dict) else None
-        tasks_by_run[run_id] = tasks if isinstance(tasks, list) else []
+        tasks_by_run[run_id] = tasks if isinstance(tasks, list) else None
+    tasks = tasks_by_run[run_id]
+    if tasks is None:
+        return None
     return any(
         isinstance(task, dict)
         and task.get("id") == task_id
@@ -2100,7 +2111,7 @@ def _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task)
             (parent_task and parent_task[1] and parent_task == (run_id, task.get("parentId") or task.get("parent_id")))
             or (isinstance(task.get("spec"), str) and ticket_ref.search(task["spec"]))
         )
-        for task in tasks_by_run[run_id]
+        for task in tasks
     )
 
 
@@ -2125,6 +2136,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         "milestone": "",
         "call_id": "",
         "discovered_worker": "",
+        "worker_activity_unknown": False,
         "worker_terminal_state": "",
         "session_idle_seconds": None,
         "upstream_network_error": False,
@@ -2144,7 +2156,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         ticket_turns = _ticket_turn_ids(items, latest, ticket)
         latest_in_ticket = bool(turn_id and turn_id in ticket_turns)
         spawned = _extract_spawned_workers(items, turn_ids=ticket_turns) if ticket_turns else []
-        subworkers = _inspect_subworkers(
+        subworkers, result["worker_activity_unknown"] = _inspect_subworkers(
             spawned,
             deadline,
             max_steps=max_steps,
@@ -2238,7 +2250,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         spawned = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
         if not spawned:
             spawned = _discover_child_tasks(dispatch_info.get("run_id"), dispatch_info.get("task_id"), deadline)
-        subworkers = _inspect_subworkers(
+        subworkers, result["worker_activity_unknown"] = _inspect_subworkers(
             spawned,
             deadline,
             max_steps=max_steps,
@@ -2281,7 +2293,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             if rec.get("dispatch_id") not in exclude_dispatches
         ]
         if owner_spawned:
-            owner_subworkers = _inspect_subworkers(
+            owner_subworkers, result["worker_activity_unknown"] = _inspect_subworkers(
                 owner_spawned,
                 deadline,
                 max_steps=max_steps,

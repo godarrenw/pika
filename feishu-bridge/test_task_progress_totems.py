@@ -744,7 +744,7 @@ class TaskProgressTotemTest(unittest.TestCase):
             rep.assert_not_called()
 
     def test_quiet_updates_keeps_delegated_child_running_and_model_names_intact(self):
-        from test_telemetry_triage import history, options, spawn, tool
+        from test_telemetry_triage import history, options, spawn, tool, worker_cli
 
         self.enqueue(COMMAND_CHAT)
         self.deliver()
@@ -778,19 +778,15 @@ class TaskProgressTotemTest(unittest.TestCase):
         self.addCleanup(cache.executor.shutdown)
         with (
             patch.object(
-                telemetry,
-                "_inspect_dispatch",
-                side_effect=lambda dispatch, deadline: {
-                    "dispatch_id": dispatch,
-                    "session": dispatch.removeprefix("ctx_"),
-                    "run_id": "run_example",
-                    "task_id": dispatch.removeprefix("ctx_"),
-                },
-            ),
-            patch.object(
-                telemetry,
-                "_cli",
-                return_value={"tasks": [{"id": "coding", "dispatchId": "ctx_coding", "parentId": "waiting"}]},
+                telemetry.subprocess,
+                "run",
+                side_effect=worker_cli(
+                    {
+                        f"ctx_{name}": {"sessionId": name, "runId": "run_example", "taskId": name}
+                        for name in ("waiting", "coding")
+                    },
+                    [{"id": "coding", "dispatchId": "ctx_coding", "parentId": "waiting"}],
+                ),
             ),
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
             patch.object(bridge, "_progress_translations", cache),

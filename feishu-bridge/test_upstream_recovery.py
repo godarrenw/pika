@@ -1467,7 +1467,7 @@ class OrcaRecoverySendTest(unittest.TestCase):
 
 
 class SilentStallRecoveryTest(RecoveryTest):
-    def stall(self, turn, session=OWNER_CHAT):
+    def stall(self, turn, session=OWNER_CHAT, *, worker_activity_unknown=False):
         self.set_history(session, turn)
         (owner,) = self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone()
         self.live = {
@@ -1478,8 +1478,20 @@ class SilentStallRecoveryTest(RecoveryTest):
             "owner_turn_identity": telemetry.history_turn_identity(self.histories[owner]),
             "session_idle_seconds": 1000,
             "worker_terminal_state": "",
+            "worker_activity_unknown": worker_activity_unknown,
         }
         bridge.quiet_updates(self.db, self.activity)
+
+    def test_silent_stall_waits_while_worker_activity_cannot_be_verified(self):
+        with patch.object(bridge, "finish_progress") as finish:
+            self.stall("stalled-1", worker_activity_unknown=True)
+            finish.assert_not_called()
+        self.assertIsNone(self.state())
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
+        self.stall("stalled-1")
+        self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 5, None))
 
     def test_silent_stall_compacts_retries_then_falls_back_to_hot_standby_then_fuses(self):
         self.stall("stalled-1")
