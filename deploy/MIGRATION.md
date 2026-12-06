@@ -29,10 +29,6 @@ Restore the private `deploy/pika.toml`, `memory/` and `.pika-feishu/` backups at
 
 When upgrading from schema 20261211, take a consistent private database snapshot while the jobs are stopped. Keep both installations stopped during the state restore.
 
-Before restoring the snapshot, stop any upgraded jobs and compare the ticket, dispatch, delivery and recovery records in `inbox`, `work`, `handoffs`, `final_intents` and `upstream_recoveries` with the snapshot. Check Orca history and queues for the original and fallback sessions of already-claimed tickets to confirm that Orca accepted no new commands, including compaction, after the snapshot. Restore the snapshot and start the 20261211 bridge only after both checks pass.
-
-If work was accepted on schema 20261212 or the checks are inconclusive, preserve that database and recover with a bridge release that supports 20261212. An accepted smoke-test message counts as new work even if it received no reply. Compare the ticket, dispatch and recovery records while the jobs are stopped.
-
 ## Preview and install
 
 The dry run leaves the jobs stopped. The install starts the target jobs and resumes Feishu intake and recovery polling. Leave the source jobs stopped.
@@ -53,4 +49,12 @@ The default configuration uses the current checkout, the selected Python, and th
 
 Run this check and the smoke test after the target jobs have started. Exit `0` means the checks passed, `1` means a deployment check failed, and `2` means the arguments or configuration are invalid. `--live` compares installed and loaded arguments. Send one test message to the Feishu bot and look for its reply to verify that credentials and event delivery work.
 
-For a bridge that fails the smoke test, use the bridge log (`.pika-feishu/listener.log`) and doctor output to diagnose it. If the target cannot take traffic, unload its three jobs as described above. Follow the snapshot rollback checks before restarting from the source state.
+For a bridge that fails the smoke test, use the bridge log (`.pika-feishu/listener.log`) and doctor output to diagnose it. If the target cannot take traffic, unload its three jobs as described above and follow the recovery steps below.
+
+## Rollback and recovery
+
+If you abandon the move before starting the target jobs, resume the source using its current state. Restore the pre-upgrade snapshot only if both installations are stopped and you can confirm that no standalone Pika commands or in-flight Orca work changed state or accepted new work since the snapshot.
+
+Once any target job has started, use the current state for recovery. Existing work can still send Feishu drafts or submit Orca commands, including compaction. An accepted smoke-test message also counts as new work even if it received no reply.
+
+Stop the jobs before moving or repairing state. Preserve the full `.pika-feishu/` directory, including `bridge.sqlite`, the inbox card and draft state in `nerve_state.sqlite`, the approval state in `patrol_state.sqlite`, and any SQLite sidecars. Use a bridge release that supports the current database schema. If you move back to the source Mac, carry this state back and check Orca history, queues, and Feishu delivery receipts for unresolved work before restarting the source jobs.
