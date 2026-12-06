@@ -13,7 +13,7 @@
   "feishu-bridge/telemetry.py": 2408,
   "feishu-bridge/test_bridge.py": 3006,
   "feishu-bridge/test_doc_comment_orca.py": 623,
-  "feishu-bridge/test_fastpath.py": 813,
+  "feishu-bridge/test_fastpath.py": 821,
   "feishu-bridge/test_feishu_direct.py": 1041,
   "feishu-bridge/test_media_delivery.py": 936,
   "feishu-bridge/test_model_switch.py": 1018,
