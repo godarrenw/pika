@@ -548,8 +548,7 @@ def _fallback_delivery(bridge, session, history, prompt):
     return "unknown"
 
 
-def _wait_for_compaction(bridge, db, ticket, history, *, queued=False):
-    cursor = json.dumps(bridge.telemetry.history_turn_identity(history))
+def _wait_for_compaction(db, ticket, cursor, *, queued=False):
     with db:
         # Keep updated_at at the attempt reservation so polling cannot extend the deadline.
         db.execute(
@@ -634,6 +633,10 @@ def dispatch_recovery(bridge, db, ticket):
             return
         if _idle_history(owner_history):
             if bridge.windows.is_compact_turn(owner_history):
+                if not _compact_turn_matches_operation(owner_history, compact_operation_id):
+                    with db:
+                        _clear_recovery(db, ticket)
+                    return
                 expected = bridge.telemetry.history_turn_identity(owner_history)
                 cursor = json.dumps(expected)
                 did_compact = bridge.windows.compact_turn_succeeded(owner_history)
@@ -658,8 +661,12 @@ def dispatch_recovery(bridge, db, ticket):
             if expired:
                 _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
                 return
-            if compacted in (4, 5) or not _compact_turn_matches_operation(owner_history, compact_operation_id):
-                _wait_for_compaction(bridge, db, ticket, owner_history)
+            if not _compact_turn_matches_operation(owner_history, compact_operation_id):
+                _wait_for_compaction(db, ticket, cursor)
+                return
+            if compacted in (4, 5):
+                compact_cursor = json.dumps(bridge.telemetry.history_turn_identity(owner_history))
+                _wait_for_compaction(db, ticket, compact_cursor)
                 return
             if not _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
                 with db:
@@ -690,7 +697,7 @@ def dispatch_recovery(bridge, db, ticket):
                 # The queue may contain an indistinguishable manual /compact. Leave it for the owner to check.
                 _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             else:
-                _wait_for_compaction(bridge, db, ticket, owner_history, queued=True)
+                _wait_for_compaction(db, ticket, cursor, queued=True)
             return
         else:
             with db:
@@ -728,18 +735,22 @@ def dispatch_recovery(bridge, db, ticket):
                         WHERE ticket=?""",
                         (cursor, time.time(), ticket),
                     )
+                compact_operation_id = None
 
                 def send_compact(session, text):
+                    nonlocal compact_operation_id
                     receipt = bridge.windows.send(session, text)
                     chat = receipt.get("chat") if isinstance(receipt, dict) else None
                     operation_id = chat.get("operationId") if isinstance(chat, dict) else None
                     if isinstance(operation_id, str) and operation_id:
                         with db:
-                            db.execute(
+                            changed = db.execute(
                                 """UPDATE upstream_recoveries SET compact_operation_id=?
                                 WHERE ticket=? AND stage='retry_scheduled' AND compacted=4""",
                                 (operation_id, ticket),
-                            )
+                            ).rowcount
+                        if changed:
+                            compact_operation_id = operation_id
                     return receipt
 
                 compact_res = bridge.windows.compact_session(
@@ -759,9 +770,10 @@ def dispatch_recovery(bridge, db, ticket):
                 except RecoveryHistoryUnavailable:
                     return
                 after_identity = bridge.telemetry.history_turn_identity(after_history)
+                owned_compact = _compact_turn_matches_operation(after_history, compact_operation_id)
                 if _idle_history(after_history):
                     compact_turn = bridge.windows.is_compact_turn(after_history)
-                    if after_identity == expected or compact_turn:
+                    if (compact_turn and owned_compact) or (not compact_turn and after_identity == expected):
                         expected = after_identity
                         cursor = json.dumps(expected)
                         did_compact = (
@@ -781,10 +793,10 @@ def dispatch_recovery(bridge, db, ticket):
                             _clear_recovery(db, ticket)
                         return
                 elif _only_compact_activity(bridge, after_history):
-                    _wait_for_compaction(bridge, db, ticket, after_history)
+                    _wait_for_compaction(db, ticket, json.dumps(after_identity) if owned_compact else cursor)
                     return
                 elif _waiting_for_queued_compact(bridge, after_history, expected, failure_key, owner):
-                    _wait_for_compaction(bridge, db, ticket, after_history, queued=True)
+                    _wait_for_compaction(db, ticket, cursor, queued=True)
                     return
                 else:
                     with db:

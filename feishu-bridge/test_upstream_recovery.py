@@ -1534,6 +1534,13 @@ class OrcaRecoverySendTest(unittest.TestCase):
 
 
 class SilentStallRecoveryTest(RecoveryTest):
+    def accept_compaction(self, session, send_fn, operation_id="compact-operation-example"):
+        receipt = {"orcaSessionId": session, "chat": {"operationId": operation_id}}
+        with patch.object(windows, "cli", return_value={"status": "accepted", "receipt": receipt}) as cli:
+            send_fn(session, "/compact")
+        cli.assert_called_once_with("agent", "send", "orca_session_id:" + session, "/compact")
+        return "orca:" + operation_id
+
     def stall(self, turn, session=OWNER_CHAT, *, worker_activity_unknown=False):
         self.set_history(session, turn)
         (owner,) = self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone()
@@ -1608,17 +1615,18 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.assert_unlocked()
             self.assertEqual(session, OWNER_CHAT)
             self.assertTrue(kwargs.get("force"))
+            user_item = self.accept_compaction(session, kwargs["send_fn"])
             self.histories[OWNER_CHAT] = {
                 "working": False,
                 "queuedMessages": [],
                 "hasOlder": False,
                 "latestTurn": {
                     "itemId": "compact-item",
-                    "turn": {"turnId": "compact-turn", "userItemId": "u-c", "state": "completed"},
+                    "turn": {"turnId": "compact-turn", "userItemId": user_item, "state": "completed"},
                 },
                 "items": [
                     {
-                        "itemId": "u-c",
+                        "itemId": user_item,
                         "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
                     }
                 ],
@@ -1689,12 +1697,13 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.now += 5
 
         def compact(session, **kwargs):
+            user_item = self.accept_compaction(session, kwargs["send_fn"])
             self.set_history(session, "compact-item", turn="compact-turn")
             history = self.histories[session]
-            history["latestTurn"]["turn"].update(userItemId="compact-message", state="cancelled")
+            history["latestTurn"]["turn"].update(userItemId=user_item, state="cancelled")
             history["items"] = [
                 {
-                    "itemId": "compact-message",
+                    "itemId": user_item,
                     "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
                 }
             ]
@@ -1722,12 +1731,13 @@ class SilentStallRecoveryTest(RecoveryTest):
 
         def compact(session, **kwargs):
             nonlocal fail_next_read
+            user_item = self.accept_compaction(session, kwargs["send_fn"])
             fail_next_read = True
             self.set_history(session, "compact-item", turn="compact-turn")
-            self.histories[session]["latestTurn"]["turn"].update(userItemId="compact-message", state="completed")
+            self.histories[session]["latestTurn"]["turn"].update(userItemId=user_item, state="completed")
             self.histories[session]["items"] = [
                 {
-                    "itemId": "compact-message",
+                    "itemId": user_item,
                     "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
                 }
             ]
@@ -1751,7 +1761,7 @@ class SilentStallRecoveryTest(RecoveryTest):
         operation_id = "compact-operation-example"
 
         def compact_timeout(session, **kwargs):
-            kwargs["send_fn"](session, "/compact")
+            self.accept_compaction(session, kwargs["send_fn"], operation_id)
             self.histories[OWNER_CHAT] = {
                 "working": True,
                 "fence": 9,
@@ -1770,13 +1780,9 @@ class SilentStallRecoveryTest(RecoveryTest):
             }
             return {"action": "timeout", "reason": "wait_timeout"}
 
-        with (
-            patch.object(windows, "compact_session", side_effect=compact_timeout) as compact_mock,
-            patch.object(windows, "send", return_value={"chat": {"operationId": operation_id}}) as submit,
-        ):
+        with patch.object(windows, "compact_session", side_effect=compact_timeout) as compact_mock:
             bridge.quiet_updates(self.db, self.activity)
         compact_mock.assert_called_once()
-        submit.assert_called_once_with(OWNER_CHAT, "/compact")
         self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
         self.assertEqual(
             self.db.execute("SELECT compacted FROM upstream_recoveries WHERE ticket=?", (TICKET,)).fetchone(), (2,)
@@ -1799,7 +1805,7 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.open.assert_called_once()
         self.send.assert_called_once()
 
-    def test_restarted_recovery_never_cancels_manual_compaction_without_receipt(self):
+    def test_restarted_recovery_never_cancels_or_adopts_manual_compaction(self):
         self.stall("stalled-1")
         self.now += 5
         self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn", working=True)
@@ -1824,10 +1830,12 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.now += 10
             bridge.quiet_updates(self.db, self.activity)
             self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
-            self.now += 50
+            self.now += 10
+            history["working"] = False
+            history["latestTurn"]["turn"]["state"] = "completed"
             bridge.quiet_updates(self.db, self.activity)
         cancel.assert_not_called()
-        self.assertEqual(self.state()[0], "fused_uncertain")
+        self.assertIsNone(self.state())
         self.assertEqual(
             self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone(), (OWNER_CHAT,)
         )
@@ -1858,11 +1866,11 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.stall("stalled-1")
         self.now += 5
         message = {
-            "itemId": "compact-message",
             "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
         }
 
         def queue_compact(session, **kwargs):
+            message["itemId"] = self.accept_compaction(session, kwargs["send_fn"])
             self.histories[session]["queuedMessages"] = [message]
             return {"action": "timeout"}
 
