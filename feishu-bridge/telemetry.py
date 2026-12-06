@@ -1930,6 +1930,16 @@ def _read_history(session, deadline, limit, *, ticket=None):
         return {}
 
 
+def _history_has_work(history):
+    turn = (history.get("latestTurn") or {}).get("turn") or {}
+    return bool(
+        history.get("working") is True
+        or history.get("queuedMessages")
+        or history.get("actionablePromptIds")
+        or turn.get("state") == "running"
+    )
+
+
 def _active_subworker(subworkers):
     running = [child for child in reversed(subworkers) if child["status"] == "running"]
     return (
@@ -2032,6 +2042,7 @@ def _inspect_subworkers(
                 )
                 activity_unknown |= nested_unknown or lower is None
             active = _active_subworker(nested)
+            child["has_work"] = _history_has_work(history) or any(entry.get("has_work") for entry in nested)
             if running and max_steps > 0:
                 child["action"], child["call_id"] = _latest_action(items, turn_id, detailed=detailed)
                 child["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
@@ -2174,7 +2185,9 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         active = _active_subworker(subworkers)
         result["discovered_worker"] = _pick_discovered_worker(subworkers, active)
         result["worker_activity_unknown"] |= not isinstance(history.get("working"), bool)
-        result["worker_active"] = bool(active or result["discovered_worker"])
+        result["worker_active"] = bool(
+            active or result["discovered_worker"] or any(c.get("has_work") for c in subworkers)
+        )
         if active:
             result.update(
                 model=active["model"],
@@ -2239,11 +2252,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     worker_items, worker_turn_id = items, turn_id
     result["model"] = _chain_model_label("", _model_label(current, latest.get("turn") or {}, worker=True))
     worker_working = history.get("working") is True
-    result["worker_active"] = (
-        worker_working
-        or bool(history.get("queuedMessages") or history.get("actionablePromptIds"))
-        or (latest.get("turn") or {}).get("state") == "running"
-    )
+    result["worker_active"] = _history_has_work(history)
     result["worker_activity_unknown"] = (
         worker.startswith("dispatch:") and not worker_terminal and not isinstance(history.get("working"), bool)
     )
@@ -2277,6 +2286,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             parent_task=(dispatch_info.get("run_id"), dispatch_info.get("task_id")),
         )
         result["worker_activity_unknown"] |= descendants_unknown or spawned is None
+        result["worker_active"] |= any(c.get("has_work") for c in subworkers)
     active_child = _active_subworker(subworkers)
     if active_child:
         result["worker_active"] = True
@@ -2322,6 +2332,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 ticket=ticket,
             )
             result["worker_activity_unknown"] |= replacement_unknown
+            result["worker_active"] |= any(c.get("has_work") for c in owner_subworkers)
             owner_active = _active_subworker([child for child in owner_subworkers if child.get("is_active")])
             discovered = _pick_discovered_worker(owner_subworkers, owner_active)
             if discovered:

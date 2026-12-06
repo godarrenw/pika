@@ -96,7 +96,7 @@ def recovery_schema(db):
         ticket TEXT PRIMARY KEY, stage TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         next_retry_at REAL NOT NULL DEFAULT 0, fallback_session TEXT, updated_at REAL NOT NULL,
         failed_turn TEXT, request_id TEXT, prompt TEXT, delivery_generation INTEGER, owner_turn TEXT,
-        reason TEXT NOT NULL DEFAULT 'network_error', compacted INTEGER NOT NULL DEFAULT 0)""")
+        reason TEXT NOT NULL DEFAULT 'network_error', compacted INTEGER NOT NULL DEFAULT 0, retry_worker TEXT)""")
     columns = {column[1] for column in db.execute("PRAGMA table_info(upstream_recoveries)")}
     if "owner_turn" not in columns:
         db.execute("ALTER TABLE upstream_recoveries ADD COLUMN owner_turn TEXT")
@@ -104,6 +104,8 @@ def recovery_schema(db):
         db.execute("ALTER TABLE upstream_recoveries ADD COLUMN reason TEXT NOT NULL DEFAULT 'network_error'")
     if "compacted" not in columns:
         db.execute("ALTER TABLE upstream_recoveries ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
+    if "retry_worker" not in columns:
+        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN retry_worker TEXT")
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='clear_terminal_upstream_recovery'").fetchone():
         db.execute("DROP TRIGGER clear_terminal_upstream_recovery")
     db.execute("""CREATE TRIGGER IF NOT EXISTS clear_closed_upstream_recovery
@@ -274,7 +276,18 @@ def _idle_history(history):
 
 
 def _owner_session_ready(
-    bridge, db, ticket, owner, expected, failure_key, stage, prompt, *, reason="network_error", compacted=0
+    bridge,
+    db,
+    ticket,
+    owner,
+    expected,
+    failure_key,
+    stage,
+    prompt,
+    *,
+    reason="network_error",
+    compacted=0,
+    request_id=None,
 ):
     """Return the idle owner history when recovery still owns the turn."""
     history = _read_owner_history(bridge, owner)
@@ -291,9 +304,9 @@ def _owner_session_ready(
     )
     with db:
         if accepted_retry:
-            _record_retry_delivered(db, ticket, reason=reason, compacted=(compacted == 1))
+            _record_retry_delivered(db, ticket, request_id, reason=reason, compacted=(compacted == 1))
         else:
-            _clear_recovery(db, ticket)
+            _clear_recovery(db, ticket, request_id=request_id)
     return False
 
 
@@ -325,8 +338,13 @@ def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owne
     return _idle_history(owner_history) and _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner)
 
 
-def _clear_recovery(db, ticket):
-    db.execute("DELETE FROM upstream_recoveries WHERE ticket=?", (ticket,))
+def _clear_recovery(db, ticket, *, request_id=None):
+    deleted = db.execute(
+        "DELETE FROM upstream_recoveries WHERE ticket=? AND (? IS NULL OR request_id=?)",
+        (ticket, request_id, request_id),
+    ).rowcount
+    if not deleted:
+        return
     placeholders = ",".join("?" for _ in UPSTREAM_BLUE_STAGES)
     db.execute(
         f"""UPDATE progress_cards SET stage=?,ping_at=?,version=version+1
@@ -362,7 +380,9 @@ def _fallback_prompt(bridge, db, ticket, event):
     return bridge.fastpath.build_preclaimed_prompt(payload, bridge.BASE / "automation-prompt.txt")
 
 
-def _reserve_recovery_send(bridge, db, ticket, stage, prompt, *, fallback=None, reason="network_error"):
+def _reserve_recovery_send(
+    bridge, db, ticket, stage, prompt, *, fallback=None, reason="network_error", retry_worker=None
+):
     request_id = str(uuid.uuid4())
     with db:
         generation = None
@@ -384,8 +404,8 @@ def _reserve_recovery_send(bridge, db, ticket, stage, prompt, *, fallback=None, 
                 )
         db.execute(
             """UPDATE upstream_recoveries SET stage=?,request_id=?,prompt=?,
-            fallback_session=?,delivery_generation=?,next_retry_at=0,updated_at=? WHERE ticket=?""",
-            (stage, request_id, prompt, fallback, generation, time.time(), ticket),
+            fallback_session=?,delivery_generation=?,retry_worker=?,next_retry_at=0,updated_at=? WHERE ticket=?""",
+            (stage, request_id, prompt, fallback, generation, retry_worker, time.time(), ticket),
         )
     return request_id, prompt, generation
 
@@ -398,9 +418,19 @@ def _start_fallback(db, ticket, failure_key, cursor, *, reason="network_error"):
     )
 
 
-def _record_retry_delivered(db, ticket, *, reason="network_error", compacted=False):
-    _write_recovery_stage(db, ticket, "retried")
-    db.execute("UPDATE work SET worker=NULL WHERE ticket=?", (ticket,))
+def _record_retry_delivered(db, ticket, request_id, *, reason="network_error", compacted=False):
+    changed = db.execute(
+        """UPDATE upstream_recoveries SET stage='retried',next_retry_at=0,request_id=NULL,prompt=NULL,updated_at=?
+        WHERE ticket=? AND stage='retry_dispatching' AND request_id=?""",
+        (time.time(), ticket, request_id),
+    ).rowcount
+    if not changed:
+        return
+    db.execute(
+        """UPDATE work SET worker=NULL WHERE ticket=? AND worker IS (
+        SELECT retry_worker FROM upstream_recoveries WHERE ticket=work.ticket)""",
+        (ticket,),
+    )
     if reason == "silent_stall":
         stage_text = SILENT_STALL_RETRIED if compacted else SILENT_STALL_RETRIED_NO_COMPACT
     else:
@@ -510,15 +540,16 @@ def _wait_for_compaction(bridge, db, ticket, history, *, queued=False):
         )
 
 
-def _recovery_waits_for_worker(bridge, db, ticket, owner):
+def _recovery_worker_status(bridge, db, ticket, owner):
     row = db.execute("SELECT worker FROM work WHERE ticket=?", (ticket,)).fetchone()
     if not row:
-        return True
+        return None, True
+    (worker,) = row
     try:
-        live = bridge.telemetry.inspect_live(owner, ticket, worker=row[0], max_steps=0)
+        live = bridge.telemetry.inspect_live(owner, ticket, worker=worker, max_steps=0)
     except _RECOVERY_ERRORS:
-        return True
-    return live["worker_activity_unknown"] or live["worker_active"]
+        return worker, True
+    return worker, live["worker_activity_unknown"] or live["worker_active"]
 
 
 def dispatch_recovery(bridge, db, ticket):
@@ -529,12 +560,14 @@ def dispatch_recovery(bridge, db, ticket):
     event = json.loads(raw)
     row = db.execute(
         """SELECT stage,fallback_session,request_id,prompt,delivery_generation,
-        failed_turn,owner_turn,reason,compacted,updated_at FROM upstream_recoveries WHERE ticket=?""",
+        failed_turn,owner_turn,reason,compacted,updated_at,retry_worker FROM upstream_recoveries WHERE ticket=?""",
         (ticket,),
     ).fetchone()
     if not row or row[0] not in _RECOVERY_PENDING:
         return
-    stage, session, request_id, prompt, generation, failure_key, cursor, reason, compacted, updated_at = row
+    stage, session, request_id, prompt, generation, failure_key, cursor, reason, compacted, updated_at, retry_worker = (
+        row
+    )
     reason = reason or "network_error"
     compacted = compacted or 0
     did_compact = compacted == 1
@@ -545,14 +578,19 @@ def dispatch_recovery(bridge, db, ticket):
             else:
                 _write_recovery_stage(db, ticket, "superseded")
         return
-    if stage == "retry_scheduled" and _recovery_waits_for_worker(bridge, db, ticket, owner):
-        return
+    reconciling_compaction = stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4, 5)
+    expired = reconciling_compaction and time.time() >= updated_at + SILENT_STALL_COMPACT_RECONCILE_SECONDS
+    if stage == "retry_scheduled":
+        retry_worker, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
+        if worker_pending:
+            if expired:
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+            return
     expected = json.loads(cursor) if cursor is not None else None
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
     # State 4 reserves the attempt before sending. State 5 waits for the queued command to start.
-    if stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4, 5):
-        expired = time.time() >= updated_at + SILENT_STALL_COMPACT_RECONCILE_SECONDS
+    if reconciling_compaction:
         try:
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
@@ -620,10 +658,24 @@ def dispatch_recovery(bridge, db, ticket):
             with db:
                 _clear_recovery(db, ticket)
             return
-    if stage in ("retry_scheduled", "retry_dispatching"):
-        owner_history = _owner_session_ready(
-            bridge, db, ticket, owner, expected, failure_key, stage, prompt, reason=reason, compacted=compacted
+
+    def check_retry_owner():
+        return _owner_session_ready(
+            bridge,
+            db,
+            ticket,
+            owner,
+            expected,
+            failure_key,
+            stage,
+            prompt,
+            reason=reason,
+            compacted=compacted,
+            request_id=request_id,
         )
+
+    if stage in ("retry_scheduled", "retry_dispatching"):
+        owner_history = check_retry_owner()
         if not owner_history:
             return
     if stage == "retry_scheduled":
@@ -707,16 +759,27 @@ def dispatch_recovery(bridge, db, ticket):
                 f"先核对已完成的动作并读取 updates 合并补充。执行 bridge.py 写操作时"
                 f"设置 PIKA_WORK_GENERATION={current_generation}，完成后用 bridge.py reply {ticket} 回复飞书。"
             )
-        request_id, prompt, _ = _reserve_recovery_send(bridge, db, ticket, "retry_dispatching", prompt, reason=reason)
+        request_id, prompt, _ = _reserve_recovery_send(
+            bridge, db, ticket, "retry_dispatching", prompt, reason=reason, retry_worker=retry_worker
+        )
         stage = "retry_dispatching"
     if stage == "retry_dispatching":
 
         def can_send_retry():
-            worker_pending = _recovery_waits_for_worker(bridge, db, ticket, owner)
-            ready = _owner_session_ready(
-                bridge, db, ticket, owner, expected, failure_key, stage, prompt, reason=reason, compacted=compacted
+            worker, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
+            if not check_retry_owner():
+                return False
+            if worker != retry_worker:
+                with db:
+                    _clear_recovery(db, ticket, request_id=request_id)
+                return False
+            return not worker_pending and bool(
+                db.execute(
+                    """SELECT 1 FROM upstream_recoveries r JOIN work w USING(ticket)
+                    WHERE r.ticket=? AND r.stage='retry_dispatching' AND r.request_id=? AND w.worker IS r.retry_worker""",
+                    (ticket, request_id),
+                ).fetchone()
             )
-            return bool(ready) and not worker_pending
 
         try:
             _send_recovery(bridge, owner, prompt, request_id, can_send_retry)
@@ -734,10 +797,11 @@ def dispatch_recovery(bridge, db, ticket):
             stage = "fallback_opening"
         else:
             with db:
-                _record_retry_delivered(db, ticket, reason=reason, compacted=did_compact)
+                _record_retry_delivered(db, ticket, request_id, reason=reason, compacted=did_compact)
             return
     if stage == "fallback_opening":
-        if _recovery_waits_for_worker(bridge, db, ticket, owner):
+        _, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
+        if worker_pending:
             return
         try:
             owner_history = _read_owner_history(bridge, owner)
@@ -811,7 +875,7 @@ def dispatch_recovery(bridge, db, ticket):
                     bridge, db, ticket, event, owner, session, generation, request_id, reason=reason
                 )
                 return False
-            worker_pending = _recovery_waits_for_worker(bridge, db, ticket, owner)
+            _, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
             owner_history = _read_owner_history(bridge, owner)
             owner_unchanged = _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner)
             if not owner_unchanged and _idle_history(fallback_history) and delivery == "absent":

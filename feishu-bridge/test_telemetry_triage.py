@@ -1060,6 +1060,34 @@ class TelemetryTest(unittest.TestCase):
             self.assertEqual(live["worker_activity_unknown"], unknown)
             self.assertEqual(live["silent_stall"], not unknown)
 
+    def test_queued_descendant_blocks_recovery_without_showing_a_running_action(self):
+        child_history = history(working=False)
+        child_history["page"]["queuedMessages"] = [{"messageId": "queued-example"}]
+        pages = {
+            CHILD: history(spawn("ctx_child", "Follow up"), working=False, turn={"usage": {"outputTokens": 0}}),
+            "child": child_history,
+            OWNER: history(working=False),
+        }
+        records = {
+            "ctx_example": {"sessionId": CHILD, "runId": "run_example", "taskId": "parent"},
+            "ctx_child": {"sessionId": "child", "runId": "run_example", "taskId": "child"},
+        }
+        tasks = [{"id": "child", "dispatchId": "ctx_child", "parentId": "parent"}]
+
+        def rpc(method, params, timeout):
+            return pages[params["sessionId"]] if method == "agentSession.history" else {}
+
+        with (
+            patch.object(telemetry.subprocess, "run", side_effect=worker_cli(records, tasks)),
+            patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+        self.assertTrue(live["worker_active"])
+        self.assertFalse(live["worker_activity_unknown"])
+        self.assertFalse(live["silent_stall"])
+        self.assertEqual(live["action"], "")
+        self.assertIn("等待中", live["plan"])
+
     def test_other_model_and_effort_labels(self):
         for model, effort, label in [
             ("gpt-6.2-sol", "medium", "Codex GPT-6.2 Sol (Medium)"),
