@@ -2020,6 +2020,53 @@ class SilentStallRecoveryTest(RecoveryTest):
             ("正在继续处理",),
         )
 
+    def test_late_compaction_refuses_retry_without_replacing_the_executor(self):
+        self.set_history(OWNER_CHAT, "manual")
+        idle = self.histories[OWNER_CHAT]
+        queued = dict(idle, queuedMessages=[{"body": {"blocks": [{"type": "text", "text": "/compact"}]}}])
+        picker = "om_picker"
+        label = progress_monitor.SILENT_STALL_MANUAL_COMPACT_QUEUED
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:example' WHERE ticket=?", (TICKET,))
+            self.db.execute("UPDATE progress_cards SET stage=? WHERE ticket=?", (label, TICKET))
+            self.db.execute(
+                """INSERT INTO upstream_recoveries(ticket,stage,updated_at,compacted)
+                VALUES (?,'manual_compaction_pending',?,4)""",
+                (TICKET, self.now),
+            )
+            self.db.execute(
+                "INSERT INTO progress_retry_pickers(mid,ticket,source_card) VALUES (?,?,?)", (picker, TICKET, "om_card")
+            )
+        generation = bridge.model_switch.get_work_generation(self.db, TICKET)
+        for route in ("card", "slash"):
+            with (
+                self.subTest(route=route),
+                patch.object(telemetry, "_read_history", side_effect=[idle, queued]),
+                patch.object(windows.orca_runtime, "mutate_session") as mutate,
+                patch.object(windows, "cli") as worker_stop,
+                patch.object(bridge, "notice"),
+            ):
+                if route == "card":
+                    self.assertFalse(
+                        bridge.queue_progress_retry(
+                            self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                        )
+                    )
+                else:
+                    slash = dict(self.event, message_id="om_manual", content="/retry sol")
+                    self.assertEqual(
+                        bridge.queue_slash_retry(self.db, "manual", slash, "sol", explicit_origin_ticket=TICKET),
+                        (False, bridge.RETRY_STOP_UNCONFIRMED),
+                    )
+                mutate.assert_not_called()
+                worker_stop.assert_not_called()
+                self.assertEqual(bridge.model_switch.get_work_generation(self.db, TICKET), generation)
+                self.assertEqual(self.state()[0], "manual_compaction_pending")
+                self.assertEqual(
+                    self.db.execute("SELECT stage FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(), (label,)
+                )
+                self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (0,))
+
     def test_model_retry_checks_owner_for_compaction_without_a_recovery_row(self):
         self.set_history(
             OWNER_CHAT,

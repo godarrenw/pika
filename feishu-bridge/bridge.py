@@ -1794,6 +1794,7 @@ def queue_slash_retry(db, ticket, event, model_arg="", *, explicit_origin_ticket
             if not stop_before_retry(db, origin_ticket):
                 return False, RETRY_STOP_UNCONFIRMED
             with db:
+                progress_monitor.invalidate_recovery(sys.modules[__name__], db, origin_ticket)
                 db.execute(
                     "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
                     (new_ticket, new_mid, json.dumps(incoming, ensure_ascii=False)),
@@ -3718,29 +3719,25 @@ def stop_before_retry(db, ticket):
         (ticket,),
     ).fetchone():
         return True
-    with db:
-        progress_monitor.invalidate_recovery(sys.modules[__name__], db, ticket)
-        progress_monitor.clear_manual_compaction_notice(db, ticket)
-        row = db.execute(
-            """SELECT w.owner_chat,w.worker,r.fallback_session FROM work w
-            LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
-            (ticket,),
-        ).fetchone()
+    row = db.execute(
+        """SELECT w.owner_chat,w.worker,r.fallback_session FROM work w
+        LEFT JOIN upstream_recoveries r USING(ticket) WHERE w.ticket=?""",
+        (ticket,),
+    ).fetchone()
     if not row:
         return True
     owner, worker, fallback = row
-    stopped = True
+    for session in dict.fromkeys(filter(None, (owner, fallback))):
+        if not progress_monitor.stop_recovery_window(sys.modules[__name__], session, ticket, confirm=True):
+            return False
     if worker and worker.startswith("dispatch:"):
         dispatch = worker.removeprefix("dispatch:")
         try:
             receipt = windows.cli("orchestration", "worker-stop", "--dispatch", dispatch)
-            stopped = worker_stop_confirmed(receipt, dispatch)
+            return worker_stop_confirmed(receipt, dispatch)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            stopped = False
-    for session in dict.fromkeys(filter(None, (owner, fallback))):
-        if not progress_monitor.stop_recovery_window(sys.modules[__name__], session, ticket, confirm=True):
-            stopped = False
-    return stopped
+            return False
+    return True
 
 
 def interrupt_schema(db):

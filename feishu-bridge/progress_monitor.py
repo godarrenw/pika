@@ -142,6 +142,7 @@ def invalidate_recovery(bridge, db, ticket):
             request_id=NULL,prompt=NULL,updated_at=excluded.updated_at,delivery_generation=excluded.delivery_generation""",
         (ticket, time.time(), generation),
     )
+    _clear_manual_compaction_notice(db, ticket)
 
 
 def _set_recovery_card_stage(db, ticket, text):
@@ -152,7 +153,7 @@ def _set_recovery_card_stage(db, ticket, text):
     )
 
 
-def clear_manual_compaction_notice(db, ticket):
+def _clear_manual_compaction_notice(db, ticket):
     db.execute(
         """UPDATE progress_cards SET stage='正在继续处理',ping_at=0,version=version+1
         WHERE ticket=? AND stage=? AND mode='card' AND finish_color IS NULL""",
@@ -1164,7 +1165,7 @@ def _reconcile_manual_compaction(bridge, db, ticket, owner):
                 "DELETE FROM upstream_recoveries WHERE ticket=? AND stage=?", (ticket, _MANUAL_COMPACTION_PENDING)
             ).rowcount
             if removed:
-                clear_manual_compaction_notice(db, ticket)
+                _clear_manual_compaction_notice(db, ticket)
         else:
             db.execute(
                 "UPDATE upstream_recoveries SET next_retry_at=? WHERE ticket=? AND stage=?",
