@@ -3716,6 +3716,8 @@ def stop_before_retry(db, ticket):
         (ticket,),
     ).fetchone():
         return True
+    if not progress_monitor.recovery_compaction_is_idle(sys.modules[__name__], db, ticket):
+        return False
     with db:
         progress_monitor.invalidate_recovery(sys.modules[__name__], db, ticket)
         row = db.execute(

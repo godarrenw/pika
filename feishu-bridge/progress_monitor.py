@@ -215,6 +215,8 @@ def _read_owner_history(bridge, session):
 def stop_recovery_window(bridge, session, ticket, *, confirm=False):
     try:
         history = _read_owner_history(bridge, session)
+        if confirm and _compaction_in_flight(bridge, history):
+            return False
         queued = [
             item["messageId"]
             for item in history.get("queuedMessages") or ()
@@ -237,12 +239,16 @@ def stop_recovery_window(bridge, session, ticket, *, confirm=False):
                 for _ in range(4):
                     time.sleep(0.1)
                     latest = _read_owner_history(bridge, session)
-                    if not _ticket_live(bridge, latest, ticket):
+                    if not _ticket_live(bridge, latest, ticket) and not _compaction_in_flight(bridge, latest):
                         return True
                 return False
             return result.get("cancelled") is True
         if confirm:
-            return all(deleted) and not _ticket_live(bridge, history, ticket)
+            return (
+                all(deleted)
+                and not _ticket_live(bridge, history, ticket)
+                and not _compaction_in_flight(bridge, history)
+            )
         return bool(deleted) and all(deleted)
     except _RECOVERY_ERRORS:
         return False
@@ -276,6 +282,24 @@ def _idle_history(history):
         and not history.get("queuedMessages")
         and ((history.get("latestTurn") or {}).get("turn") or {}).get("state") != "running"
     )
+
+
+def recovery_compaction_is_idle(bridge, db, ticket):
+    with db:
+        recovery_schema(db)
+        pending = db.execute(
+            """SELECT w.owner_chat FROM upstream_recoveries r JOIN work w USING(ticket)
+            WHERE r.ticket=? AND r.compacted IN (2,4,5)""",
+            (ticket,),
+        ).fetchone()
+    if not pending:
+        return True
+    try:
+        history = _read_owner_history(bridge, pending[0])
+    except _RECOVERY_ERRORS:
+        return False
+    # A compaction may have no readable receipt. Require a quiescent owner window before replacing the work.
+    return _idle_history(history) and not history.get("actionablePromptIds")
 
 
 def _owner_session_ready(
@@ -314,13 +338,23 @@ def _owner_session_ready(
 
 
 def _only_compact_queue(bridge, history):
-    if history.get("actionablePromptIds"):
+    return not history.get("actionablePromptIds") and all(
+        _queued_compact(bridge, item) for item in history.get("queuedMessages") or () if item.get("state") != "returned"
+    )
+
+
+def _queued_compact(bridge, item):
+    if item.get("state") == "returned":
         return False
-    for item in history.get("queuedMessages") or ():
-        text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
-        if text != "/compact" and not text.startswith("/compact "):
-            return False
-    return True
+    text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
+    return text == "/compact" or text.startswith("/compact ")
+
+
+def _compaction_in_flight(bridge, history):
+    turn = (history.get("latestTurn") or {}).get("turn") or {}
+    return ((history["working"] or turn.get("state") == "running") and bridge.windows.is_compact_turn(history)) or any(
+        _queued_compact(bridge, item) for item in history.get("queuedMessages") or ()
+    )
 
 
 def _only_compact_activity(bridge, history):
@@ -343,17 +377,17 @@ def _compact_turn_matches_operation(history, operation_id):
 
 
 def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, operation_id):
+    same_turn = _owner_cursor_matches(bridge, history, expected, failure_key, owner)
+    if not same_turn and not bridge.windows.is_compact_turn(history):
+        return False
     same_idle_turn = (
-        history.get("working") is False
+        same_turn
+        and history.get("working") is False
         and ((history.get("latestTurn") or {}).get("turn") or {}).get("state") != "running"
-        and _owner_cursor_matches(bridge, history, expected, failure_key, owner)
         and not history.get("actionablePromptIds")
     )
     for item in history.get("queuedMessages") or ():
-        if item.get("state") == "returned":
-            continue
-        text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
-        if text != "/compact" and not text.startswith("/compact "):
+        if not _queued_compact(bridge, item):
             continue
         if same_idle_turn or (
             operation_id
@@ -631,12 +665,23 @@ def dispatch_recovery(bridge, db, ticket):
         worker, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
         if worker_active is not False:
             # Real worker activity takes precedence. A persisted queue marker may be stale.
-            if expired and worker_active is None:
+            if reconciling_compaction:
                 try:
                     history = _read_owner_history(bridge, owner)
                 except RecoveryHistoryUnavailable:
                     return
-                if _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, compact_operation_id):
+                if (
+                    history.get("latestTurn")
+                    and not _owner_cursor_matches(bridge, history, expected, failure_key, owner)
+                    and not bridge.windows.is_compact_turn(history)
+                ):
+                    with db:
+                        _clear_recovery(db, ticket)
+                elif (
+                    expired
+                    and worker_active is None
+                    and _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, compact_operation_id)
+                ):
                     _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             return
         retry_worker = worker or ""

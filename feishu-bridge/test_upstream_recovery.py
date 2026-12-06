@@ -1882,7 +1882,12 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.now += 5
 
         def owner_interrupts(session, **kwargs):
-            queued = [{"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}]
+            queued = [
+                {
+                    "itemId": self.accept_compaction(session, kwargs["send_fn"], delivery="admitted_queued"),
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+                }
+            ]
             self.set_history(OWNER_CHAT, "manual-msg", turn="manual-turn", working=True, queued=queued)
             self.histories[OWNER_CHAT]["fence"] = 9
             return {"action": "timeout"}
@@ -1896,6 +1901,50 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.assertIsNone(self.state())
         self.send.assert_not_called()
         self.open.assert_not_called()
+
+    def test_model_retry_waits_for_pending_compaction_before_queuing_replacement(self):
+        self.stall("stalled-1")
+        self.now += 5
+        message = {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}
+
+        def queue_compact(session, **kwargs):
+            message["itemId"] = self.accept_compaction(session, kwargs["send_fn"], delivery="admitted_queued")
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=queue_compact):
+            bridge.quiet_updates(self.db, self.activity)
+        self.now += 60
+        bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state()[0], "fused_uncertain")
+        generation = bridge.model_switch.get_work_generation(self.db, TICKET)
+
+        picker = "om_picker"
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_retry_pickers(mid,ticket,source_card) VALUES (?,?,?)", (picker, TICKET, "om_card")
+            )
+        with patch.object(bridge, "notice") as notice, patch.object(bridge, "replace_control_card"):
+            self.assertFalse(
+                bridge.queue_progress_retry(
+                    self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                )
+            )
+            self.assertEqual(notice.call_args.args[1], bridge.RETRY_STOP_UNCONFIRMED)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (0,))
+            self.assertEqual(bridge.model_switch.get_work_generation(self.db, TICKET), generation)
+            self.assertEqual(self.state()[0], "fused_uncertain")
+
+            self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
+            completed = self.histories[OWNER_CHAT]
+            completed["latestTurn"]["turn"].update(userItemId=message["itemId"], state="completed")
+            completed["items"] = [message]
+            self.assertTrue(
+                bridge.queue_progress_retry(
+                    self.db, {"message_id": picker}, {"ticket": TICKET, "argument": "sol"}, self.event
+                )
+            )
+        self.assertEqual(self.db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone(), (1,))
 
     def test_silent_recovery_waits_for_owned_compact_queued_behind_manual_compaction(self):
         self.stall("stalled-1")
