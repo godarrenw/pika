@@ -611,6 +611,31 @@ class RecoveryTest(unittest.TestCase):
         self.send.assert_called_once()
         self.open.assert_called_once()
 
+    def test_unsubmitted_fallback_restores_generation_when_worker_lookup_goes_offline(self):
+        from test_telemetry_triage import cli_result
+
+        self.retry_original()
+
+        def open_then_bind_worker(db, **kwargs):
+            result = self.open_window(db, **kwargs)
+            with db:
+                db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+            return result
+
+        self.open.side_effect = open_then_bind_worker
+        with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+            self.failure("retry")
+        self.assertEqual(self.state(), ("fallback_opening", 2, self.now + 10, FALLBACK_CHAT))
+        self.assertEqual(self.db.execute("SELECT generation FROM work WHERE ticket=?", (TICKET,)).fetchone(), (0,))
+        self.send.assert_called_once()
+
+        self.now += 10
+        with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fallback_dispatched", 2, 0, FALLBACK_CHAT))
+        self.open.assert_called_once()
+        self.assertEqual(self.send.call_count, 2)
+
     def test_worker_failure_uses_original_window_turn_for_retry_fence(self):
         self.set_history(OWNER_CHAT, "task")
         self.failure("child-failure", FALLBACK_CHAT)
@@ -1346,6 +1371,30 @@ class RecoveryTest(unittest.TestCase):
         self.open.assert_not_called()
         self.assertEqual(self.send.call_count, 2)
 
+    def test_same_version_upgrade_replays_legacy_retry_with_a_bound_worker(self):
+        from test_telemetry_triage import cli_result
+
+        self.failure("original")
+        request_id = "00000000-0000-4000-8000-000000000001"
+        with self.db:
+            self.db.execute("ALTER TABLE upstream_recoveries DROP COLUMN retry_worker")
+            self.db.execute(
+                """UPDATE upstream_recoveries SET stage='retry_dispatching',next_retry_at=0,request_id=?,
+                prompt='Continue the original ticket' WHERE ticket=?""",
+                (request_id, TICKET),
+            )
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.db.close()
+        self.db = bridge.open_bridge()
+        with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
+            bridge.quiet_updates(self.db)
+        self.assertEqual(self.send.call_args.args, (OWNER_CHAT, "Continue the original ticket", request_id))
+        self.assertEqual(self.state()[0], "retried")
+        self.assertEqual(
+            self.db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone(),
+            ("dispatch:ctx_example",),
+        )
+
     def test_restart_reconciles_retry_already_visible_in_orca_queue_without_sending(self):
         from test_telemetry_triage import cli_result
 
@@ -1819,6 +1868,8 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.open.assert_not_called()
 
     def test_silent_recovery_reports_queued_compact_expiry_during_worker_lookup_outage(self):
+        from test_telemetry_triage import cli_result
+
         self.stall("stalled-1")
         self.now += 5
         message = {
@@ -1841,8 +1892,14 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.now += 50
             with self.db:
                 self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+            self.set_history(FALLBACK_CHAT, "active-child", working=True)
+            active = cli_result({"dispatch": {"sessionId": FALLBACK_CHAT, "status": "running"}})
+            with patch.object(telemetry.subprocess, "run", return_value=active):
+                bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
             with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
                 bridge.quiet_updates(self.db, self.activity)
+                self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
             bridge.quiet_updates(self.db, self.activity)
         self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
         self.assertEqual(self.cards.call_args.args[1], progress_monitor.UPSTREAM_UNCERTAIN)
@@ -1850,6 +1907,26 @@ class SilentStallRecoveryTest(RecoveryTest):
         mutate.assert_not_called()
         self.send.assert_not_called()
         self.open.assert_not_called()
+
+    def test_running_compaction_at_deadline_reports_uncertainty_without_cancellation(self):
+        self.stall("stalled-1")
+        with self.db:
+            self.db.execute("UPDATE upstream_recoveries SET compacted=2 WHERE ticket=?", (TICKET,))
+        history = self.histories[OWNER_CHAT]
+        history.update(working=True, fence=1)
+        history["latestTurn"]["turn"]["userItemId"] = "compact-message"
+        history["items"] = [
+            {
+                "itemId": "compact-message",
+                "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+            }
+        ]
+        self.now += 60
+        with patch.object(windows.orca_runtime, "mutate_session") as mutate:
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("fused_uncertain", 1, 0, None))
+        mutate.assert_not_called()
+        self.send.assert_not_called()
 
     def test_intervening_owner_turn_prevents_compaction_and_automatic_retry(self):
         self.stall("stalled-1")

@@ -427,7 +427,7 @@ def _record_retry_delivered(db, ticket, request_id, *, reason="network_error", c
     if not changed:
         return
     db.execute(
-        """UPDATE work SET worker=NULL WHERE ticket=? AND worker IS (
+        """UPDATE work SET worker=NULL WHERE ticket=? AND COALESCE(worker,'') = (
         SELECT retry_worker FROM upstream_recoveries WHERE ticket=work.ticket)""",
         (ticket,),
     )
@@ -541,15 +541,18 @@ def _wait_for_compaction(bridge, db, ticket, history, *, queued=False):
 
 
 def _recovery_worker_status(bridge, db, ticket, owner):
+    """Return the worker binding and True (busy), False (idle), or None (unknown)."""
     row = db.execute("SELECT worker FROM work WHERE ticket=?", (ticket,)).fetchone()
     if not row:
-        return None, True
+        return None, None
     (worker,) = row
     try:
         live = bridge.telemetry.inspect_live(owner, ticket, worker=worker, max_steps=0)
     except _RECOVERY_ERRORS:
+        return worker, None
+    if live["worker_active"]:
         return worker, True
-    return worker, live["worker_activity_unknown"] or live["worker_active"]
+    return worker, None if live["worker_activity_unknown"] else False
 
 
 def dispatch_recovery(bridge, db, ticket):
@@ -581,11 +584,13 @@ def dispatch_recovery(bridge, db, ticket):
     reconciling_compaction = stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4, 5)
     expired = reconciling_compaction and time.time() >= updated_at + SILENT_STALL_COMPACT_RECONCILE_SECONDS
     if stage == "retry_scheduled":
-        retry_worker, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
-        if worker_pending:
-            if expired:
+        worker, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
+        if worker_active is not False:
+            # Real worker activity takes precedence. A confirmed queued compact can expire during an outage.
+            if expired and compacted == 5 and worker_active is None:
                 _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             return
+        retry_worker = worker or ""
     expected = json.loads(cursor) if cursor is not None else None
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
@@ -620,6 +625,9 @@ def dispatch_recovery(bridge, db, ticket):
                     _clear_recovery(db, ticket)
                 return
         elif _only_compact_activity(bridge, owner_history):
+            if expired:
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+                return
             if compacted in (4, 5):
                 _wait_for_compaction(bridge, db, ticket, owner_history)
                 return
@@ -766,18 +774,19 @@ def dispatch_recovery(bridge, db, ticket):
     if stage == "retry_dispatching":
 
         def can_send_retry():
-            worker, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
+            worker, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
             if not check_retry_owner():
                 return False
-            if worker != retry_worker:
+            # Older reservations have no worker snapshot. Replay their existing request without clearing a binding.
+            if retry_worker is not None and (worker or "") != retry_worker:
                 with db:
                     _clear_recovery(db, ticket, request_id=request_id)
                 return False
-            return not worker_pending and bool(
+            return worker_active is False and bool(
                 db.execute(
                     """SELECT 1 FROM upstream_recoveries r JOIN work w USING(ticket)
-                    WHERE r.ticket=? AND r.stage='retry_dispatching' AND r.request_id=? AND w.worker IS r.retry_worker""",
-                    (ticket, request_id),
+                    WHERE r.ticket=? AND r.stage='retry_dispatching' AND r.request_id=? AND w.worker IS ?""",
+                    (ticket, request_id, worker),
                 ).fetchone()
             )
 
@@ -800,8 +809,8 @@ def dispatch_recovery(bridge, db, ticket):
                 _record_retry_delivered(db, ticket, request_id, reason=reason, compacted=did_compact)
             return
     if stage == "fallback_opening":
-        _, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
-        if worker_pending:
+        _, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
+        if worker_active is not False:
             return
         try:
             owner_history = _read_owner_history(bridge, owner)
@@ -875,7 +884,7 @@ def dispatch_recovery(bridge, db, ticket):
                     bridge, db, ticket, event, owner, session, generation, request_id, reason=reason
                 )
                 return False
-            _, worker_pending = _recovery_worker_status(bridge, db, ticket, owner)
+            _, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
             owner_history = _read_owner_history(bridge, owner)
             owner_unchanged = _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner)
             if not owner_unchanged and _idle_history(fallback_history) and delivery == "absent":
@@ -887,7 +896,23 @@ def dispatch_recovery(bridge, db, ticket):
                 return False
             if not owner_unchanged or not _idle_history(fallback_history):
                 raise RecoveryHistoryUnavailable("Orca fallback delivery could not be reconciled")
-            return not worker_pending
+            if worker_active is False:
+                return True
+            if delivery == "absent":
+                now = time.time()
+                with db:
+                    released = db.execute(
+                        """UPDATE upstream_recoveries SET stage='fallback_opening',request_id=NULL,prompt=NULL,
+                        delivery_generation=NULL,next_retry_at=?,updated_at=?
+                        WHERE ticket=? AND stage='fallback_dispatching' AND request_id=?""",
+                        (now + UPSTREAM_RETRY_BACKOFF_SECONDS, now, ticket, request_id),
+                    ).rowcount
+                    if released:
+                        db.execute(
+                            "UPDATE work SET generation=generation-1 WHERE ticket=? AND generation=?",
+                            (ticket, generation),
+                        )
+            return False
 
         try:
             if not can_send_fallback():
