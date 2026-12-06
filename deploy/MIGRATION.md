@@ -25,9 +25,11 @@ Use SQLite 3.51.3 or newer, or a release with the fix for corruption in write-ah
 
 Restore the private `deploy/pika.toml`, `memory/` and `.pika-feishu/` backups at the checkout root, including `bridge.json` and the SQLite sidecar files. When migrating from a deployment with hardcoded IDs, populate the private environment settings from the source configuration before cutover. Use mode `0700` for state directories and `0600` for files. If the source used Keychain, provision credentials for the target user before cutover. The bridge currently invokes `lark-cli` at `/opt/homebrew/bin/lark-cli`.
 
-When upgrading from schema 20261211, keep a consistent private database snapshot and keep Feishu intake paused for the first upgraded open. To roll back during this window, stop the new jobs and compare the upgraded database with the snapshot. Confirm that ticket state in `inbox` and dispatch and delivery records in `work`, `handoffs` and `final_intents` have not changed before restoring the snapshot and starting the 20261211 bridge.
+When upgrading from schema 20261211, stop the source jobs before taking a consistent private database snapshot. Keep Feishu intake paused until the migration is verified. The upgraded bridge can still run recovery for already-claimed tickets while intake is paused.
 
-Once work has been accepted on schema 20261212, preserve that database and recover with a bridge release that supports 20261212. It carries accepted messages, work assignments and delivery receipts into the recovered installation. Keep Feishu intake paused and compare the accepted and dispatched ticket records with the recovery database before starting the jobs. A pre-upgrade snapshot omits those records and can replay jobs already dispatched.
+Before restoring the snapshot, stop any upgraded jobs and compare the ticket, dispatch, delivery and recovery records in `inbox`, `work`, `handoffs`, `final_intents` and `upstream_recoveries` with the snapshot. Check Orca history and queues for the original and fallback sessions of already-claimed tickets to confirm that Orca accepted no new commands, including compaction, after the snapshot. Restore the snapshot and start the 20261211 bridge only after both checks pass.
+
+If work was accepted on schema 20261212 or the checks are inconclusive, preserve that database and recover with a bridge release that supports 20261212. It carries accepted messages, work assignments, recovery state and delivery receipts into the recovered installation. Keep Feishu intake paused and compare the ticket, dispatch and recovery records before restarting the jobs.
 
 ## Preview and install
 
@@ -47,4 +49,4 @@ The default configuration uses the current checkout, the selected Python, and th
 
 Exit `0` means the checks passed, `1` means a deployment check failed, and `2` means the arguments or configuration are invalid. `--live` compares installed and loaded arguments. Send one test message to the Feishu bot and look for its reply to verify that credentials and event delivery work.
 
-For a bridge that fails the smoke test, use the bridge log (`.pika-feishu/listener.log`) and doctor output to diagnose it. If the target cannot take traffic, unload its three jobs with `launchctl bootout "gui/$(id -u)/<label>"` using `local.pika.feishu`, `local.pika.sentinel`, and `local.pika.watchdog`, then restart the source jobs.
+For a bridge that fails the smoke test, use the bridge log (`.pika-feishu/listener.log`) and doctor output to diagnose it. If the target cannot take traffic, unload its three jobs with `launchctl bootout "gui/$(id -u)/<label>"` using `local.pika.feishu`, `local.pika.sentinel`, and `local.pika.watchdog`. Follow the snapshot rollback checks above before restarting from the source state.
