@@ -295,14 +295,28 @@ def _owner_session_ready(
     return False
 
 
-def _only_compact_activity(bridge, history):
-    if history.get("actionablePromptIds") or not bridge.windows.is_compact_turn(history):
+def _only_compact_queue(bridge, history):
+    if history.get("actionablePromptIds"):
         return False
     for item in history.get("queuedMessages") or ():
         text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
         if text != "/compact" and not text.startswith("/compact "):
             return False
     return True
+
+
+def _only_compact_activity(bridge, history):
+    return bridge.windows.is_compact_turn(history) and _only_compact_queue(bridge, history)
+
+
+def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner):
+    return (
+        history.get("working") is False
+        and bool(history.get("queuedMessages"))
+        and ((history.get("latestTurn") or {}).get("turn") or {}).get("state") != "running"
+        and _owner_cursor_matches(bridge, history, expected, failure_key, owner)
+        and _only_compact_queue(bridge, history)
+    )
 
 
 def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner):
@@ -484,14 +498,14 @@ def _fallback_delivery(bridge, session, history, prompt):
     return "unknown"
 
 
-def _wait_for_compaction(bridge, db, ticket, history):
+def _wait_for_compaction(bridge, db, ticket, history, *, queued=False):
     cursor = json.dumps(bridge.telemetry.history_turn_identity(history))
     now = time.time()
     with db:
         db.execute(
-            """UPDATE upstream_recoveries SET owner_turn=?,compacted=2,next_retry_at=?,
+            """UPDATE upstream_recoveries SET owner_turn=?,compacted=?,next_retry_at=?,
             updated_at=? WHERE ticket=?""",
-            (cursor, now + UPSTREAM_RETRY_BACKOFF_SECONDS, now, ticket),
+            (cursor, 5 if queued else 2, now + UPSTREAM_RETRY_BACKOFF_SECONDS, now, ticket),
         )
 
 
@@ -522,8 +536,8 @@ def dispatch_recovery(bridge, db, ticket):
     expected = json.loads(cursor) if cursor is not None else None
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
-    # State 4 reserves the attempt before sending; only history confirms its outcome.
-    if stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4):
+    # State 4 reserves the attempt before sending. State 5 waits for the queued command to start.
+    if stage == "retry_scheduled" and reason == "silent_stall" and compacted in (2, 4, 5):
         try:
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
@@ -551,7 +565,7 @@ def dispatch_recovery(bridge, db, ticket):
                     _clear_recovery(db, ticket)
                 return
         elif _only_compact_activity(bridge, owner_history):
-            if compacted == 4:
+            if compacted in (4, 5):
                 _wait_for_compaction(bridge, db, ticket, owner_history)
                 return
             if not _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
@@ -578,6 +592,12 @@ def dispatch_recovery(bridge, db, ticket):
             with db:
                 _start_fallback(db, ticket, failure_key, cursor, reason=reason)
             stage = "fallback_opening"
+        elif _waiting_for_queued_compact(bridge, owner_history, expected, failure_key, owner):
+            if compacted == 5:
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+            else:
+                _wait_for_compaction(bridge, db, ticket, owner_history, queued=True)
+            return
         else:
             with db:
                 _clear_recovery(db, ticket)
@@ -623,6 +643,9 @@ def dispatch_recovery(bridge, db, ticket):
                         return
                 elif _only_compact_activity(bridge, after_history):
                     _wait_for_compaction(bridge, db, ticket, after_history)
+                    return
+                elif _waiting_for_queued_compact(bridge, after_history, expected, failure_key, owner):
+                    _wait_for_compaction(bridge, db, ticket, after_history, queued=True)
                     return
                 else:
                     with db:

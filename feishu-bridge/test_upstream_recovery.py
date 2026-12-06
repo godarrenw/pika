@@ -1680,6 +1680,32 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.send.assert_not_called()
         self.open.assert_not_called()
 
+    def test_silent_recovery_waits_for_compact_queued_behind_unchanged_turn(self):
+        self.stall("stalled-1")
+        self.now += 5
+        message = {
+            "itemId": "compact-message",
+            "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]},
+        }
+
+        def queue_compact(session, **kwargs):
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=queue_compact) as compact:
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.send.assert_not_called()
+            self.now += 10
+            self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
+            self.histories[OWNER_CHAT]["latestTurn"]["turn"]["userItemId"] = message["itemId"]
+            self.histories[OWNER_CHAT]["items"] = [message]
+            bridge.quiet_updates(self.db, self.activity)
+        compact.assert_called_once()
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
+        self.open.assert_not_called()
+
     def test_non_owner_silent_stall_finishes_orange_without_owner_recovery(self):
         self.group_event(sender="ou_member")
         self.stall("member-stalled")

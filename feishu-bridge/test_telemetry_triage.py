@@ -281,6 +281,7 @@ class TelemetryTest(unittest.TestCase):
 
     def test_waiting_worker_follows_latest_child_before_spending_budget_on_completed_child(self):
         calls = []
+        clock = 100.0
         records = {
             "ctx_example": {
                 "dispatch": {"sessionId": CHILD},
@@ -296,8 +297,11 @@ class TelemetryTest(unittest.TestCase):
         }
 
         def cli(*args, deadline):
+            nonlocal clock
             calls.append(args[3])
             self.assertGreater(deadline, time.monotonic())
+            if args[3] == "ctx_finished":
+                clock = deadline
             return records[args[3]]
 
         def rpc(method, params, timeout):
@@ -315,6 +319,7 @@ class TelemetryTest(unittest.TestCase):
             return history(tool("apply_patch", call_id="edit-live"), spawn("ctx_deeper", "不得下钻"))
 
         with (
+            patch.object(telemetry.time, "monotonic", side_effect=lambda: clock),
             patch.object(telemetry, "_cli", side_effect=cli),
             patch.object(telemetry.orca_runtime, "call", side_effect=rpc),
         ):

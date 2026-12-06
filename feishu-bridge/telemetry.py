@@ -1948,10 +1948,14 @@ def _inspect_subworkers(
         seen.add(parent_session)
     ticket_ref = re.compile(rf"(?<![a-zA-Z0-9_]){re.escape(ticket)}(?![a-zA-Z0-9_])") if ticket else None
     tasks_by_run = {}
-    inspected = []
+    children = []
     for record in reversed(spawned[-_MAX_CHILD_WORKERS:]):
+        title = record.get("title")
+        if record.get("status"):
+            children.append({"title": title, "status": record["status"]})
+            continue
         info = {}
-        if not record.get("status") and time.monotonic() < deadline:
+        if time.monotonic() < deadline:
             try:
                 info = _inspect_dispatch(record["dispatch_id"], deadline)
             except _READ_ERRORS:
@@ -1959,13 +1963,6 @@ def _inspect_subworkers(
         verified = bool(
             ticket_ref and info.get("is_active") and _worker_matches_ticket(info, ticket_ref, tasks_by_run, deadline)
         )
-        inspected.append((record, info, verified))
-    children = []
-    for record, info, verified in inspected:
-        title = record.get("title")
-        if record.get("status"):
-            children.append({"title": title, "status": record["status"]})
-            continue
         terminal = info.get("terminal_state")
         current = {key: record[key] for key in ("model", "effort") if record.get(key)}
         current.update(info.get("launch_options") or {})
