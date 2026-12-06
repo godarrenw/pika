@@ -42,7 +42,7 @@
   "tools/test_health_playbooks.py": 1208,
   "tools/test_inbox_cards.py": 1190,
   "tools/test_nerve_digest.py": 560,
-  "tools/test_net_resilience.py": 536,
+  "tools/test_net_resilience.py": 543,
   "tools/test_patrol_engine.py": 680,
   "tools/test_pika_usage_ledger.py": 637,
   "tools/test_projects_learner.py": 625,

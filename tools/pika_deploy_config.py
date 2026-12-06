@@ -41,7 +41,7 @@ def runtime_config_path(home):
     override = os.environ.get("PIKA_CONFIG")
     if override == "":
         return None
-    return Path(override).expanduser() if override is not None else home / "deploy/pika.toml"
+    return home / Path(override).expanduser() if override is not None else home / "deploy/pika.toml"
 
 
 def load_runtime_environment(home):

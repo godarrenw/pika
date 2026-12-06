@@ -1,5 +1,6 @@
 # Save a private copy as deploy/pika.toml. Standalone runtimes use PIKA_CONFIG
 # when set, or look under PIKA_HOME (the checkout by default).
+# Relative PIKA_CONFIG paths start at PIKA_HOME.
 # Set PIKA_CONFIG="" to disable runtime loading. Explicit environment values win.
 # Pass --config to install or inspect a specific deployment.
 # Relative paths start at the checkout root. A leading ~ expands to your home.

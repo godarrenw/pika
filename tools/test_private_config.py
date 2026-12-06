@@ -20,18 +20,25 @@ def test_blank_id_and_name_never_match_incoming_messages(tmp_path):
     assert not settings["OWNER_MENTION"].search("@unrelated")
 
 
-@pytest.mark.parametrize("source", ["default", "override", "disabled"])
-def test_standalone_tools_load_private_settings_before_resolving_constants(tmp_path, source):
+@pytest.mark.parametrize("source", ["default", "override", "relative", "disabled"])
+def test_standalone_tools_load_private_settings_before_resolving_constants(tmp_path, monkeypatch, source):
     deploy = tmp_path / "deploy"
     deploy.mkdir()
-    config = tmp_path / "custom.toml" if source == "override" else deploy / "pika.toml"
+    outside = tmp_path / "other-working-directory"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    config = tmp_path / "custom.toml" if source in ("override", "relative") else deploy / "pika.toml"
     config.write_text(
         '[environment]\nPIKA_OWNER_NAME = "Example Owner"\nPIKA_OWNER_ALIASES = "Example Alias"\n',
         encoding="utf-8",
     )
     env = {"PIKA_HOME": str(tmp_path), "PIKA_OWNER_NAME": "Explicit Owner"}
-    if source != "default":
-        env["PIKA_CONFIG"] = str(config) if source == "override" else ""
+    if source == "override":
+        env["PIKA_CONFIG"] = str(config)
+    elif source == "relative":
+        env["PIKA_CONFIG"] = config.name
+    elif source == "disabled":
+        env["PIKA_CONFIG"] = ""
     with patch.dict(os.environ, env, clear=True):
         settings = runpy.run_path(private_config.__file__)
     expected = ("Explicit Owner",) if source == "disabled" else ("Explicit Owner", "Example Alias")

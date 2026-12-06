@@ -240,11 +240,18 @@ class NetworkResilienceTest(unittest.TestCase):
             )
             script.chmod(0o700)
             (Path(folder) / "sitecustomize.py").write_text(
-                "import socket\n"
+                "import os, socket, sys\n"
                 "from contextlib import nullcontext\n"
                 "socket.create_connection = lambda *args, **kwargs: nullcontext()\n"
+                "def offline(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], str):\n"
+                "        if args[0].split(os.sep)[-2:] == ['deploy', 'pika.toml']:\n"
+                "            raise AssertionError('opened deployment configuration')\n"
+                "sys.addaudithook(offline)\n"
             )
             env = {
+                "PIKA_HOME": folder,
+                "PIKA_CONFIG": "",
                 "PIKA_REAL_LARK_CLI": str(script),
                 "PIKA_LARK_INITIAL_ROUTE": "surge",
                 "PIKA_OUTBOUND_PROXY": self.proxy,
@@ -496,7 +503,7 @@ class NetworkResilienceTest(unittest.TestCase):
                 [str(shim), "im", "+chat-list"],
                 capture_output=True,
                 timeout=3,
-                env={"PIKA_REAL_LARK_CLI": relative_dir + "/lark-cli"},
+                env={"PIKA_HOME": folder, "PIKA_CONFIG": "", "PIKA_REAL_LARK_CLI": relative_dir + "/lark-cli"},
             )
         self.assertEqual(result.returncode, 126)
         self.assertIn(b"resolves to the outbound shim", result.stderr)
