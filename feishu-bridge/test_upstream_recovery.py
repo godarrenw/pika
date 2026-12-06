@@ -1343,6 +1343,7 @@ class RecoveryTest(unittest.TestCase):
         self.failure("original")
         with self.db:
             self.db.execute("ALTER TABLE upstream_recoveries DROP COLUMN retry_worker")
+            self.db.execute("ALTER TABLE upstream_recoveries DROP COLUMN compact_operation_id")
         self.db.close()
         self.db = bridge.open_bridge()
         self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (20261212,))
@@ -1388,7 +1389,7 @@ class RecoveryTest(unittest.TestCase):
         self.db = bridge.open_bridge()
         with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
             bridge.quiet_updates(self.db)
-        self.assertEqual(self.send.call_args.args, (OWNER_CHAT, "Continue the original ticket", request_id))
+        self.send.assert_called_once_with(OWNER_CHAT, "Continue the original ticket", request_id)
         self.assertEqual(self.state()[0], "retried")
         self.assertEqual(
             self.db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone(),
@@ -1747,14 +1748,19 @@ class SilentStallRecoveryTest(RecoveryTest):
     def test_silent_stall_compact_timeout_defers_once_then_escalates_to_hot_standby(self):
         self.stall("stalled-1")
         self.now += 5
+        operation_id = "compact-operation-example"
 
         def compact_timeout(session, **kwargs):
+            kwargs["send_fn"](session, "/compact")
             self.histories[OWNER_CHAT] = {
                 "working": True,
                 "fence": 9,
                 "queuedMessages": [],
                 "hasOlder": False,
                 "latestTurn": {"itemId": "compact-stuck", "turn": {"turnId": "compact-turn-9", "userItemId": "u-c"}},
+                "submissions": [
+                    {"clientMessageId": operation_id, "providerItemId": "u-c", "dispatchState": "accepted"}
+                ],
                 "items": [
                     {
                         "itemId": "u-c",
@@ -1764,9 +1770,13 @@ class SilentStallRecoveryTest(RecoveryTest):
             }
             return {"action": "timeout", "reason": "wait_timeout"}
 
-        with patch.object(windows, "compact_session", side_effect=compact_timeout) as compact_mock:
+        with (
+            patch.object(windows, "compact_session", side_effect=compact_timeout) as compact_mock,
+            patch.object(windows, "send", return_value={"chat": {"operationId": operation_id}}) as submit,
+        ):
             bridge.quiet_updates(self.db, self.activity)
         compact_mock.assert_called_once()
+        submit.assert_called_once_with(OWNER_CHAT, "/compact")
         self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
         self.assertEqual(
             self.db.execute("SELECT compacted FROM upstream_recoveries WHERE ticket=?", (TICKET,)).fetchone(), (2,)
@@ -1789,7 +1799,7 @@ class SilentStallRecoveryTest(RecoveryTest):
         self.open.assert_called_once()
         self.send.assert_called_once()
 
-    def test_silent_stall_keeps_ticket_in_original_window_until_compaction_stops(self):
+    def test_restarted_recovery_never_cancels_manual_compaction_without_receipt(self):
         self.stall("stalled-1")
         self.now += 5
         self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn", working=True)
@@ -1804,11 +1814,19 @@ class SilentStallRecoveryTest(RecoveryTest):
         ]
         with self.db:
             self.db.execute(
-                "UPDATE upstream_recoveries SET compacted=2,owner_turn=? WHERE ticket=?",
-                (json.dumps(telemetry.history_turn_identity(history)), TICKET),
+                "UPDATE upstream_recoveries SET compacted=4,updated_at=? WHERE ticket=?",
+                (self.now, TICKET),
             )
-        with patch.object(windows.orca_runtime, "mutate_session", return_value={"cancelled": True}):
+        self.db.close()
+        self.db = bridge.open_bridge()
+        with patch.object(windows.orca_runtime, "mutate_session") as cancel:
             bridge.quiet_updates(self.db, self.activity)
+            self.now += 10
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
+            self.now += 50
+            bridge.quiet_updates(self.db, self.activity)
+        cancel.assert_not_called()
         self.assertEqual(self.state()[0], "fused_uncertain")
         self.assertEqual(
             self.db.execute("SELECT owner_chat FROM work WHERE ticket=?", (TICKET,)).fetchone(), (OWNER_CHAT,)

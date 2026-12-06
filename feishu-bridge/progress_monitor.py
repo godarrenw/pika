@@ -96,7 +96,8 @@ def recovery_schema(db):
         ticket TEXT PRIMARY KEY, stage TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         next_retry_at REAL NOT NULL DEFAULT 0, fallback_session TEXT, updated_at REAL NOT NULL,
         failed_turn TEXT, request_id TEXT, prompt TEXT, delivery_generation INTEGER, owner_turn TEXT,
-        reason TEXT NOT NULL DEFAULT 'network_error', compacted INTEGER NOT NULL DEFAULT 0, retry_worker TEXT)""")
+        reason TEXT NOT NULL DEFAULT 'network_error', compacted INTEGER NOT NULL DEFAULT 0,
+        retry_worker TEXT, compact_operation_id TEXT)""")
     columns = {column[1] for column in db.execute("PRAGMA table_info(upstream_recoveries)")}
     if "owner_turn" not in columns:
         db.execute("ALTER TABLE upstream_recoveries ADD COLUMN owner_turn TEXT")
@@ -106,6 +107,8 @@ def recovery_schema(db):
         db.execute("ALTER TABLE upstream_recoveries ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
     if "retry_worker" not in columns:
         db.execute("ALTER TABLE upstream_recoveries ADD COLUMN retry_worker TEXT")
+    if "compact_operation_id" not in columns:
+        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN compact_operation_id TEXT")
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='clear_terminal_upstream_recovery'").fetchone():
         db.execute("DROP TRIGGER clear_terminal_upstream_recovery")
     db.execute("""CREATE TRIGGER IF NOT EXISTS clear_closed_upstream_recovery
@@ -322,6 +325,21 @@ def _only_compact_queue(bridge, history):
 
 def _only_compact_activity(bridge, history):
     return bridge.windows.is_compact_turn(history) and _only_compact_queue(bridge, history)
+
+
+def _compact_turn_matches_operation(history, operation_id):
+    turn = (history.get("latestTurn") or {}).get("turn") or {}
+    user_item = turn.get("userItemId")
+    if not operation_id or not user_item:
+        return False
+    if user_item == "orca:" + operation_id:
+        return True
+    return any(
+        isinstance(entry, dict)
+        and operation_id in (entry.get("clientMessageId"), entry.get("queuedMessageId"))
+        and user_item == (entry.get("providerItemId") or "orca:" + (entry.get("clientMessageId") or ""))
+        for entry in history.get("submissions") or ()
+    )
 
 
 def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner):
@@ -563,14 +581,26 @@ def dispatch_recovery(bridge, db, ticket):
     event = json.loads(raw)
     row = db.execute(
         """SELECT stage,fallback_session,request_id,prompt,delivery_generation,
-        failed_turn,owner_turn,reason,compacted,updated_at,retry_worker FROM upstream_recoveries WHERE ticket=?""",
+        failed_turn,owner_turn,reason,compacted,updated_at,retry_worker,compact_operation_id
+        FROM upstream_recoveries WHERE ticket=?""",
         (ticket,),
     ).fetchone()
     if not row or row[0] not in _RECOVERY_PENDING:
         return
-    stage, session, request_id, prompt, generation, failure_key, cursor, reason, compacted, updated_at, retry_worker = (
-        row
-    )
+    (
+        stage,
+        session,
+        request_id,
+        prompt,
+        generation,
+        failure_key,
+        cursor,
+        reason,
+        compacted,
+        updated_at,
+        retry_worker,
+        compact_operation_id,
+    ) = row
     reason = reason or "network_error"
     compacted = compacted or 0
     did_compact = compacted == 1
@@ -628,7 +658,7 @@ def dispatch_recovery(bridge, db, ticket):
             if expired:
                 _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
                 return
-            if compacted in (4, 5):
+            if compacted in (4, 5) or not _compact_turn_matches_operation(owner_history, compact_operation_id):
                 _wait_for_compaction(bridge, db, ticket, owner_history)
                 return
             if not _owner_cursor_matches(bridge, owner_history, expected, failure_key, owner):
@@ -694,16 +724,31 @@ def dispatch_recovery(bridge, db, ticket):
                 cursor = json.dumps(expected)
                 with db:
                     db.execute(
-                        """UPDATE upstream_recoveries SET compacted=4,owner_turn=?,updated_at=?
+                        """UPDATE upstream_recoveries SET compacted=4,owner_turn=?,updated_at=?,compact_operation_id=NULL
                         WHERE ticket=?""",
                         (cursor, time.time(), ticket),
                     )
+
+                def send_compact(session, text):
+                    receipt = bridge.windows.send(session, text)
+                    chat = receipt.get("chat") if isinstance(receipt, dict) else None
+                    operation_id = chat.get("operationId") if isinstance(chat, dict) else None
+                    if isinstance(operation_id, str) and operation_id:
+                        with db:
+                            db.execute(
+                                """UPDATE upstream_recoveries SET compact_operation_id=?
+                                WHERE ticket=? AND stage='retry_scheduled' AND compacted=4""",
+                                (operation_id, ticket),
+                            )
+                    return receipt
+
                 compact_res = bridge.windows.compact_session(
                     owner,
                     db=db,
                     wait_timeout=SILENT_STALL_COMPACT_TIMEOUT_SECONDS,
                     force=True,
                     expected_turn=expected,
+                    send_fn=send_compact,
                 )
                 if (compact_res or {}).get("reason") in ("turn_changed", "busy", "already_compacted_turn"):
                     with db:
