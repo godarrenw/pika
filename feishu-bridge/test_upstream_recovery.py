@@ -1534,8 +1534,10 @@ class OrcaRecoverySendTest(unittest.TestCase):
 
 
 class SilentStallRecoveryTest(RecoveryTest):
-    def accept_compaction(self, session, send_fn, operation_id="compact-operation-example"):
-        receipt = {"orcaSessionId": session, "chat": {"operationId": operation_id}}
+    def accept_compaction(
+        self, session, send_fn, operation_id="compact-operation-example", *, delivery="admitted_submitted"
+    ):
+        receipt = {"orcaSessionId": session, "chat": {"operationId": operation_id}, "delivery": delivery}
         with patch.object(windows, "cli", return_value={"status": "accepted", "receipt": receipt}) as cli:
             send_fn(session, "/compact")
         cli.assert_called_once_with("agent", "send", "orca_session_id:" + session, "/compact")
@@ -1917,7 +1919,7 @@ class SilentStallRecoveryTest(RecoveryTest):
             self.send.assert_not_called()
             self.now += 10
             manual = {"itemId": "manual-message", "body": message["body"]}
-            self.set_history(OWNER_CHAT, "manual-item", working=True, queued=[message])
+            self.set_history(OWNER_CHAT, "manual-item", working=True, queued=[{"body": message["body"]}])
             history = self.histories[OWNER_CHAT]
             history["latestTurn"]["turn"]["userItemId"] = manual["itemId"]
             history["items"] = [manual]
@@ -1962,6 +1964,9 @@ class SilentStallRecoveryTest(RecoveryTest):
             patch.object(windows.orca_runtime, "mutate_session") as mutate,
         ):
             bridge.quiet_updates(self.db, self.activity)
+            self.histories[OWNER_CHAT]["queuedMessages"].append(
+                {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "Follow up"}]}}
+            )
             self.now += 10
             bridge.quiet_updates(self.db, self.activity)
             self.assertEqual(self.state(), ("retry_scheduled", 1, self.now + 10, None))
@@ -1983,6 +1988,44 @@ class SilentStallRecoveryTest(RecoveryTest):
         mutate.assert_not_called()
         self.send.assert_not_called()
         self.open.assert_not_called()
+
+    def test_completed_queued_compaction_survives_worker_lookup_outage_at_deadline(self):
+        from test_telemetry_triage import cli_result
+
+        self.stall("stalled-1")
+        self.now += 5
+        message = {"body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": "/compact"}]}}
+
+        def queue_compact(session, **kwargs):
+            message["itemId"] = self.accept_compaction(session, kwargs["send_fn"], delivery="admitted_queued")
+            self.histories[session]["queuedMessages"] = [message]
+            return {"action": "timeout"}
+
+        with patch.object(windows, "compact_session", side_effect=queue_compact):
+            bridge.quiet_updates(self.db, self.activity)
+        self.set_history(OWNER_CHAT, "compact-item", turn="compact-turn")
+        completed = self.histories[OWNER_CHAT]
+        completed["latestTurn"]["turn"].update(userItemId=message["itemId"], state="completed")
+        completed["items"] = [message]
+        with self.db:
+            self.db.execute("UPDATE work SET worker='dispatch:ctx_example' WHERE ticket=?", (TICKET,))
+        self.db.close()
+        self.db = bridge.open_bridge()
+        self.now += 60
+        with patch.object(telemetry.subprocess, "run", side_effect=OSError("worker lookup unavailable")):
+            self.histories[OWNER_CHAT] = {}
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+            self.histories[OWNER_CHAT] = completed
+            bridge.quiet_updates(self.db, self.activity)
+            self.assertEqual(self.state()[:2], ("retry_scheduled", 1))
+        self.send.assert_not_called()
+
+        with patch.object(telemetry.subprocess, "run", return_value=cli_result({"dispatch": {"status": "completed"}})):
+            bridge.quiet_updates(self.db, self.activity)
+        self.assertEqual(self.state(), ("retried", 1, 0, None))
+        self.send.assert_called_once()
+        self.assertIn("已先执行 /compact", self.send.call_args.args[1])
 
     def test_running_compaction_at_deadline_reports_uncertainty_without_cancellation(self):
         self.stall("stalled-1")

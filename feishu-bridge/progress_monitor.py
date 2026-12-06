@@ -342,14 +342,28 @@ def _compact_turn_matches_operation(history, operation_id):
     )
 
 
-def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner):
-    return (
+def _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, operation_id):
+    same_idle_turn = (
         history.get("working") is False
-        and bool(history.get("queuedMessages"))
         and ((history.get("latestTurn") or {}).get("turn") or {}).get("state") != "running"
         and _owner_cursor_matches(bridge, history, expected, failure_key, owner)
-        and _only_compact_queue(bridge, history)
+        and not history.get("actionablePromptIds")
     )
+    for item in history.get("queuedMessages") or ():
+        if item.get("state") == "returned":
+            continue
+        text = bridge.windows._item_visible_text(item.get("body") or {}).strip().lower()
+        if text != "/compact" and not text.startswith("/compact "):
+            continue
+        if same_idle_turn or (
+            operation_id
+            and (
+                operation_id in (item.get("messageId"), item.get("clientMessageId"))
+                or item.get("itemId") == "orca:" + operation_id
+            )
+        ):
+            return True
+    return False
 
 
 def _owner_ready_for_fallback(bridge, owner_history, expected, failure_key, owner):
@@ -616,16 +630,13 @@ def dispatch_recovery(bridge, db, ticket):
     if stage == "retry_scheduled":
         worker, worker_active = _recovery_worker_status(bridge, db, ticket, owner)
         if worker_active is not False:
-            # Real worker activity takes precedence. A confirmed queued compact can expire during an outage.
+            # Real worker activity takes precedence. A persisted queue marker may be stale.
             if expired and worker_active is None:
-                queued = compacted == 5
-                if compacted == 4:
-                    try:
-                        history = _read_owner_history(bridge, owner)
-                        queued = _waiting_for_queued_compact(bridge, history, expected, failure_key, owner)
-                    except RecoveryHistoryUnavailable:
-                        pass
-                if queued:
+                try:
+                    history = _read_owner_history(bridge, owner)
+                except RecoveryHistoryUnavailable:
+                    return
+                if _waiting_for_queued_compact(bridge, history, expected, failure_key, owner, compact_operation_id):
                     _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             return
         retry_worker = worker or ""
@@ -636,8 +647,6 @@ def dispatch_recovery(bridge, db, ticket):
         try:
             owner_history = _read_owner_history(bridge, owner)
         except RecoveryHistoryUnavailable:
-            if expired:
-                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
             return
         if _idle_history(owner_history):
             if bridge.windows.is_compact_turn(owner_history):
@@ -667,6 +676,12 @@ def dispatch_recovery(bridge, db, ticket):
                 with db:
                     _clear_recovery(db, ticket)
                 return
+        elif _waiting_for_queued_compact(bridge, owner_history, expected, failure_key, owner, compact_operation_id):
+            if expired:
+                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
+            else:
+                _wait_for_compaction(db, ticket, cursor, queued=True)
+            return
         elif _only_compact_activity(bridge, owner_history):
             if expired:
                 _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
@@ -698,13 +713,6 @@ def dispatch_recovery(bridge, db, ticket):
             with db:
                 _start_fallback(db, ticket, failure_key, cursor, reason=reason)
             stage = "fallback_opening"
-        elif _waiting_for_queued_compact(bridge, owner_history, expected, failure_key, owner):
-            if expired:
-                # The queue may contain an indistinguishable manual /compact. Leave it for the owner to check.
-                _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
-            else:
-                _wait_for_compaction(db, ticket, cursor, queued=True)
-            return
         else:
             with db:
                 _clear_recovery(db, ticket)
@@ -803,11 +811,13 @@ def dispatch_recovery(bridge, db, ticket):
                         with db:
                             _clear_recovery(db, ticket)
                         return
+                elif _waiting_for_queued_compact(
+                    bridge, after_history, expected, failure_key, owner, compact_operation_id
+                ):
+                    _wait_for_compaction(db, ticket, cursor, queued=True)
+                    return
                 elif _only_compact_activity(bridge, after_history):
                     _wait_for_compaction(db, ticket, json.dumps(after_identity) if owned_compact else cursor)
-                    return
-                elif _waiting_for_queued_compact(bridge, after_history, expected, failure_key, owner):
-                    _wait_for_compaction(db, ticket, cursor, queued=True)
                     return
                 else:
                     with db:
