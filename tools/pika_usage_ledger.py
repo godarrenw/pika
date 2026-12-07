@@ -25,12 +25,13 @@ import sqlite3
 import subprocess
 import sys
 from typing import Any, Iterator
-from urllib.parse import urlencode
-import urllib.request
+import urllib.request  # noqa: F401
 
 if __package__:
+    from . import magpie_cursor
     from .private_config import HOME
 else:
+    import magpie_cursor
     from private_config import HOME
 
 BEIJING = timezone(timedelta(hours=8))
@@ -220,6 +221,7 @@ def open_ledger_db(path: Path = DEFAULT_LEDGER_DB) -> sqlite3.Connection:
         CREATE TRIGGER IF NOT EXISTS skip_archived_usage BEFORE INSERT ON usage_events
         WHEN EXISTS (SELECT 1 FROM usage_events_archive WHERE event_key = NEW.event_key)
         BEGIN SELECT RAISE(IGNORE); END;
+        CREATE TABLE IF NOT EXISTS usage_magpie_cursor (since_day TEXT PRIMARY KEY, last_ts_utc TEXT NOT NULL);
         """
     )
     # Install both summaries and backfill existing ledgers once, under the same writer lock.
@@ -592,57 +594,20 @@ def fetch_magpie_usage_rows(
     magpie_url: str = DEFAULT_MAGPIE_URL,
     since_dt: datetime | None = None,
     page_size: int = 500,
-    max_pages: int = 60,
+    max_pages: int = 500,
     timeout: float = 10.0,
     pagination: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch recent usage rows from local Magpie API with --noproxy semantics and early stop."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    collected: list[dict[str, Any]] = []
-    offset = 0
-    reason = None
-    pages = 0
-    for _ in range(max_pages):
-        query = urlencode({"period": "30d", "limit": page_size, "offset": offset})
-        req = urllib.request.Request(f"{magpie_url}?{query}")
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                data = json.load(resp)
-        except (OSError, ValueError):
-            reason = "fetch_error"
-            break
-        pages += 1
-        rows = data.get("rows") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            reason = "invalid_response"
-            break
-        more = data.get("has_more", data.get("hasMore"))
-        total = data.get("total")
-        if type(more) is not bool and type(total) is int:
-            more = offset + len(rows) < total
-        if not rows:
-            if more is True:
-                reason = "empty_page"
-            break
-        reached_cutoff = False
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            dt = parse_timestamp(row.get("t"))
-            if since_dt is not None and dt is not None and dt < since_dt:
-                reached_cutoff = True
-                continue
-            collected.append(row)
-        if reached_cutoff or more is False or (more is not True and len(rows) < page_size):
-            break
-        offset += len(rows)
-    else:
-        reason = "page_limit"
-    if pagination is not None:
-        pagination.update(truncated=reason is not None, reason=reason, pages=pages)
-    elif reason:
-        print(f"Magpie usage incomplete ({reason}, {pages} pages)", file=sys.stderr)
-    return collected
+    return magpie_cursor.fetch_magpie_usage_rows(
+        magpie_url=magpie_url,
+        since_dt=since_dt,
+        page_size=page_size,
+        max_pages=max_pages,
+        timeout=timeout,
+        pagination=pagination,
+        parse_ts=parse_timestamp,
+    )
 
 
 def collect_magpie_events(
@@ -919,11 +884,18 @@ def collect_all(
         work_payload=work_payload,
     )
     pagination = {"truncated": False, "reason": None, "pages": 0}
-    rows = (
-        magpie_rows
-        if magpie_rows is not None
-        else fetch_magpie_usage_rows(magpie_url=magpie_url, since_dt=since_dt, pagination=pagination)
-    )
+    if magpie_rows is not None:
+        rows, cursor_dt = magpie_rows, None
+    else:
+        rows, cursor_dt = magpie_cursor.fetch_incremental_magpie(
+            db_path,
+            since_day,
+            since_dt,
+            default_since_day=DEFAULT_SINCE_DAY,
+            fetch_fn=fetch_magpie_usage_rows,
+            magpie_url=magpie_url,
+            pagination=pagination,
+        )
     mp_events = collect_magpie_events(index, rows, since_dt=since_dt)
     snapshots = capture_agy_quota_snapshot(agy_bin=agy_bin, payload=quota_payload) if include_quota else []
 
@@ -935,6 +907,8 @@ def collect_all(
         ds_events = collect_direct_deepseek_events(usage_log_path=direct_usage_log, since_dt=since_dt, scan=scan)
         inserted = upsert_usage_events(con, tx_events + mp_events + ds_events)
         snaps_inserted = insert_quota_snapshots(con, snapshots)
+        if magpie_rows is None:
+            magpie_cursor.commit_magpie_cursor(con, since_day, rows, cursor_dt, pagination, parse_timestamp)
         total_events = con.execute("SELECT COALESCE(SUM(calls), 0) FROM usage_rollup_day").fetchone()[0]
 
     return {
