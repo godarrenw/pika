@@ -259,15 +259,25 @@ def test_retained_recall_is_not_redispatched_after_auxiliary_expiry(inbox, monke
     with monkeypatch.context() as delayed:
         delayed.setattr(type(retained), "unlink", fail_recall_unlink)
         assert message_spool.drain(bridge, db, wake, set())
+        with db:
+            db.execute("UPDATE work SET owner_chat='fixture-session'")
+        ticket = db.execute("SELECT ticket FROM inbox").fetchone()[0]
+        stop = Mock()
+        delayed.setattr(bridge.windows, "send", stop)
         assert bridge.drain_auxiliary_frame(db)
+        stop.assert_called_once()
+        assert stop.call_args.args[0] == "fixture-session"
+        assert f"请停止处理票据 {ticket}。" in stop.call_args.args[1]
         assert db.execute("SELECT state FROM inbox").fetchone() == ("done",)
         with db:
             bridge.expire_frames(db, time.time() + 2 * 86400)
         with contextlib.closing(bridge.open_bridge()) as restarted:
             assert not message_spool.drain(bridge, restarted, wake, set())
             assert not bridge.drain_auxiliary_frame(restarted)
+            assert stop.call_count == 1
             assert restarted.execute("SELECT state,payload FROM intake_frames").fetchall() == [("replayed", "")]
     assert not message_spool.drain(bridge, db, wake, set())
+    assert stop.call_count == 1
     assert db.execute("SELECT count(*) FROM intake_frames").fetchone() == (0,)
     assert not retained.exists()
 
