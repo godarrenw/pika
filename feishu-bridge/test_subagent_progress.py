@@ -362,13 +362,14 @@ class BudgetIsolationAndMultiWorkerTests(unittest.TestCase):
             if method == "agentSession.options" and sid == OWNER:
                 clock[0] += 0.35
                 return _options()
-            if method == "agentSession.history" and sid == OWNER:
-                clock[0] += 1.25
-                return pages[OWNER]
-            if method == "agentSession.history" and sid == "l1":
-                clock[0] += 1.0
-                return pages["l1"]
-            return pages[sid] if method == "agentSession.history" else _options()
+            if method == "agentSession.history":
+                elapsed = 1.10 if sid == OWNER else (1.0 if sid == "l1" else 0.0)
+                if elapsed > timeout:
+                    clock[0] += timeout
+                    raise TimeoutError(f"{method} timed out for {sid}")
+                clock[0] += elapsed
+                return pages[sid]
+            return _options()
 
         with (
             patch.object(telemetry.time, "monotonic", side_effect=lambda: clock[0]),

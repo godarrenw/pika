@@ -304,3 +304,76 @@ class ProgressHandoffEndToEndTests(unittest.TestCase):
         with patch.object(bridge, "_progress_translations", cache):
             out = bridge.progress_live_display("detail", plan_v2, "m", saved)
         self.assertEqual(out["plan_text"], "**子任务进度**\n- ✅ 子任务（已完成）\n\n" + zh_prose)
+
+    def test_handoff_while_history_unreadable_carries_across_next_readable_round(self):
+        now = [1800000000.0]
+        pages: dict[str, dict] = {}
+        records: dict[str, dict] = {}
+        tasks: list[dict] = []
+
+        def fake_cli(argv, _env, **_kw):
+            if "patch" in argv:
+                return b'{"ok":true,"data":{}}'
+            return json.dumps({"ok": True, "data": {"message_id": "om_card_unknown"}}).encode()
+
+        def activity(_ticket):
+            row = self.db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone()
+            return telemetry.inspect_live(OWNER, TICKET, worker=row[0], detailed=True)
+
+        activity.cache = {}
+
+        def step(phase_fn):
+            phase_fn()
+            now[0] += 5
+            with self.db:
+                self.db.execute("UPDATE progress_cards SET ping_at=0 WHERE ticket=?", (TICKET,))
+            bridge.quiet_updates(self.db, activity)
+            return self.db.execute(
+                "SELECT plan_text, milestone FROM progress_live WHERE ticket=?", (TICKET,)
+            ).fetchone()
+
+        def phase_a_active():
+            with self.db:
+                self.db.execute("UPDATE work SET worker=? WHERE ticket=?", ("dispatch:ctx_a", TICKET))
+            records["ctx_a"] = {"sessionId": "wa", "runId": "run_1", "taskId": "ta"}
+            tasks[:] = [{"id": "ta", "dispatchId": "ctx_a", "spec": f"Ticket {TICKET}"}]
+            pages[OWNER] = _history(_spawn("ctx_a", "A任务"), working=False)
+            pages["wa"] = _history(
+                _plan_tool([{"title": "A任务计划", "status": "in_progress"}]),
+                _msg("A关键里程碑"),
+                _tool("read_file", "running", call_id="a1"),
+                working=True,
+            )
+
+        def phase_b_takes_over_history_unreadable():
+            with self.db:
+                self.db.execute("UPDATE work SET worker=? WHERE ticket=?", ("dispatch:ctx_b", TICKET))
+            records["ctx_b"] = {"sessionId": "wb", "runId": "run_1", "taskId": "tb"}
+            tasks[:] = [
+                {"id": "ta", "dispatchId": "ctx_a", "status": "completed", "spec": f"Ticket {TICKET}"},
+                {"id": "tb", "dispatchId": "ctx_b", "spec": f"Ticket {TICKET}"},
+            ]
+            pages[OWNER] = _history(_spawn("ctx_b", "B接管"), working=False)
+            pages["wb"] = {"page": {"latestTurn": {}, "items": []}}
+
+        def phase_b_history_readable_no_plan_or_milestone():
+            pages["wb"] = _history(_tool("read_file", "running", call_id="b1"), working=True)
+
+        with (
+            patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+            patch.object(telemetry.subprocess, "run", side_effect=_worker_cli(records, tasks)),
+            patch.object(
+                telemetry.orca_runtime,
+                "call",
+                side_effect=lambda m, p, timeout: pages[p["sessionId"]] if m == "agentSession.history" else _options(),
+            ),
+            patch("time.time", side_effect=lambda: now[0]),
+        ):
+            p_a, m_a = step(phase_a_active)
+            self.assertEqual((p_a, m_a), ("**当前计划**\n- 🔄 A任务计划", "A关键里程碑"))
+
+            p_b1, m_b1 = step(phase_b_takes_over_history_unreadable)
+            self.assertEqual((p_b1, m_b1), ("**当前计划**\n- 🔄 A任务计划", "A关键里程碑"))
+
+            p_b2, m_b2 = step(phase_b_history_readable_no_plan_or_milestone)
+            self.assertEqual((p_b2, m_b2), ("**当前计划**\n- 🔄 A任务计划", "A关键里程碑"))

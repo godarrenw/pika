@@ -15,7 +15,6 @@ MAX_TOTAL_LOOKUP_SECONDS: float = 4.0
 
 _SUBWORKER_HEADER = "**子任务进度**\n"
 _PLAN_HEADER = "**当前计划**\n"
-_DELEGATION_ACTION_MARKERS = ("协调子代理", "调用 orca 命令", "运行 orca")
 _QUEUE_WAIT_PREFIX = "**队列等待状态**"
 
 
@@ -134,13 +133,6 @@ def phase_deadline(
     return target
 
 
-def is_delegation_action(action: str) -> bool:
-    """Return True when the parent has no live non-delegation tool call."""
-    if not action or not action.startswith("▶ "):
-        return True
-    return any(marker in action for marker in _DELEGATION_ACTION_MARKERS)
-
-
 def active_subworker(subworkers: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
     """Pick the highest-priority running subworker (live action > action > plan/milestone > newest)."""
     running = [child for child in reversed(subworkers) if child.get("status") == "running"]
@@ -256,10 +248,13 @@ def apply_active_child(
     detailed: bool,
     format_subworker_plan: Callable[..., str],
     sanitize_title: Callable[[Any, int | None], str],
+    parent_delegating: bool = False,
     chain_model_label: Callable[[str, str], str] | None = None,
 ) -> None:
     """Merge an active subworker's model, action, actions, plan, and milestone into target."""
-    parent_busy_own_tool = parent_running and bool(parent_action) and not is_delegation_action(parent_action)
+    parent_busy_own_tool = (
+        parent_running and bool(parent_action) and str(parent_action).startswith("▶ ") and not parent_delegating
+    )
     child_action = str(active.get("action") or "")
     child_call_id = str(active.get("call_id") or "")
 
@@ -431,7 +426,7 @@ def resolve_handoff_snapshot(
     transient_unknown = bool(live.get("worker_activity_unknown"))
     is_handoff = bool(
         rebound
-        or (cur_is_dispatch and worker != prev_worker and live.get("worker_active"))
+        or (cur_is_dispatch and worker != prev_worker and (live.get("worker_active") or transient_unknown))
         or (prev_is_dispatch and not worker)
         or (normal_terminal and prev_worker == worker and any((tool, plan, milestone, actions_text)))
     )
@@ -442,14 +437,26 @@ def resolve_handoff_snapshot(
     prev_prose_str = prev_prose or ""
 
     if transient_unknown:
+        carried_unknown = list(prev_carried_tuple) if continuing_handoff else []
         if cur_sub and not cur_prose and prev_prose_str:
             plan = f"{cur_sub}\n\n{prev_prose_str}"
+            if (is_handoff or continuing_handoff) and "plan_prose" not in carried_unknown:
+                carried_unknown.append("plan_prose")
         elif not plan and prev_plan:
             plan = prev_plan
+            if (is_handoff or continuing_handoff) and "plan" not in carried_unknown:
+                carried_unknown.append("plan")
         if not milestone and prev_milestone:
             milestone = prev_milestone
+            if (is_handoff or continuing_handoff) and "milestone" not in carried_unknown:
+                carried_unknown.append("milestone")
         if not actions_text and not tool and prev_actions:
             actions_text = prev_actions
+            if (is_handoff or continuing_handoff) and "actions_text" not in carried_unknown:
+                carried_unknown.append("actions_text")
+        if is_handoff or continuing_handoff:
+            owner_ref = effective_owner if carried_unknown else None
+            return HandoffSnapshot(plan, milestone, actions_text, False, prev_raw, tuple(carried_unknown), owner_ref)
         return HandoffSnapshot(plan, milestone, actions_text, False, prev_raw, prev_carried_tuple, prev_handoff_worker)
 
     if not (is_handoff or continuing_handoff):
