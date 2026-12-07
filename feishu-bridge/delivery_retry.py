@@ -17,6 +17,21 @@ class HandoffUncertain(RuntimeError):
     """The handoff may have succeeded and must be checked before resending."""
 
 
+def reconcile_handoff(bridge, ticket, session, prefix):
+    history = bridge.telemetry._read_history(session, time.monotonic() + 4, 100, ticket=ticket)
+    if history:
+        if (
+            bridge.progress_monitor._fallback_delivery(bridge, session, history, prefix, prefix_match=True)
+            == "delivered"
+        ):
+            return
+    else:
+        chats = bridge.windows.cli("bot", "chats", "--bot", "pika")["chats"]
+        if any(chat["id"] == session and (chat.get("lastAsked") or "").startswith(prefix) for chat in chats):
+            return
+    raise HandoffUncertain("Unconfirmed Orca send; inspect receipt before resending")
+
+
 def notice_retry(attempts):
     return _RECONCILE_ATTEMPTS, _RECONCILE_DELAYS[min(attempts, len(_RECONCILE_DELAYS)) - 1]
 

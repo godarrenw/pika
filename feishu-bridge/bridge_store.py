@@ -15,6 +15,11 @@ def is_lock_error(exc):
     return isinstance(exc, sqlite3.OperationalError) and any(word in str(exc).lower() for word in ("locked", "busy"))
 
 
+def is_retryable_write_error(exc):
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    return is_lock_error(exc) or code in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR)
+
+
 def remaining_ms(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:

@@ -42,10 +42,11 @@ def test_locked_message_survives_restart_and_replay(inbox, monkeypatch):
     db, event, received_ms = inbox
     wake = threading.Event()
     start = received_ms - 2000
+    intake = message_spool.MessageIntake(bridge, start, wake)
     path = message_spool.directory(bridge)
     db.execute("BEGIN IMMEDIATE")
-    message_spool.receive(bridge, event, start, wake)
-    message_spool.receive(bridge, event, start, wake)
+    intake.receive(event)
+    intake.receive(event)
     assert not wake.is_set()
     assert db.execute("SELECT mid FROM inbox").fetchall() == []
     files = list(path.glob("*.json"))
@@ -78,20 +79,76 @@ def test_buffered_recall_follows_message_and_ignores_unrelated_event(inbox, monk
     db, event, received_ms = inbox
     wake = threading.Event()
     start = received_ms - 2000
+    intake = message_spool.MessageIntake(bridge, start, wake)
     db.execute("BEGIN IMMEDIATE")
-    message_spool.receive(bridge, event, start, wake)
-    message_spool.receive(bridge, dict(event, sender_type="bot"), start, wake)
+    intake.receive(event)
+    intake.receive(dict(event, sender_type="bot"))
     recall = dict(event_id="recall-fixture", message_id=event["message_id"], chat_id=event["chat_id"])
-    message_spool.receive(bridge, recall, start, wake, recall=True)
+    intake.receive(recall, recall=True)
     assert len(list(message_spool.directory(bridge).glob("*.json"))) == 2
     db.rollback()
     assert message_spool.drain(bridge, db, wake)
-    ticket = db.execute("SELECT ticket FROM inbox").fetchone()[0]
-    interrupted = Mock(return_value=True)
-    monkeypatch.setattr(bridge, "interrupt_ticket", interrupted)
+    with db:
+        db.execute("UPDATE work SET owner_chat='fixture-session'")
+    stop = Mock()
+    monkeypatch.setattr(bridge.windows, "send", stop)
     assert bridge.drain_auxiliary_frame(db)
     assert db.execute("SELECT state FROM intake_frames WHERE id='recall-fixture'").fetchone() == ("done",)
-    assert interrupted.call_args.args[1] == ticket
+    assert db.execute("SELECT state FROM inbox").fetchone() == ("done",)
+    assert db.execute("SELECT count(*) FROM pending_interrupts").fetchone() == (0,)
+    intake.receive(recall, recall=True)
+    assert not bridge.drain_auxiliary_frame(db)
+    stop.assert_called_once()
+    assert stop.call_args.args[0] == "fixture-session"
+
+
+@pytest.mark.parametrize("shift_ms", [1, -30_000])
+def test_buffered_topic_order_survives_clock_shift_and_new_writer(inbox, monkeypatch, shift_ms):
+    db, event, received_ms = inbox
+    wake = threading.Event()
+    start = received_ms - 60_000
+    db.execute("BEGIN IMMEDIATE")
+    intake = message_spool.MessageIntake(bridge, start, wake)
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: received_ms * 1_000_000)
+    intake.receive(event)
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: (received_ms + shift_ms) * 1_000_000)
+    message_spool.MessageIntake(bridge, start, wake).receive(
+        dict(event, sender_id="ou_fixturemember", message_id="om_reply", root_id=event["message_id"], mentions=[])
+    )
+    db.rollback()
+    assert message_spool.drain(bridge, db, wake)
+    assert db.execute("SELECT mid,state FROM inbox ORDER BY rowid").fetchall() == [
+        ("om_buffered", "intake"),
+        ("om_reply", "intake"),
+    ]
+
+
+def test_auxiliary_consumer_retries_after_sqlite_full(inbox, monkeypatch, capsys):
+    db, event, received_ms = inbox
+    wake = threading.Event()
+    intake = message_spool.MessageIntake(bridge, received_ms - 2000, wake)
+    db.execute("BEGIN IMMEDIATE")
+    intake.receive(dict(event, content="x" * 512_000))
+    db.rollback()
+    worker = bridge.open_bridge()
+    page_count = worker.execute("PRAGMA page_count").fetchone()[0]
+    worker.execute(f"PRAGMA max_page_count={page_count}")
+    monkeypatch.setattr(bridge, "open_bridge", lambda: worker)
+    auxiliary = Mock()
+    monkeypatch.setattr(bridge, "_aux_wake", auxiliary)
+    monkeypatch.setattr(bridge, "stopping", lambda: wake.is_set())
+
+    def restore_capacity(_timeout):
+        assert db.execute("SELECT mid FROM inbox").fetchall() == []
+        assert len(list(message_spool.directory(bridge).glob("*.json"))) == 1
+        worker.execute("PRAGMA max_page_count=1073741823")
+
+    auxiliary.wait.side_effect = restore_capacity
+    bridge.drain_auxiliary(wake)
+    auxiliary.wait.assert_called_once_with(4)
+    assert db.execute("SELECT mid,state FROM inbox").fetchall() == [("om_buffered", "intake")]
+    assert list(message_spool.directory(bridge).glob("*.json")) == []
+    assert "Feishu intake replay deferred: SQLITE_FULL" in capsys.readouterr().err
 
 
 def test_spool_write_failure_is_reported_to_sdk_without_private_details(inbox, monkeypatch):
@@ -101,7 +158,7 @@ def test_spool_write_failure_is_reported_to_sdk_without_private_details(inbox, m
     db.execute("BEGIN IMMEDIATE")
     try:
         with pytest.raises(RuntimeError, match=r"^Feishu intake could not be persisted \(OSError\)$"):
-            message_spool.receive(bridge, event, received_ms - 2000, threading.Event())
+            message_spool.MessageIntake(bridge, received_ms - 2000, threading.Event()).receive(event)
     finally:
         db.rollback()
     assert db.execute("SELECT mid FROM inbox").fetchall() == []
@@ -184,7 +241,8 @@ def test_uncertainty_alerts_owner_before_and_after_exhausting_retries(inbox, mon
     assert "private launch marker" not in capsys.readouterr().err
 
 
-def test_timeout_handoff_reconciles_with_history_without_resending(inbox, monkeypatch):
+@pytest.mark.parametrize("accepted_in_queue", [False, True])
+def test_timeout_handoff_reconciles_with_history_without_resending(inbox, monkeypatch, accepted_in_queue):
     db, event, received_ms = inbox
     assert bridge.record_live(db, event, bridge.JOINED, received_ms - 2000)
     ticket = db.execute("SELECT ticket FROM inbox").fetchone()[0]
@@ -192,15 +250,24 @@ def test_timeout_handoff_reconciles_with_history_without_resending(inbox, monkey
     monkeypatch.setattr(bridge.windows, "ensure_options", Mock())
     send = Mock(side_effect=subprocess.TimeoutExpired("orca", 40))
     monkeypatch.setattr(bridge.windows, "send", send)
-    monkeypatch.setattr(
-        bridge.windows, "cli", Mock(return_value={"chats": [{"id": "fixture", "lastAsked": "newer turn"}]})
-    )
+    summary = Mock(return_value={"chats": [{"id": "fixture", "lastAsked": f"飞书收件 {ticket}/0。prompt"}]})
+    monkeypatch.setattr(bridge.windows, "cli", summary)
     with pytest.raises(subprocess.TimeoutExpired):
         bridge.hand_to_chat(db, ticket, "fixture", "prompt")
     assert db.execute("SELECT retry FROM handoffs WHERE ticket=?", (ticket,)).fetchone() == (None,)
     body = {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": f"飞书收件 {ticket}/0。prompt"}]}
-    monkeypatch.setattr(
-        bridge.telemetry, "_read_history", Mock(return_value={"items": [{"body": body}], "hasOlder": False})
-    )
+    history = Mock()
+    monkeypatch.setattr(bridge.telemetry, "_read_history", history)
+    page = {"queuedMessages": [{"messageId": "queue-item", "body": body}], "hasOlder": False}
+    for state in (None, "pending", "unknown", "rejected"):
+        page["submissions"] = [{"queuedMessageId": "queue-item", "dispatchState": state}] if state else []
+        history.return_value = page
+        with pytest.raises(bridge.delivery_retry.HandoffUncertain):
+            bridge.hand_to_chat(db, ticket, "fixture", "prompt")
+    if accepted_in_queue:
+        page["submissions"] = [{"queuedMessageId": "queue-item", "dispatchState": "accepted"}]
+    else:
+        history.return_value = {"items": [{"body": body}], "hasOlder": False}
     bridge.hand_to_chat(db, ticket, "fixture", "prompt")
+    summary.assert_not_called()
     send.assert_called_once()

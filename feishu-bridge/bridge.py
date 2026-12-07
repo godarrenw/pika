@@ -3168,7 +3168,7 @@ def deliver(db, cfg, *, routing=None):
             deferred_tickets.add(ticket)
         except Exception as exc:
             db.rollback()
-            if is_sqlite_lock_error(exc) or (isinstance(exc, sqlite3.Error) and not retry_enabled):
+            if bridge_store.is_retryable_write_error(exc) or (isinstance(exc, sqlite3.Error) and not retry_enabled):
                 raise
             if retry_enabled:
                 record_failure(db, ticket, exc)
@@ -3219,19 +3219,8 @@ def hand_to_chat(db, ticket, session, prompt):
     if not first:
         retry = db.execute("SELECT retry FROM handoffs WHERE ticket=? AND phase=?", (ticket, phase)).fetchone()[0]
         if not retry:
-            chats = windows.cli("bot", "chats", "--bot", "pika")["chats"]
-            if any(c["id"] == session and (c.get("lastAsked") or "").startswith(prefix) for c in chats):
-                return
-            history = telemetry._read_history(session, time.monotonic() + 4, 100, ticket=ticket)
-            if (
-                history
-                and progress_monitor._fallback_delivery(
-                    sys.modules[__name__], session, history, prefix, prefix_match=True
-                )
-                == "delivered"
-            ):
-                return
-            raise delivery_retry.HandoffUncertain("Unconfirmed Orca send; inspect receipt before resending")
+            delivery_retry.reconcile_handoff(sys.modules[__name__], ticket, session, prefix)
+            return
     try:
         if retry:
             windows.send(session, prompt, retry)
@@ -5344,9 +5333,11 @@ def drain_auxiliary(wake=None):
                 if drain_auxiliary_frame(db) or buffered:
                     continue
             except sqlite3.OperationalError as exc:
-                if not is_sqlite_lock_error(exc):
+                if not bridge_store.is_retryable_write_error(exc):
                     raise
                 db.rollback()
+                if not is_sqlite_lock_error(exc):
+                    print("Feishu intake replay deferred:", exc.sqlite_errorname, file=sys.stderr, flush=True)
             if stopping():
                 return
             _aux_wake.wait(4)
@@ -5889,7 +5880,7 @@ def listen_native(creds, start, wake, env):
 
     runner = None
     try:
-        receive = partial(message_spool.receive, sys.modules[__name__], start=start, wake=wake)
+        receive = message_spool.MessageIntake(sys.modules[__name__], start, wake).receive
         runner = feishu_direct.NativeFeishuWSRunner(
             creds,
             on_message=receive,

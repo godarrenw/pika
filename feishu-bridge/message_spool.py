@@ -4,7 +4,6 @@ from contextlib import closing
 import heapq
 import json
 import os
-import secrets
 import sqlite3
 import sys
 import time
@@ -36,39 +35,56 @@ def _frames(path):
         return
 
 
-def receive(bridge, event, start, wake, *, recall=False):
-    bridge.check_intake()
-    received_ms = time.time_ns() // 1_000_000
-    path = directory(bridge)
-    # Keep subsequent messages and recalls behind already buffered messages.
-    try:
-        with closing(_frames(path)) as entries:
-            buffered = next(entries, None) is not None
-    except OSError as exc:
-        raise RuntimeError(f"Feishu could not inspect the local intake queue ({type(exc).__name__})") from None
-    try:
-        if not buffered:
-            if recall:
-                bridge.accept_aux_frame(bridge.feishu_direct.RECALL_EVENT, event)
-            else:
-                bridge.receive_message_frame(event, start, wake)
+class MessageIntake:
+    """The native SDK calls one intake writer serially under the listener process lock."""
+
+    def __init__(self, bridge, start, wake):
+        self.bridge = bridge
+        self.start = start
+        self.wake = wake
+        self.path = directory(bridge)
+        self.sequence: int | None = None
+
+    def receive(self, event, *, recall=False):
+        bridge = self.bridge
+        bridge.check_intake()
+        received_ms = time.time_ns() // 1_000_000
+        # Keep subsequent messages and recalls behind already buffered messages.
+        try:
+            with closing(_frames(self.path)) as entries:
+                buffered = next(entries, None) is not None
+        except OSError as exc:
+            raise RuntimeError(f"Feishu could not inspect the local intake queue ({type(exc).__name__})") from None
+        try:
+            if not buffered:
+                if recall:
+                    bridge.accept_aux_frame(bridge.feishu_direct.RECALL_EVENT, event)
+                else:
+                    bridge.receive_message_frame(event, self.start, self.wake)
+                return
+        except sqlite3.OperationalError as exc:
+            if not bridge_store.is_retryable_write_error(exc):
+                raise
+        except bridge.IntakeBusy:
+            pass
+        if not recall and not bridge.bufferable_message(event, self.start, received_ms, bridge.config()):
             return
-    except sqlite3.OperationalError as exc:
-        if not bridge_store.is_lock_error(exc):
-            raise
-    except bridge.IntakeBusy:
-        pass
-    if not recall and not bridge.bufferable_message(event, start, received_ms, bridge.config()):
-        return
-    try:
-        path.mkdir(mode=0o700, exist_ok=True)
-        state_files.fsync_directory(path.parent)
-        target = path / f"{time.time_ns():020d}-{secrets.token_hex(8)}.json"
-        state_files.atomic_write_json(target, [event, start, received_ms, recall], mode=0o600)
-    except (OSError, ValueError) as exc:
-        # The SDK logs the exception string, including any paths on an OSError.
-        raise RuntimeError(f"Feishu intake could not be persisted ({type(exc).__name__})") from None
-    bridge._aux_wake.set()
+        try:
+            self.path.mkdir(mode=0o700, exist_ok=True)
+            state_files.fsync_directory(self.path.parent)
+            if self.sequence is None:
+                # Start after every pending frame, including ones from an earlier listener.
+                prefixes = (name.removesuffix(".json").split("-", 1)[0] for name in _frames(self.path))
+                self.sequence = max(
+                    (int(prefix) for prefix in prefixes if prefix.isascii() and prefix.isdecimal()), default=0
+                )
+            self.sequence += 1
+            target = self.path / f"{self.sequence:020d}.json"
+            state_files.atomic_write_json(target, [event, self.start, received_ms, recall], mode=0o600)
+        except (OSError, ValueError) as exc:
+            # The SDK logs the exception string, including any paths on an OSError.
+            raise RuntimeError(f"Feishu intake could not be persisted ({type(exc).__name__})") from None
+        bridge._aux_wake.set()
 
 
 def drain(bridge, db, wake):
@@ -89,6 +105,10 @@ def _drain(bridge, db, wake):
         path = directory_path / name
         try:
             event, start, received_ms, recall = json.loads(path.read_bytes())
+            if not (
+                isinstance(event, dict) and type(start) is int and type(received_ms) is int and type(recall) is bool
+            ):
+                raise ValueError("Malformed buffered message")
         except (ValueError, TypeError):
             path.rename(path.with_suffix(".invalid"))
             print("Feishu recovery found an unreadable buffered message", file=sys.stderr, flush=True)
