@@ -256,7 +256,10 @@ def record_quiet_update(
 
     level = "INFO"
     reason = None
-    if rebound:
+    if timed_out:
+        reason = "timeout_patch"
+        level = "WARNING"
+    elif rebound:
         reason = "worker_rebound"
     elif current[0] and (prev is None or not prev[0]):
         reason = "queued"
@@ -268,9 +271,6 @@ def record_quiet_update(
         reason = "bg_finished"
     elif current[2] and (prev is None or current[2] != prev[2]):
         reason = "recovery_stage"
-    elif timed_out:
-        reason = "timeout_patch"
-        level = "WARNING"
     elif retried:
         reason = "retry_patch"
         level = "WARNING"

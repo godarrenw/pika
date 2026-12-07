@@ -112,11 +112,28 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
         progress_events.record_quiet_update(bridge, None, TICKET, duration_ms=3000.0, **kwargs)
         progress_events.record_quiet_update(bridge, None, TICKET, duration_ms=3200.0, timed_out=True, **kwargs)
         progress_events.record_quiet_update(bridge, None, TICKET, duration_ms=3200.0, retried=True, **kwargs)
+        progress_events.record_quiet_update(
+            bridge,
+            None,
+            TICKET,
+            mid="om_card_slow",
+            stage=progress.FIRST_CARD_TEXT,
+            live={"queued": False, "background_tasks": []},
+            rebound=True,
+            timed_out=True,
+            duration_ms=3200.0,
+            recovery_stages=(),
+        )
 
         rows = self._rows("bridge-progress.jsonl")
         self.assertEqual(
             [(r["outcome"], r["level"]) for r in rows],
-            [("slow_patch", "INFO"), ("timeout_patch", "WARNING"), ("retry_patch", "WARNING")],
+            [
+                ("slow_patch", "INFO"),
+                ("timeout_patch", "WARNING"),
+                ("retry_patch", "WARNING"),
+                ("timeout_patch", "WARNING"),
+            ],
         )
 
     def test_receive_message_frame_binds_message_id_and_ticket_on_error(self):
@@ -315,7 +332,18 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
         direct.patch_card.side_effect = bridge.feishu_direct.DirectUnavailable("unavailable")
         cli_ok = json.dumps({"ok": True, "data": {}}).encode("utf-8")
 
+        goal_receipt = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps({"title": "测试任务", "summary": "静默更新测试"}, ensure_ascii=False)
+                    }
+                }
+            ]
+        }
+
         with (
+            patch.object(bridge.task_goal.deepseek_client, "chat_completion", return_value=(goal_receipt, None, None)),
             patch.object(bridge, "config", return_value={"owner_dm": True, "group": None}),
             patch.object(bridge, "accepts", return_value=True),
             patch.object(bridge, "verify_identity"),
@@ -326,6 +354,7 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
             progress_monitor.quiet_update(bridge, self.db, activity, TICKET, 0, progress.FIRST_CARD_TEXT, eligible)
 
         with (
+            patch.object(bridge.task_goal.deepseek_client, "chat_completion", return_value=(goal_receipt, None, None)),
             patch.object(bridge, "config", return_value={"owner_dm": True, "group": None}),
             patch.object(bridge, "accepts", return_value=True),
             patch.object(bridge, "verify_identity"),
