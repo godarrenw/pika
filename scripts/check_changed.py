@@ -286,6 +286,21 @@ def _materialize_index_snapshot(root, snapshot, raw_entries, env):
                 dest.chmod(0o755)
 
 
+def _object_dirs(root, env):
+    raw_obj = env.get("GIT_OBJECT_DIRECTORY")
+    if raw_obj:
+        primary = Path(raw_obj) if Path(raw_obj).is_absolute() else root / raw_obj
+    else:
+        rel_obj = git(root, "rev-parse", "--git-path", "objects", env=env).decode().strip()
+        primary = Path(rel_obj) if Path(rel_obj).is_absolute() else root / rel_obj
+    dirs = [str(primary.resolve())]
+    for alt in env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(os.pathsep):
+        if alt:
+            alt_path = Path(alt)
+            dirs.append(str((alt_path if alt_path.is_absolute() else root / alt_path).resolve()))
+    return dirs
+
+
 def run_staged_checks(root):
     env = _snapshot_env()
     index_path = _active_index_path(root)
@@ -293,6 +308,7 @@ def run_staged_checks(root):
         base_tmp = Path(tmpdir).resolve()
         snapshot = base_tmp / "tree"
         snapshot.mkdir()
+        frozen_index = None
         if index_path.is_file():
             frozen_index = base_tmp / "frozen.index"
             shutil.copyfile(index_path, frozen_index)
@@ -302,15 +318,17 @@ def run_staged_checks(root):
             _materialize_index_snapshot(root, snapshot, raw_entries, frozen_env)
         else:
             staged = []
+            frozen_env = dict(os.environ)
         print(f"{len(staged)} staged paths", flush=True)
-        subprocess.run(
-            ["git", "-c", "init.defaultBranch=main", "init", "-q"],
-            cwd=snapshot,
-            env=env,
-            check=True,
-            timeout=60,
-        )
-        subprocess.run(["git", "add", "-A", "-f"], cwd=snapshot, env=env, check=True, timeout=60)
+        obj_fmt = git(root, "rev-parse", "--show-object-format").decode().strip()
+        init_cmd = ["git", "-c", "init.defaultBranch=main", "init", "-q"]
+        if obj_fmt != "sha1":
+            init_cmd.append(f"--object-format={obj_fmt}")
+        subprocess.run(init_cmd, cwd=snapshot, env=env, check=True, timeout=60)
+        if frozen_index is not None:
+            alternates = snapshot / ".git" / "objects" / "info" / "alternates"
+            alternates.write_text("\n".join(_object_dirs(root, frozen_env)) + "\n", encoding="utf-8")
+            shutil.copyfile(frozen_index, snapshot / ".git" / "index")
         if not (snapshot / "scripts/ratchets/run_all.py").is_file():
             raise FileNotFoundError("staged snapshot is missing scripts/ratchets/run_all.py")
         python_paths = [path for path in staged if path.suffix == ".py"]
