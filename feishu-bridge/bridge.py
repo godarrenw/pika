@@ -42,8 +42,10 @@ if str(BASE.parent) not in sys.path:
 import card_callbacks
 import conversation
 import delivery
+import delivery_retry
 import choices
 import media
+import message_spool
 import progress
 import progress_monitor
 import progress_translation
@@ -135,7 +137,7 @@ _NATIVE_START_TIMEOUT = 45
 _FRAME_BACKLOG = 128
 _AUX_MAX_ATTEMPTS = 9
 _AUX_DEAD_LETTER_RETENTION = 7 * 86400
-DELIVERY_FAILURE_NOTICE = "delivery_failure_notice"
+DELIVERY_FAILURE_NOTICE = delivery_retry.DELIVERY_FAILURE_NOTICE
 _card_locks = tuple(threading.Lock() for _ in range(32))
 _aux_wake = threading.Event()
 _listener = None
@@ -351,6 +353,7 @@ class ListenerRuntime:
         self.children = set()
         self.card_gates = set()
         self.card_intake = BoundedExecutor(1, 1, "native-card-intake")
+        self.spool_cleanup: set[str] = set()
         self.threads = set()
         self.runner = None
 
@@ -733,7 +736,7 @@ def subscribe_filter(start_ms, owner_dm):
     )
 
 
-def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, recovery=False):
+def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, recovery=False, received_ms=None):
     if not isinstance(event, dict) or event.get("sender_type") != "user":
         return False
     event = {key: value for key, value in event.items() if not key.startswith("_")}
@@ -745,7 +748,7 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
         event["content"] = json.dumps(body, ensure_ascii=False) if body is not None else ""
     conversation.schema(db)
     created = event.get("create_time")
-    now = time.time_ns() // 1_000_000
+    now = time.time_ns() // 1_000_000 if received_ms is None else received_ms
     if not isinstance(created, str) or not re.fullmatch("[0-9]{13}", created):
         return False
     recovered_dm = recovery and event.get("chat_type") == "p2p" and event.get("chat_id") == OWNER_DM_CHAT
@@ -802,6 +805,13 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
             conversation.register(db, ticket, saved, OWNER_SCOPE)
             if can_activate_topic(event):
                 conversation.activate(db, saved)
+            if staging and not recovery and event["chat_type"] == "p2p":
+                db.execute(
+                    """UPDATE progress_cards SET message_count=message_count+1 WHERE mode='card'
+                    AND ticket IN (SELECT ticket FROM inbox WHERE state='claimed' AND
+                    json_extract(event,'$.chat_id')=?)""",
+                    (event["chat_id"],),
+                )
     return added.rowcount == 1
 
 
@@ -3159,7 +3169,7 @@ def deliver(db, cfg, *, routing=None):
             deferred_tickets.add(ticket)
         except Exception as exc:
             db.rollback()
-            if isinstance(exc, sqlite3.Error) and not retry_enabled:
+            if bridge_store.is_retryable_write_error(exc) or (isinstance(exc, sqlite3.Error) and not retry_enabled):
                 raise
             if retry_enabled:
                 record_failure(db, ticket, exc)
@@ -3170,24 +3180,10 @@ def deliver(db, cfg, *, routing=None):
 
 
 def record_failure(db, ticket, exc):
-    with db:
-        attempts = db.execute("SELECT attempts FROM inbox WHERE ticket=?", (ticket,)).fetchone()[0] + 1
-        delay = (4, 16, 60, 300)[min(attempts, 4) - 1]
-        dead = attempts > 8
-        changed = db.execute(
-            """UPDATE inbox SET attempts=?,next_retry_at=?,last_error=?,
-             state=CASE WHEN ? THEN 'dead_letter' ELSE state END
-             WHERE ticket=? AND state IN ('intake','queued','claimed','preprocessing')""",
-            (attempts, time.time() + delay, type(exc).__name__, dead, ticket),
-        ).rowcount
-        if changed and dead:
-            db.execute(
-                """INSERT OR IGNORE INTO intake_frames(kind,id,payload,state,stamp)
-                VALUES (?,?,?,'pending',?)""",
-                (DELIVERY_FAILURE_NOTICE, ticket, json.dumps({"ticket": ticket}), time.time()),
-            )
-    if changed and dead:
+    dead, queued = delivery_retry.record_failure(db, ticket, exc)
+    if queued:
         _aux_wake.set()
+    if dead:
         with contextlib.suppress(IntakeBusy):
             schedule_typing_cleanup(db, ticket)
         release_task_totem(db, ticket)
@@ -3224,10 +3220,8 @@ def hand_to_chat(db, ticket, session, prompt):
     if not first:
         retry = db.execute("SELECT retry FROM handoffs WHERE ticket=? AND phase=?", (ticket, phase)).fetchone()[0]
         if not retry:
-            chats = windows.cli("bot", "chats", "--bot", "pika")["chats"]
-            if any(c["id"] == session and (c.get("lastAsked") or "").startswith(prefix) for c in chats):
-                return
-            raise RuntimeError("Unconfirmed Orca send; inspect receipt before resending")
+            delivery_retry.reconcile_handoff(sys.modules[__name__], ticket, session, prefix)
+            return
     try:
         if retry:
             windows.send(session, prompt, retry)
@@ -5184,18 +5178,9 @@ def process_auxiliary(key, payload, *, propagate=False):
             return False
         if key == UNSUPPORTED_NOTICE:
             return notice(event, "这类消息暂时读不了，可以发文字、图片或文件。", "unsupported")
-        if key == DELIVERY_FAILURE_NOTICE:
-            return progress.request(
-                lark(
-                    "im",
-                    "+messages-send",
-                    "--user-id",
-                    OWNER,
-                    "--idempotency-key",
-                    progress.digest(event["ticket"] + "/dead"),
-                    "--text=一条收件多次投递失败，请查看收件记录。",
-                ),
-                environment(),
+        if key in delivery_retry.NOTICE_KINDS:
+            return delivery_retry.send_notice(
+                sys.modules[__name__], event, pending=key == delivery_retry.DELIVERY_PENDING_NOTICE
             )
         with contextlib.closing(open_bridge()) as db:
             if key in doc_comments.EVENT_TYPES:
@@ -5281,8 +5266,8 @@ def persist_frame(db, kind, payload):
         if (
             db.execute(
                 """SELECT count(*) FROM intake_frames
-                WHERE state='pending' AND kind!=?""",
-                (DELIVERY_FAILURE_NOTICE,),
+                WHERE state='pending' AND kind NOT IN (?,?)""",
+                delivery_retry.NOTICE_KINDS,
             ).fetchone()[0]
             >= _FRAME_BACKLOG
         ):
@@ -5335,24 +5320,28 @@ def accept_aux_frame(kind, payload):
     _aux_wake.set()
 
 
-def drain_auxiliary():
+def drain_auxiliary(wake=None):
     # A single resident consumer keeps heap use fixed and resumes committed frames after restart.
     with contextlib.closing(open_bridge()) as db:
         next_expiry = time.monotonic()
+        cleanup_pending = _listener.spool_cleanup if _listener is not None else set()
         while True:
             _aux_wake.clear()
             try:
+                buffered = wake is not None and message_spool.drain(sys.modules[__name__], db, wake, cleanup_pending)
                 now = time.monotonic()
                 if now >= next_expiry:
                     with db:
                         expire_frames(db)
                     next_expiry = now + 3600
-                if drain_auxiliary_frame(db):
+                if drain_auxiliary_frame(db) or buffered:
                     continue
             except sqlite3.OperationalError as exc:
-                if not is_sqlite_lock_error(exc):
+                if not bridge_store.is_retryable_write_error(exc):
                     raise
                 db.rollback()
+                if not is_sqlite_lock_error(exc):
+                    print("Feishu intake replay deferred:", exc.sqlite_errorname, file=sys.stderr, flush=True)
             if stopping():
                 return
             _aux_wake.wait(4)
@@ -5380,7 +5369,9 @@ def drain_auxiliary_frame(db):
             process_auxiliary(kind, json.loads(raw), propagate=True)
     except Exception as exc:
         attempts += 1
-        dead = attempts >= _AUX_MAX_ATTEMPTS or isinstance(exc, (json.JSONDecodeError, progress.Rejected))
+        alert = kind in delivery_retry.NOTICE_KINDS
+        limit, delay = delivery_retry.notice_retry(attempts) if alert else (_AUX_MAX_ATTEMPTS, 4)
+        dead = attempts >= limit or isinstance(exc, (json.JSONDecodeError, progress.Rejected))
         error = type(exc).__name__
         now = time.time()
         diagnostics = dead_letter_payload(error, attempts) if dead else None
@@ -5393,7 +5384,7 @@ def drain_auxiliary_frame(db):
                     "dead_letter" if dead else "pending",
                     attempts,
                     error,
-                    0 if dead else now + 4,
+                    0 if dead else now + delay,
                     now if dead else None,
                     diagnostics,
                     kind,
@@ -5401,7 +5392,7 @@ def drain_auxiliary_frame(db):
                 ),
             )
         print(
-            f"Feishu auxiliary frame {'dead-lettered' if dead else 'deferred'}:",
+            f"Feishu {'delivery alert' if alert else 'auxiliary frame'} {'dead-lettered' if dead else 'deferred'}:",
             type(exc).__name__,
             file=sys.stderr,
             flush=True,
@@ -5462,33 +5453,44 @@ def persist_cli_frame(fn, *args):
             check_intake()
 
 
-def accept_message(db, event, start, wake):
+def bufferable_message(event, start, received_ms, cfg):
+    stamp = event.get("create_time")
+    if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{13}", stamp):
+        return False
+    if not max(start, received_ms - 300000) <= int(stamp) <= received_ms + 30000:
+        return False
+    if event.get("message_type") in UNSUPPORTED_TYPES:
+        return unsupported_message(event, cfg)
+    # Topic membership is verified against SQLite when replaying the frame.
+    candidate = dict(event, _verified_topic=bool(event.get("root_id") or event.get("thread_id")))
+    return accepts(candidate, cfg.get("group"), cfg.get("owner_dm"))
+
+
+UNSUPPORTED_TYPES = ("media", "sticker", "interactive", "share_chat", "share_user")
+
+
+def unsupported_message(event, cfg):
+    return (
+        event.get("sender_id") == OWNER
+        and (event.get("chat_id") == OWNER_DM_CHAT or event.get("chat_id") in AUTO_TOPIC_GROUPS)
+        and accepts(dict(event, message_type="text", content="附件"), cfg.get("group"), cfg.get("owner_dm"))
+    )
+
+
+def accept_message(db, event, start, wake, *, received_ms=None):
     cfg = config()
     kind = event.get("message_type")
     health(last_event_ts=time.time())
-    if kind in ("media", "sticker", "interactive", "share_chat", "share_user"):
-        if (
-            event.get("sender_id") == OWNER
-            and (event.get("chat_id") == OWNER_DM_CHAT or event.get("chat_id") in AUTO_TOPIC_GROUPS)
-            and accepts(dict(event, message_type="text", content="附件"), cfg.get("group"), cfg.get("owner_dm"))
-            and str(event.get("create_time", "")).isdigit()
-            and max(start, time.time() * 1000 - 300000) <= int(event["create_time"]) <= time.time() * 1000 + 30000
-        ):
+    if kind in UNSUPPORTED_TYPES:
+        now = time.time_ns() // 1_000_000 if received_ms is None else received_ms
+        if bufferable_message(event, start, now, cfg):
             # The notice uses a stable message-derived key and can resume after restart.
             reference = {field: event[field] for field in ("message_id", "chat_id", "chat_type")}
             persist_frame(db, UNSUPPORTED_NOTICE, reference)
             _aux_wake.set()
         return
-    if not record_live(db, event, cfg.get("group"), start, cfg.get("owner_dm"), staging=True):
+    if not record_live(db, event, cfg.get("group"), start, cfg.get("owner_dm"), staging=True, received_ms=received_ms):
         return
-    if event["chat_type"] == "p2p":
-        with db:
-            db.execute(
-                """UPDATE progress_cards SET message_count=message_count+1 WHERE mode='card'
-                AND ticket IN (SELECT ticket FROM inbox WHERE state='claimed' AND
-                json_extract(event,'$.chat_id')=?)""",
-                (event["chat_id"],),
-            )
     wake.set()
     _progress_wake.set()
     if event["chat_type"] == "p2p" or mentioned(event) or event["chat_id"] in AUTO_TOPIC_GROUPS:
@@ -5880,11 +5882,13 @@ def listen_native(creds, start, wake, env):
 
     runner = None
     try:
+        cleanup_pending = _listener.spool_cleanup if _listener is not None else None
+        receive = message_spool.MessageIntake(sys.modules[__name__], start, wake, cleanup_pending).receive
         runner = feishu_direct.NativeFeishuWSRunner(
             creds,
-            on_message=lambda event: receive_message_frame(event, start, wake),
+            on_message=receive,
             on_card_action=lambda event: receive_native_card_frame(event, start, wake, runner.after_response),
-            on_recalled=partial(accept_aux_frame, feishu_direct.RECALL_EVENT),
+            on_recalled=partial(receive, recall=True),
             on_reaction=partial(accept_aux_frame, feishu_direct.REACTION_EVENT),
             on_menu=partial(accept_aux_frame, feishu_direct.MENU_EVENT),
             on_doc_comment=partial(accept_aux_frame, feishu_direct.DOC_COMMENT_EVENT),
@@ -5963,7 +5967,8 @@ def listen_locked(db, *, allow_cli_fallback=False):
     start_listener_thread(pump, wake)
     start_listener_thread(recover_owner_dm, wake)
     start_listener_thread(monitor_progress, _progress_wake)
-    start_listener_thread(drain_auxiliary)
+    message_spool.prepare(sys.modules[__name__])
+    start_listener_thread(drain_auxiliary, wake)
     start_listener_thread(sync_owner_bot_menu, cfg)
     if native:
         try:

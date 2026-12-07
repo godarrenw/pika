@@ -2606,10 +2606,10 @@ class BridgeIntegrationTest(unittest.TestCase):
             patch.object(bridge._acks, "submit", side_effect=bridge.IntakeBusy),
             patch.object(bridge, "_runtime_wake", threading.Event()),
         ):
-            for index in range(9):
-                bridge.record_failure(self.db, TICKET, TimeoutError())
+            for index, due in enumerate((1004, 1016, 1060, 1300, 1300, 1300, 1300, 1300, 0)):
+                bridge.record_failure(self.db, TICKET, ValueError())
                 attempts, retry, state = self.db.execute("SELECT attempts,next_retry_at,state FROM inbox").fetchone()
-                self.assertEqual((attempts, retry), (index + 1, 1000 + (4, 16, 60, 300)[min(index, 3)]))
+                self.assertEqual((attempts, retry), (index + 1, due))
             self.assertEqual(state, "dead_letter")
             self.assertEqual(
                 self.db.execute("SELECT kind,id,state FROM intake_frames").fetchall(),
@@ -2655,7 +2655,7 @@ class BridgeIntegrationTest(unittest.TestCase):
                 release.set()
                 self.assertTrue(wake.wait(2))
 
-    def test_native_handlers_commit_before_return_and_surface_retryable_locks(self):
+    def test_native_handlers_commit_or_spool_before_return(self):
         wake = threading.Event()
         start = int(self.event["create_time"])
         handlers = {}
@@ -2683,8 +2683,8 @@ class BridgeIntegrationTest(unittest.TestCase):
                 self.assertEqual((stored[0], json.loads(stored[1])["event"]["comment_id"]), ("pending", "c1"))
                 with self.db:
                     self.db.execute("BEGIN IMMEDIATE")
+                    handlers["on_message"](dict(event, message_id="om_locked", event_id="locked"))
                     for handler, frame in (
-                        ("on_message", dict(event, message_id="om_locked", event_id="locked")),
                         ("on_menu", {"event_id": "menu1"}),
                         (
                             "on_card_action",
@@ -2701,7 +2701,7 @@ class BridgeIntegrationTest(unittest.TestCase):
                             with self.assertRaises(sqlite3.OperationalError):
                                 handlers[handler](frame)
                 self.assertIsNone(reader.execute("SELECT 1 FROM inbox WHERE mid='om_locked'").fetchone())
-                handlers["on_message"](dict(event, message_id="om_locked", event_id="locked"))
+                bridge.message_spool.drain(bridge, self.db, wake, set())
                 self.assertIsNotNone(reader.execute("SELECT 1 FROM inbox WHERE mid='om_locked'").fetchone())
 
     def test_media_slot_survives_failed_submission_and_worker_open(self):

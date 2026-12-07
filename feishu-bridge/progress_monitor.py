@@ -609,24 +609,40 @@ def _record_fallback_delivered(
         _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
 
 
-def _fallback_delivery(bridge, session, history, prompt):
+def _fallback_delivery(bridge, session, history, prompt, *, prefix_match=False):
     page = history
     deadline = time.monotonic() + 4
     unresolved = False
     for _ in range(3):
-        queue = [item for item in page.get("queuedMessages") or () if item.get("state") != "returned"]
+        items = [(item, False) for item in page.get("items", [])]
+        queue = [(item, True) for item in page.get("queuedMessages") or () if item.get("state") != "returned"]
         submissions = {
             item.get("providerItemId") or "orca:" + item.get("clientMessageId", ""): item.get("dispatchState")
             for item in page.get("submissions", [])
         }
-        for item in (*page.get("items", []), *queue):
+        queued_submissions = {
+            key: submission.get("dispatchState")
+            for submission in page.get("submissions", [])
+            for key in (submission.get("queuedMessageId"), submission.get("clientMessageId"))
+            if key
+        }
+        for item, queued in items + queue:
             body = item.get("body") or {}
-            if body.get("role") != "user" or bridge.telemetry._visible_message_text(body) != prompt:
+            if body.get("role") != "user":
+                continue
+            text = bridge.telemetry._visible_message_text(body)
+            if not (text.startswith(prompt) if prefix_match else text == prompt):
                 continue
             state = submissions.get(item.get("itemId"))
-            if state in ("pending", "unknown"):
+            if queued:
+                state = queued_submissions.get(
+                    item.get("messageId"), queued_submissions.get(item.get("clientMessageId"), state)
+                )
+            if state == "rejected":
+                continue
+            if state in ("pending", "unknown") or (prefix_match and queued and state != "accepted"):
                 unresolved = True
-            elif state != "rejected":
+            else:
                 return "delivered"
         if page.get("hasOlder") is False:
             return "unknown" if unresolved else "absent"
