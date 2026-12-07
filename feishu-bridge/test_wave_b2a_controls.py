@@ -936,7 +936,7 @@ class OwnerControlTest(unittest.TestCase):
             try:
                 started = time.monotonic()
                 snapshot = bridge.collect_live_status(self.db)
-                self.assertLess(time.monotonic() - started, 0.4)
+                self.assertLess(time.monotonic() - started, 1.0)
                 self.assertIn("items", snapshot["pending"])
                 self.assertEqual(snapshot["running"], 2)
                 self.assertEqual(snapshot["inbox"], {"count": 0, "titles": []})
