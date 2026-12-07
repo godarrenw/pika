@@ -73,6 +73,7 @@ class AttributionIndex:
     native_to_orca: dict[str, str]  # native_id / conv_id / thread_id -> orca_session_id
     native_role: dict[str, str]  # native_id -> attribution role (pika_chat/pika_worker/pika_subagent)
     agy_conversations: dict[str, str]  # conv_id -> attribution role
+    complete: bool = True
 
 
 def normalize_model_name(raw: str | None) -> str:
@@ -221,9 +222,13 @@ def open_ledger_db(path: Path = DEFAULT_LEDGER_DB) -> sqlite3.Connection:
         CREATE TRIGGER IF NOT EXISTS skip_archived_usage BEFORE INSERT ON usage_events
         WHEN EXISTS (SELECT 1 FROM usage_events_archive WHERE event_key = NEW.event_key)
         BEGIN SELECT RAISE(IGNORE); END;
-        CREATE TABLE IF NOT EXISTS usage_magpie_cursor (since_day TEXT PRIMARY KEY, last_ts_utc TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS usage_magpie_cursor (
+            since_day TEXT PRIMARY KEY, last_ts_utc TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 1
+        );
         """
     )
+    if not any(row[1] == "complete" for row in con.execute("PRAGMA table_info(usage_magpie_cursor)")):
+        con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
     # Install both summaries and backfill existing ledgers once, under the same writer lock.
     with con:
         con.execute("BEGIN IMMEDIATE")
@@ -309,6 +314,7 @@ def discover_pika_sessions(
     """Resolve all Orca chats, workers, native handles, and recursive Antigravity subagents for Pika."""
     orca_sessions: dict[str, str] = {}
     dispatch_ids: set[str] = set()
+    discovery_complete = True
 
     chats = (
         chats_payload
@@ -320,6 +326,8 @@ def discover_pika_sessions(
             cid = item.get("id")
             if isinstance(cid, str) and cid.strip():
                 orca_sessions[cid.strip()] = "pika_chat"
+    elif chats_payload is None:
+        discovery_complete = False
 
     work = work_payload if work_payload is not None else _run_json_command([orca_bin, "bot", "work", "list", "--json"])
     if work and isinstance(work.get("result"), dict):
@@ -327,9 +335,12 @@ def discover_pika_sessions(
             did = item.get("dispatchId")
             if isinstance(did, str) and did.strip():
                 dispatch_ids.add(did.strip())
+    elif work_payload is None:
+        discovery_complete = False
 
     # Expand workers recursively via orchestration.db dispatch_contexts
-    orch_con = _open_readonly_sqlite(orca_db_dir / "orchestration.db")
+    orch_db = orca_db_dir / "orchestration.db"
+    orch_con = _open_readonly_sqlite(orch_db)
     if orch_con is not None:
         with closing(orch_con):
             try:
@@ -339,6 +350,7 @@ def discover_pika_sessions(
                 ).fetchall()
             except sqlite3.Error:
                 rows = []
+                discovery_complete = False
             # Dispatch and session IDs have separate namespaces. Each key is expanded once.
             by_dispatch = defaultdict(list)
             by_creator = defaultdict(list)
@@ -363,12 +375,16 @@ def discover_pika_sessions(
                         orca_sessions[assignee] = "pika_worker"
                         pending.append((by_creator, assignee))
 
+    elif orch_db.exists():
+        discovery_complete = False
+
     # Resolve Orca session IDs -> native provider IDs (including /clear replacement chains)
     native_to_orca: dict[str, str] = {}
     native_role: dict[str, str] = {}
     agy_conversations: dict[str, str] = {}
 
-    domain_con = _open_readonly_sqlite(orca_db_dir / "agent-session-domain.db")
+    domain_db = orca_db_dir / "agent-session-domain.db"
+    domain_con = _open_readonly_sqlite(domain_db)
     if domain_con is not None:
         with closing(domain_con):
             try:
@@ -377,6 +393,7 @@ def discover_pika_sessions(
                 ).fetchall()
             except sqlite3.Error:
                 records = []
+                discovery_complete = False
 
             parsed_records: dict[str, tuple[str | None, dict[str, Any]]] = {}
             for row in records:
@@ -426,6 +443,8 @@ def discover_pika_sessions(
                     native_role.setdefault(nid, role)
                     if agent_hint == "antigravity" or (agy_cli_dir / "brain" / nid).exists():
                         agy_conversations.setdefault(nid, role)
+    elif domain_db.exists():
+        discovery_complete = False
 
     # Expand recursive Antigravity subagents via conversation_summaries.db
     summary_con = _open_readonly_sqlite(agy_cli_dir / "conversation_summaries.db")
@@ -448,12 +467,7 @@ def discover_pika_sessions(
                     pass
             _expand_subagents(children, agy_conversations, native_role, native_to_orca)
 
-    return AttributionIndex(
-        orca_sessions=orca_sessions,
-        native_to_orca=native_to_orca,
-        native_role=native_role,
-        agy_conversations=agy_conversations,
-    )
+    return AttributionIndex(orca_sessions, native_to_orca, native_role, agy_conversations, discovery_complete)
 
 
 class JsonlScan:
@@ -908,7 +922,9 @@ def collect_all(
         inserted = upsert_usage_events(con, tx_events + mp_events + ds_events)
         snaps_inserted = insert_quota_snapshots(con, snapshots)
         if magpie_rows is None:
-            magpie_cursor.commit_magpie_cursor(con, since_day, rows, cursor_dt, pagination, parse_timestamp)
+            magpie_cursor.commit_magpie_cursor(
+                con, since_day, rows, cursor_dt, pagination, parse_timestamp, discovery_complete=index.complete
+            )
         total_events = con.execute("SELECT COALESCE(SUM(calls), 0) FROM usage_rollup_day").fetchone()[0]
 
     return {

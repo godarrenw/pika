@@ -17,7 +17,8 @@ MAGPIE_CURSOR_OVERLAP = timedelta(seconds=60)
 CURSOR_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS usage_magpie_cursor (
     since_day TEXT PRIMARY KEY,
-    last_ts_utc TEXT NOT NULL
+    last_ts_utc TEXT NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 1
 );
 """
 
@@ -40,8 +41,8 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
 
 
 def read_magpie_cursor(db_path: Path, since_day: str, *, default_since_day: str) -> datetime | None:
-    """Read the last synced Magpie timestamp for since_day (or warm-start from existing events)."""
-    if not db_path.exists() or db_path.stat().st_size == 0:
+    """Read the last synced Magpie timestamp for default_since_day once historical sync is complete."""
+    if since_day != default_since_day or not db_path.exists() or db_path.stat().st_size == 0:
         return None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
@@ -50,20 +51,31 @@ def read_magpie_cursor(db_path: Path, since_day: str, *, default_since_day: str)
     with closing(con):
         try:
             row = con.execute(
-                "SELECT last_ts_utc FROM usage_magpie_cursor WHERE since_day <= ? ORDER BY last_ts_utc DESC LIMIT 1",
+                "SELECT last_ts_utc, complete FROM usage_magpie_cursor "
+                "WHERE since_day <= ? AND complete = 1 ORDER BY last_ts_utc DESC LIMIT 1",
                 (since_day,),
             ).fetchone()
-            if row and (dt := _parse_iso_utc(row[0])) is not None:
+        except sqlite3.OperationalError:
+            try:
+                row = con.execute(
+                    "SELECT last_ts_utc, 1 FROM usage_magpie_cursor "
+                    "WHERE since_day <= ? ORDER BY last_ts_utc DESC LIMIT 1",
+                    (since_day,),
+                ).fetchone()
+            except sqlite3.Error:
+                return None
+        except sqlite3.Error:
+            return None
+        if not row:
+            return None
+        if (dt := _parse_iso_utc(row[0])) is not None:
+            return dt
+        try:
+            ev_row = con.execute("SELECT MAX(ts_utc) FROM usage_events WHERE source LIKE 'magpie%'").fetchone()
+            if ev_row and (dt := _parse_iso_utc(ev_row[0])) is not None:
                 return dt
         except sqlite3.Error:
             pass
-        if since_day == default_since_day:
-            try:
-                row = con.execute("SELECT MAX(ts_utc) FROM usage_events WHERE source LIKE 'magpie%'").fetchone()
-                if row and (dt := _parse_iso_utc(row[0])) is not None:
-                    return dt
-            except sqlite3.Error:
-                pass
     return None
 
 
@@ -172,26 +184,34 @@ def commit_magpie_cursor(
     prev_cursor: datetime | None,
     pagination: dict[str, Any],
     parse_ts: Callable[[str | None], datetime | None],
+    *,
+    discovery_complete: bool = True,
 ) -> None:
-    """Advance the persisted Magpie cursor when pagination completed without truncation."""
-    if pagination.get("truncated"):
+    """Advance the persisted Magpie cursor when pagination and discovery completed without truncation."""
+    if pagination.get("truncated") or not discovery_complete:
         return
     next_cursor = max_magpie_row_dt(rows, parse_ts) or prev_cursor
-    if next_cursor is not None:
-        write_magpie_cursor(con, since_day, next_cursor)
+    write_magpie_cursor(con, since_day, next_cursor, complete=True)
 
 
-def write_magpie_cursor(con: sqlite3.Connection, since_day: str, cursor_dt: datetime) -> None:
+def write_magpie_cursor(
+    con: sqlite3.Connection,
+    since_day: str,
+    cursor_dt: datetime | None,
+    *,
+    complete: bool = True,
+) -> None:
     """Advance the persisted Magpie high-water mark inside the caller's transaction."""
     existing = con.execute(
         "SELECT last_ts_utc FROM usage_magpie_cursor WHERE since_day = ?",
         (since_day,),
     ).fetchone()
-    target = cursor_dt.astimezone(timezone.utc)
-    if existing and (prev := _parse_iso_utc(existing[0])) is not None and prev > target:
+    prev = _parse_iso_utc(existing[0]) if existing else None
+    target = cursor_dt.astimezone(timezone.utc) if cursor_dt is not None else None
+    if prev is not None and (target is None or prev > target):
         target = prev
-    stamp = target.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    stamp = target.isoformat(timespec="microseconds").replace("+00:00", "Z") if target is not None else ""
     con.execute(
-        "INSERT OR REPLACE INTO usage_magpie_cursor (since_day, last_ts_utc) VALUES (?, ?)",
-        (since_day, stamp),
+        "INSERT OR REPLACE INTO usage_magpie_cursor (since_day, last_ts_utc, complete) VALUES (?, ?, ?)",
+        (since_day, stamp, 1 if complete else 0),
     )
