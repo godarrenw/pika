@@ -190,9 +190,8 @@ _MAX_CHILD_WORKERS = 4
 _DISPATCH_ID = re.compile(r"(?:dispatch:)?([A-Za-z0-9_-]{1,128})")
 _FOLLOW_UP_KEYS = ("latestDispatchId", "followUpDispatchId", "nextDispatchId")
 _HIDDEN = "[已隐藏]"
-_PATH_ROOT = (
-    r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$)|~/)"
-)
+_PATH_PREFIX = r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)|(?<![A-Za-z0-9_./-])--?[A-Za-z][A-Za-z0-9_-]{0,15})"
+_PATH_ROOT = rf"(?:{_PATH_PREFIX}/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$)|{_PATH_PREFIX}~/)"
 _PLAN_PATH = re.compile(
     rf"""(["'`])(?:file://)?{_PATH_ROOT}.*?\1|“(?:file://)?{_PATH_ROOT}[^”]*”"""
     rf"""|‘(?:file://)?{_PATH_ROOT}[^’]*’|(?:file://)?{_PATH_ROOT}(?:\\ |[^\s<>"'`”’)\]，。；、])*"""
@@ -1546,7 +1545,10 @@ _NON_SPAWN_RECEIPT_KEYS = frozenset(
 )
 _ABSOLUTE_TITLE_PATH = re.compile(
     r"(?<![A-Za-z0-9\u4e00-\u9fff])/[^\s，。；、！？：\]\)'\"”’]+"
-    r"|(?<![A-Za-z0-9_./-])/(?:(?:etc|var|usr|home|bin|sbin|root|mnt|proc|sys|dev|Library|System|Applications)(?:/[^\s]*|\b)|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9_-]+\.[a-z]{2,}\d*|(?:[^\s/，。；、！？：\]\)'\"”’]+/)+[^\s/，。；、！？：\]\)'\"”’]+)"
+    r"|(?<![A-Za-z0-9_./-])(?:--?[A-Za-z][A-Za-z0-9_-]{0,15})?/"
+    r"(?:(?:Users|Volumes|private|tmp|opt|etc|var|usr|home|bin|sbin|root|mnt|proc|sys|dev|Library|System|Applications)(?:/[^\s]*|\b)"
+    r"|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9_-]+\.[a-z]{2,}\d*"
+    r"|(?:[^\s/，。；、！？：\]\)'\"”’]+/)+[^\s/，。；、！？：\]\)'\"”’]+)"
 )
 _TITLE_URI = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s<>\"'`]+")
 

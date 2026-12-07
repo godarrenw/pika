@@ -9,9 +9,11 @@ import shlex
 
 
 _HIDDEN = "[已隐藏]"
+_ABS_PREFIX = r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)|(?<![A-Za-z0-9_./-])--?[A-Za-z][A-Za-z0-9_-]{0,15})"
 _ABS_ROOT = (
-    r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)/(?:Users|Volumes|private|tmp|opt|etc|var|usr|home|bin|sbin|root"
-    r"|mnt|proc|sys|dev|Library|System|Applications)(?=/|[\s`'\"”’)\]，。；、]|$)|~/)"
+    rf"(?:{_ABS_PREFIX}/(?:Users|Volumes|private|tmp|opt|etc|var|usr|home|bin|sbin|root"
+    r"|mnt|proc|sys|dev|Library|System|Applications)(?=/|[\s`'\"”’)\]，。；、]|$)|"
+    rf"{_ABS_PREFIX}~/)"
 )
 _ABS_PATH = re.compile(
     rf"""(["'`])(?:file://)?{_ABS_ROOT}.*?\1|“(?:file://)?{_ABS_ROOT}[^”]*”"""

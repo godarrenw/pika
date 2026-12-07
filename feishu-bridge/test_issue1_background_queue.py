@@ -12,6 +12,7 @@ import bridge
 import bridge_cli
 import progress
 import progress_monitor
+import session_background
 import telemetry
 from tools import pika_observability
 
@@ -328,6 +329,87 @@ class Issue1BackgroundAndQueueTests(unittest.TestCase):
         self.assertIn("orca orchestration worker-start", dispatch_doc)
         self.assertIn("bridge.py attach", dispatch_doc)
         self.assertIn("backgroundTasks", dispatch_doc)
+
+    def test_flag_adjacent_absolute_paths_redacted_in_summary_title_and_outbound_cards(self):
+        pub = session_background.sanitize_session_text(
+            "编译 -I/Users/demo/include", detailed=False, telemetry_mod=telemetry
+        )
+        det = session_background.sanitize_session_text(
+            "编译 -I/Users/demo/include", detailed=True, telemetry_mod=telemetry
+        )
+        self.assertIn("编译", pub)
+        self.assertIn("[已隐藏]", pub)
+        self.assertNotIn("/Users", pub)
+        self.assertNotIn("demo", pub)
+        self.assertNotIn("include", pub)
+        self.assertEqual(det, "编译 include")
+
+        for cmd in (
+            "编译 -I/home/demo/include",
+            "gcc -isystem/Users/demo/inc -L/opt/local/lib -o/tmp/out.o",
+            "Review /home/my-demo/private/my_report.txt",
+        ):
+            out = session_background.sanitize_session_text(cmd, detailed=False, telemetry_mod=telemetry)
+            self.assertNotIn("demo", out)
+            self.assertNotIn("private", out)
+            self.assertNotIn("include", out)
+            self.assertNotIn("out.o", out)
+
+        self.assertTrue(telemetry._ABSOLUTE_TITLE_PATH.search("编译 -I/Users/demo/include"))
+        self.assertTrue(telemetry._ABSOLUTE_TITLE_PATH.search("编译 -I/home/demo/include"))
+        self.assertIsNone(telemetry._ABSOLUTE_TITLE_PATH.search("修复 进度卡/模型 显示"))
+        self.assertEqual(telemetry._sanitize_subworker_title("编译 -I/Users/demo/include", 1), "编译 [已隐藏]")
+        self.assertEqual(telemetry._sanitize_subworker_title("编译 -I/home/demo/include", 1), "子任务 1")
+        self.assertEqual(telemetry.mask_sensitive("编译 -I/Users/demo/include"), "[已隐藏]")
+
+        _seed_ticket(
+            self.db,
+            TICKET,
+            _event(mid="om_flaggrp1", chat_type="group", chat_id=bridge.COMMAND_CHAT, content="群构建"),
+            created=1700000000000,
+        )
+        _seed_ticket(
+            self.db,
+            TICKET_Q1,
+            _event(mid="om_flagdm1", chat_type="p2p", chat_id=bridge.OWNER_DM_CHAT, content="私聊构建"),
+            created=1700000000000,
+        )
+        bg = {
+            "tasks": [
+                {"id": "bg_inc", "kind": "command", "description": "编译 -I/Users/demo/include", "state": "working"}
+            ]
+        }
+        side_effect = [
+            {"current": {"model": "gemini-4-hydrogen"}},
+            _history_page(working=False, ticket=TICKET, background_tasks=bg),
+            {"current": {"model": "gemini-4-hydrogen"}},
+            _history_page(working=False, ticket=TICKET_Q1, background_tasks=bg),
+        ]
+        outbound_cards = []
+
+        def fake_cli(argv, _env, **_kw):
+            if "--content" in argv:
+                outbound_cards.append(argv[argv.index("--content") + 1])
+            return json.dumps({"ok": True, "data": {"message_id": f"om_fcard{len(outbound_cards)}"}}).encode()
+
+        with (
+            patch("telemetry.orca_runtime.call", side_effect=side_effect),
+            patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+        ):
+            bridge.automatic_first_cards(
+                self.db, lambda tid: telemetry.inspect_live(SESSION, tid, detailed=(tid == TICKET_Q1))
+            )
+
+        self.assertEqual(len(outbound_cards), 2)
+        group_card, dm_card = outbound_cards
+        for payload in outbound_cards:
+            self.assertIn("编译", payload)
+            self.assertNotIn("/Users/demo/include", payload)
+            self.assertNotIn("/Users", payload)
+            self.assertNotIn("demo", payload)
+        self.assertIn("[已隐藏]", group_card)
+        self.assertNotIn("include", group_card)
+        self.assertIn("include", dm_card)
 
 
 if __name__ == "__main__":
