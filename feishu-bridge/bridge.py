@@ -353,6 +353,7 @@ class ListenerRuntime:
         self.children = set()
         self.card_gates = set()
         self.card_intake = BoundedExecutor(1, 1, "native-card-intake")
+        self.spool_cleanup: set[str] = set()
         self.threads = set()
         self.runner = None
 
@@ -5177,8 +5178,10 @@ def process_auxiliary(key, payload, *, propagate=False):
             return False
         if key == UNSUPPORTED_NOTICE:
             return notice(event, "这类消息暂时读不了，可以发文字、图片或文件。", "unsupported")
-        if key == DELIVERY_FAILURE_NOTICE:
-            return delivery_retry.send_notice(sys.modules[__name__], event)
+        if key in delivery_retry.NOTICE_KINDS:
+            return delivery_retry.send_notice(
+                sys.modules[__name__], event, pending=key == delivery_retry.DELIVERY_PENDING_NOTICE
+            )
         with contextlib.closing(open_bridge()) as db:
             if key in doc_comments.EVENT_TYPES:
                 return bool(dispatch_doc_comment_to_orca(db, payload))
@@ -5263,8 +5266,8 @@ def persist_frame(db, kind, payload):
         if (
             db.execute(
                 """SELECT count(*) FROM intake_frames
-                WHERE state='pending' AND kind!=?""",
-                (DELIVERY_FAILURE_NOTICE,),
+                WHERE state='pending' AND kind NOT IN (?,?)""",
+                delivery_retry.NOTICE_KINDS,
             ).fetchone()[0]
             >= _FRAME_BACKLOG
         ):
@@ -5321,10 +5324,11 @@ def drain_auxiliary(wake=None):
     # A single resident consumer keeps heap use fixed and resumes committed frames after restart.
     with contextlib.closing(open_bridge()) as db:
         next_expiry = time.monotonic()
+        cleanup_pending = _listener.spool_cleanup if _listener is not None else set()
         while True:
             _aux_wake.clear()
             try:
-                buffered = wake is not None and message_spool.drain(sys.modules[__name__], db, wake)
+                buffered = wake is not None and message_spool.drain(sys.modules[__name__], db, wake, cleanup_pending)
                 now = time.monotonic()
                 if now >= next_expiry:
                     with db:
@@ -5365,9 +5369,8 @@ def drain_auxiliary_frame(db):
             process_auxiliary(kind, json.loads(raw), propagate=True)
     except Exception as exc:
         attempts += 1
-        limit, delay = (
-            delivery_retry.notice_retry(attempts) if kind == DELIVERY_FAILURE_NOTICE else (_AUX_MAX_ATTEMPTS, 4)
-        )
+        alert = kind in delivery_retry.NOTICE_KINDS
+        limit, delay = delivery_retry.notice_retry(attempts) if alert else (_AUX_MAX_ATTEMPTS, 4)
         dead = attempts >= limit or isinstance(exc, (json.JSONDecodeError, progress.Rejected))
         error = type(exc).__name__
         now = time.time()
@@ -5389,8 +5392,7 @@ def drain_auxiliary_frame(db):
                 ),
             )
         print(
-            f"Feishu {'delivery alert' if kind == DELIVERY_FAILURE_NOTICE else 'auxiliary frame'} "
-            f"{'dead-lettered' if dead else 'deferred'}:",
+            f"Feishu {'delivery alert' if alert else 'auxiliary frame'} {'dead-lettered' if dead else 'deferred'}:",
             type(exc).__name__,
             file=sys.stderr,
             flush=True,
@@ -5880,7 +5882,8 @@ def listen_native(creds, start, wake, env):
 
     runner = None
     try:
-        receive = message_spool.MessageIntake(sys.modules[__name__], start, wake).receive
+        cleanup_pending = _listener.spool_cleanup if _listener is not None else None
+        receive = message_spool.MessageIntake(sys.modules[__name__], start, wake, cleanup_pending).receive
         runner = feishu_direct.NativeFeishuWSRunner(
             creds,
             on_message=receive,

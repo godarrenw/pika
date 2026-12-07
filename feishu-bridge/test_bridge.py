@@ -2701,7 +2701,7 @@ class BridgeIntegrationTest(unittest.TestCase):
                             with self.assertRaises(sqlite3.OperationalError):
                                 handlers[handler](frame)
                 self.assertIsNone(reader.execute("SELECT 1 FROM inbox WHERE mid='om_locked'").fetchone())
-                bridge.message_spool.drain(bridge, self.db, wake)
+                bridge.message_spool.drain(bridge, self.db, wake, set())
                 self.assertIsNotNone(reader.execute("SELECT 1 FROM inbox WHERE mid='om_locked'").fetchone())
 
     def test_media_slot_survives_failed_submission_and_worker_open(self):

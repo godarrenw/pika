@@ -8,6 +8,8 @@ import time
 import orca_runtime
 
 DELIVERY_FAILURE_NOTICE = "delivery_failure_notice"
+DELIVERY_PENDING_NOTICE = "delivery_pending_notice"
+NOTICE_KINDS = (DELIVERY_FAILURE_NOTICE, DELIVERY_PENDING_NOTICE)
 _RECONCILE_DELAYS = (4, 16, 60, 120, 300, 600, 900)
 _DEFAULT_DELAYS = (4, 16, 60, 300)
 _RECONCILE_ATTEMPTS = 18
@@ -57,12 +59,12 @@ def record_failure(db, ticket, exc):
         )
         queued = False
         if dead or (uncertain and attempts >= 4):
-            key = ticket if dead else ticket + "/pending"
+            kind = DELIVERY_FAILURE_NOTICE if dead else DELIVERY_PENDING_NOTICE
             queued = bool(
                 db.execute(
                     """INSERT OR IGNORE INTO intake_frames(kind,id,payload,state,stamp)
                     VALUES (?,?,?,'pending',?)""",
-                    (DELIVERY_FAILURE_NOTICE, key, json.dumps({"ticket": ticket, "pending": not dead}), stamp),
+                    (kind, ticket, json.dumps({"ticket": ticket}), stamp),
                 ).rowcount
             )
     if dead:
@@ -70,9 +72,8 @@ def record_failure(db, ticket, exc):
     return dead, queued
 
 
-def send_notice(bridge, event):
+def send_notice(bridge, event, *, pending):
     ticket = event["ticket"]
-    pending = event.get("pending") is True
     if pending:
         with bridge.resident_bridge() as db:
             row = db.execute(

@@ -56,7 +56,7 @@ def test_locked_message_survives_restart_and_replay(inbox, monkeypatch):
     frame = files[0].read_bytes()
     with contextlib.closing(bridge.open_bridge(busy_timeout=0)) as blocked:
         with pytest.raises(sqlite3.OperationalError, match="locked"):
-            message_spool.drain(bridge, blocked, wake)
+            message_spool.drain(bridge, blocked, wake, set())
     assert files[0].exists()
     db.rollback()
 
@@ -65,11 +65,11 @@ def test_locked_message_survives_restart_and_replay(inbox, monkeypatch):
     monkeypatch.setattr(bridge.time, "time_ns", lambda: (received_ms + 600_000) * 1_000_000)
     message_spool.prepare(bridge)
     with contextlib.closing(bridge.open_bridge()) as resumed:
-        assert message_spool.drain(bridge, resumed, wake)
+        assert message_spool.drain(bridge, resumed, wake, set())
         assert wake.is_set()
         # Simulate a crash after SQLite COMMIT but before deleting the frame.
         files[0].write_bytes(frame)
-        assert message_spool.drain(bridge, resumed, wake)
+        assert message_spool.drain(bridge, resumed, wake, set())
         assert resumed.execute("SELECT mid,state FROM inbox").fetchall() == [("om_buffered", "intake")]
     assert list(path.glob("*.json")) == []
     assert bridge._acks.submit.call_count == 1
@@ -87,7 +87,7 @@ def test_buffered_recall_follows_message_and_ignores_unrelated_event(inbox, monk
     intake.receive(recall, recall=True)
     assert len(list(message_spool.directory(bridge).glob("*.json"))) == 2
     db.rollback()
-    assert message_spool.drain(bridge, db, wake)
+    assert message_spool.drain(bridge, db, wake, set())
     with db:
         db.execute("UPDATE work SET owner_chat='fixture-session'")
     stop = Mock()
@@ -116,7 +116,7 @@ def test_buffered_topic_order_survives_clock_shift_and_new_writer(inbox, monkeyp
         dict(event, sender_id="ou_fixturemember", message_id="om_reply", root_id=event["message_id"], mentions=[])
     )
     db.rollback()
-    assert message_spool.drain(bridge, db, wake)
+    assert message_spool.drain(bridge, db, wake, set())
     assert db.execute("SELECT mid,state FROM inbox ORDER BY rowid").fetchall() == [
         ("om_buffered", "intake"),
         ("om_reply", "intake"),
@@ -149,6 +149,39 @@ def test_auxiliary_consumer_retries_after_sqlite_full(inbox, monkeypatch, capsys
     assert db.execute("SELECT mid,state FROM inbox").fetchall() == [("om_buffered", "intake")]
     assert list(message_spool.directory(bridge).glob("*.json")) == []
     assert "Feishu intake replay deferred: SQLITE_FULL" in capsys.readouterr().err
+
+
+def test_committed_spool_file_cannot_block_later_batches(inbox, monkeypatch):
+    db, event, received_ms = inbox
+    wake = threading.Event()
+    cleanup_pending: set[str] = set()
+    intake = message_spool.MessageIntake(bridge, received_ms - 2000, wake, cleanup_pending)
+    path = message_spool.directory(bridge)
+    db.execute("BEGIN IMMEDIATE")
+    for index in range(34):
+        intake.receive(dict(event, message_id=f"om_fixture{index}"))
+    db.rollback()
+    oldest = min(path.glob("*.json"))
+    unlink = type(oldest).unlink
+
+    def fail_oldest(file, *, missing_ok=False):
+        if file == oldest:
+            raise PermissionError("synthetic cleanup error")
+        return unlink(file, missing_ok=missing_ok)
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(type(oldest), "unlink", fail_oldest)
+        assert message_spool.drain(bridge, db, wake, cleanup_pending)
+        assert message_spool.drain(bridge, db, wake, cleanup_pending)
+        assert list(path.glob("*.json")) == [oldest]
+        assert db.execute("SELECT mid FROM inbox ORDER BY rowid").fetchall() == [
+            (f"om_fixture{index}",) for index in range(34)
+        ]
+        intake.receive(event)
+        assert db.execute("SELECT state FROM inbox WHERE mid='om_buffered'").fetchone() == ("intake",)
+    assert not message_spool.drain(bridge, db, wake, cleanup_pending)
+    assert not oldest.exists()
+    assert bridge._acks.submit.call_count == 35
 
 
 def test_spool_write_failure_is_reported_to_sdk_without_private_details(inbox, monkeypatch):
@@ -186,7 +219,9 @@ def test_uncertain_delivery_recovers_after_old_attempt_limit(inbox, monkeypatch)
         with db:
             db.execute("UPDATE inbox SET next_retry_at=0")
     assert db.execute("SELECT state,attempts FROM inbox").fetchone() == ("queued", 9)
-    assert db.execute("SELECT id,state FROM intake_frames").fetchall() == [(ticket + "/pending", "pending")]
+    assert db.execute("SELECT kind,id,state FROM intake_frames").fetchall() == [
+        (bridge.delivery_retry.DELIVERY_PENDING_NOTICE, ticket, "pending")
+    ]
     send.assert_not_called()
     assert bridge.deliver(db, bridge.config()) == 1
     assert db.execute("SELECT delivered FROM preclaim_dispatch").fetchone() == (1,)
@@ -229,6 +264,10 @@ def test_uncertainty_alerts_owner_before_and_after_exhausting_retries(inbox, mon
     )
     assert bridge.drain_auxiliary_frame(db)
     assert db.execute("SELECT DISTINCT state,payload FROM intake_frames").fetchall() == [("done", "")]
+    assert db.execute("SELECT kind,id FROM intake_frames ORDER BY rowid").fetchall() == [
+        ("delivery_pending_notice", ticket),
+        ("delivery_failure_notice", ticket),
+    ]
     first, retry, last = [call.args[0] for call in send.call_args_list]
     assert first == retry
     for argv in (first, last):

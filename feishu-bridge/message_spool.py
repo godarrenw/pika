@@ -38,11 +38,12 @@ def _frames(path):
 class MessageIntake:
     """The native SDK calls one intake writer serially under the listener process lock."""
 
-    def __init__(self, bridge, start, wake):
+    def __init__(self, bridge, start, wake, cleanup_pending=None):
         self.bridge = bridge
         self.start = start
         self.wake = wake
         self.path = directory(bridge)
+        self.cleanup_pending = cleanup_pending if cleanup_pending is not None else set()
         self.sequence: int | None = None
 
     def receive(self, event, *, recall=False):
@@ -52,7 +53,7 @@ class MessageIntake:
         # Keep subsequent messages and recalls behind already buffered messages.
         try:
             with closing(_frames(self.path)) as entries:
-                buffered = next(entries, None) is not None
+                buffered = any(name not in self.cleanup_pending for name in entries)
         except OSError as exc:
             raise RuntimeError(f"Feishu could not inspect the local intake queue ({type(exc).__name__})") from None
         try:
@@ -87,18 +88,24 @@ class MessageIntake:
         bridge._aux_wake.set()
 
 
-def drain(bridge, db, wake):
+def drain(bridge, db, wake, cleanup_pending):
     try:
-        return _drain(bridge, db, wake)
+        return _drain(bridge, db, wake, cleanup_pending)
     except OSError as exc:
         # Leave the file queued for the next pass after a filesystem failure.
         print("Feishu buffered message replay failed:", type(exc).__name__, file=sys.stderr, flush=True)
         return False
 
 
-def _drain(bridge, db, wake):
+def _drain(bridge, db, wake, cleanup_pending):
     directory_path = directory(bridge)
-    names = heapq.nsmallest(32, _frames(directory_path))
+    for name in tuple(cleanup_pending):
+        try:
+            (directory_path / name).unlink(missing_ok=True)
+        except OSError:
+            continue
+        cleanup_pending.remove(name)
+    names = heapq.nsmallest(32, (name for name in _frames(directory_path) if name not in cleanup_pending))
     for name in names:
         if bridge.stopping():
             return False
@@ -121,6 +128,11 @@ def _drain(bridge, db, wake):
         except bridge.IntakeBusy:
             # Let the auxiliary consumer make room, then resume from disk.
             return False
-        # If interrupted here, reprocessing hits the inbox or auxiliary dedupe key.
-        path.unlink()
+        # The SQLite commit is already durable. Retry cleanup without replaying
+        # the file on every pass. After restart, SQLite deduplicates any replay.
+        try:
+            path.unlink()
+        except OSError as exc:
+            cleanup_pending.add(name)
+            print("Feishu buffered message cleanup deferred:", type(exc).__name__, file=sys.stderr, flush=True)
     return bool(names)
