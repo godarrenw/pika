@@ -1944,9 +1944,29 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             context = bridge.progress_context(db, ticket, event)
             db.commit()
             patch_started = time.monotonic()
-            bridge.progress.patch_card(
-                card, display_stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
-            )
+            retried = False
+            try:
+                res = bridge.progress.patch_card(
+                    card, display_stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
+                )
+                retried = isinstance(res, dict) and bool(res.get("retried"))
+            except BaseException as exc:
+                if delivery_retry.is_timeout_error(bridge, exc):
+                    meta = bridge.feishu_direct.last_operation_meta() if hasattr(bridge, "feishu_direct") else {}
+                    progress_events.record_quiet_update(
+                        bridge,
+                        activity,
+                        ticket,
+                        mid=card,
+                        stage=stage,
+                        live=live,
+                        rebound=rebound,
+                        duration_ms=(time.monotonic() - patch_started) * 1000,
+                        recovery_stages=UPSTREAM_BLUE_STAGES,
+                        retried=bool(meta.get("retried")),
+                        timed_out=True,
+                    )
+                raise
             progress_events.record_quiet_update(
                 bridge,
                 activity,
@@ -1957,6 +1977,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
                 rebound=rebound,
                 duration_ms=(time.monotonic() - patch_started) * 1000,
                 recovery_stages=UPSTREAM_BLUE_STAGES,
+                retried=retried,
             )
         db.execute(
             "UPDATE progress_cards SET ping_at=? WHERE ticket=?", (time.time() + bridge.progress.QUIET_SECONDS, ticket)
@@ -2015,6 +2036,7 @@ def _monitor_progress(bridge, wake, log):
                 event = json.loads(raw_event) if raw_event else {}
             except ValueError:
                 event = {}
+            progress_events.remember_event_trace(ticket, event)
             detailed = bool(bridge.progress_scope(event))
             try:
                 kwargs = {"detailed": True} if detailed else {}

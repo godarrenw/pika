@@ -68,6 +68,10 @@ class RateLimited(RequestError):
     label = "飞书接口触发频控"
 
 
+class CircuitOpen(RequestError):
+    label = "飞书通道熔断中"
+
+
 def schema(db):
     ensure_worker_index(db)
     db.execute("""CREATE TABLE IF NOT EXISTS progress_cards(
@@ -365,7 +369,7 @@ def request(argv, env, timeout=15, *, sleep_fn=None):
                     raise RateLimited("rate_limit_deadline") from exc
                 raise
             except feishu_direct.CliCircuitOpen as exc:
-                raise RequestError(str(exc)) from exc
+                raise CircuitOpen(str(exc) or "circuit_open") from exc
             except feishu_direct.DirectFeishuError as exc:
                 raise RequestError(exc.diagnostic) from exc
             try:
@@ -498,30 +502,25 @@ def post(
 
 def replace_card(mid, content, lark, env, *, direct_client=None):
     client = _resolve_direct_client(direct_client)
+    attempts = 0
     if client is not None:
         try:
             client.patch_card(mid, content)
-            return
+            return dict(feishu_direct.last_operation_meta())
         except feishu_direct.DirectRejected as exc:
             raise Rejected(exc.diagnostic) from None
         except feishu_direct.DirectUnavailable:
-            pass  # The direct client did not have a usable transport.
+            attempts += max(1, feishu_direct.last_operation_meta().get("attempts", 1))
+        except feishu_direct.CircuitOpen as exc:
+            raise CircuitOpen(exc.diagnostic) from exc
         except feishu_direct.DirectFeishuError as exc:
             if exc.code == feishu_direct.RATE_LIMIT_CODE or exc.http_status == 429:
                 raise RateLimited(exc.diagnostic) from exc
             raise RequestError(exc.diagnostic) from exc
-    request(
-        lark(
-            "im",
-            "messages",
-            "patch",
-            "--message-id",
-            mid,
-            "--data",
-            json.dumps({"content": content}, ensure_ascii=False),
-        ),
-        env,
-    )
+    data = json.dumps({"content": content}, ensure_ascii=False)
+    request(lark("im", "messages", "patch", "--message-id", mid, "--data", data), env)
+    total = attempts + max(1, feishu_direct.last_operation_meta().get("attempts", 1))
+    return {"retried": total > 1, "attempts": total}
 
 
 def patch_card(
@@ -545,7 +544,7 @@ def patch_card(
     direct_client=None,
     state=None,
 ):
-    replace_card(
+    return replace_card(
         mid,
         card(
             text,

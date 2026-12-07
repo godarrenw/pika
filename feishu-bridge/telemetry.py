@@ -1803,14 +1803,15 @@ def _read_history(session, deadline, limit, *, ticket=None):
             raise ValueError("Orca history page missing")
         return page
     except _READ_ERRORS as exc:
+        trace_id = pika_observability.lookup_ticket_trace(ticket) if ticket else None
         _history_log.emit(
             "orca.history",
             level="WARNING",
             outcome="unavailable",
             ticket=ticket,
-            trace_id=pika_observability.lookup_ticket_trace(ticket) if ticket else None,
             inputs={"error_type": type(exc).__name__},
             duration_ms=(time.monotonic() - started) * 1000,
+            **({"trace_id": trace_id} if trace_id else {}),
         )
         return {}
 

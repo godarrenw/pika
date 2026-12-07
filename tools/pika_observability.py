@@ -353,8 +353,6 @@ class Observability:
         resolved = {key: safe_label(correlation.get(key, inherited.get(key))) for key in CORRELATION_FIELDS}
         if resolved.get("trace_id") is None and resolved.get("ticket"):
             resolved["trace_id"] = lookup_ticket_trace(resolved["ticket"])
-        elif resolved.get("trace_id") and resolved.get("ticket"):
-            remember_ticket_trace(resolved["ticket"], resolved["trace_id"])
         record = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "level": level if level in _LEVELS else "INFO",
@@ -391,8 +389,6 @@ class Observability:
             span_id=uuid.uuid4().hex[:16],
             parent_span_id=safe_label(parent_span_id) or parent.get("span_id"),
         )
-        if context.get("ticket") and context.get("trace_id"):
-            remember_ticket_trace(context["ticket"], context["trace_id"])
         token = _CONTEXT.set(context)
         started, failed, emit_inputs = time.monotonic_ns(), False, inputs
         try:

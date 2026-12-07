@@ -92,8 +92,8 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
             live = telemetry.inspect_live(SESSION, TICKET)
 
         self.assertEqual([m for m, _ in seen_timeouts], ["agentSession.options", "agentSession.history"])
-        self.assertLessEqual(seen_timeouts[0][1], telemetry._OPTIONS_LOOKUP_SECONDS + 1e-6)
-        self.assertGreaterEqual(seen_timeouts[1][1], telemetry._MIN_HISTORY_SECONDS - 1e-6)
+        self.assertLessEqual(seen_timeouts[0][1], 0.5 + 1e-6)
+        self.assertGreaterEqual(seen_timeouts[1][1], 0.75 - 1e-6)
         self.assertTrue(live["action"])
         self.assertEqual(self._rows("orca-telemetry.jsonl"), [])
 
@@ -212,20 +212,42 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
             )
 
         attempts = []
+        sent_cards = []
 
-        def flaky_patch(*_args, **_kwargs):
+        def flaky_replace(mid, content, *_args, **_kwargs):
             attempts.append(1)
+            sent_cards.append((mid, json.loads(content)))
             if len(attempts) < 3:
                 raise progress.RequestError("transient_net")
+            return {"retried": False, "attempts": 1}
+
+        goal_receipt = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps({"title": "测试任务", "summary": "完成可观测性验证"}, ensure_ascii=False)
+                    }
+                }
+            ]
+        }
 
         with (
-            patch.object(bridge.progress, "patch_card", side_effect=flaky_patch),
+            patch.object(bridge.task_goal.deepseek_client, "chat_completion", return_value=(goal_receipt, None, None)),
+            patch.object(bridge.progress, "replace_card", side_effect=flaky_replace),
             patch.object(delivery_retry.time, "sleep") as sleep_mock,
         ):
             progress_monitor.flush_finish(bridge, self.db, TICKET)
 
         self.assertEqual(len(attempts), 3)
         self.assertEqual(sleep_mock.call_count, 2)
+        target_mid, card_payload = sent_cards[-1]
+        self.assertEqual(target_mid, "om_card_fin_1")
+        self.assertEqual(card_payload["schema"], "2.0")
+        self.assertEqual(card_payload["header"]["template"], "green")
+        self.assertIn("已回复", card_payload["header"]["title"]["content"])
+        self.assertIn("config", card_payload)
+        self.assertIn("elements", card_payload["body"])
+        self.assertIn("已完成", json.dumps(card_payload["body"], ensure_ascii=False))
         self.assertEqual(
             self.db.execute("SELECT finish_pending FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone()[0], 0
         )
@@ -241,12 +263,13 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
             self.db.execute("UPDATE progress_cards SET finish_pending=1 WHERE ticket=?", (TICKET,))
         rejected_calls = []
 
-        def rejected_patch(*_args, **_kwargs):
+        def rejected_replace(*_args, **_kwargs):
             rejected_calls.append(1)
             raise progress.Rejected("message recalled")
 
         with (
-            patch.object(bridge.progress, "patch_card", side_effect=rejected_patch),
+            patch.object(bridge.task_goal.deepseek_client, "chat_completion", return_value=(goal_receipt, None, None)),
+            patch.object(bridge.progress, "replace_card", side_effect=rejected_replace),
             patch.object(delivery_retry.time, "sleep") as sleep_mock,
         ):
             result = progress_monitor.flush_finish(bridge, self.db, TICKET)
@@ -254,6 +277,146 @@ class Issue10ObservabilityGapsTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertEqual(len(rejected_calls), 1)
         sleep_mock.assert_not_called()
+
+    def test_quiet_update_records_retry_and_timeout_patch_on_real_call_path(self):
+        ev = {
+            "type": bridge.EVENT,
+            "message_type": "text",
+            "sender_type": "user",
+            "chat_type": "p2p",
+            "chat_id": bridge.OWNER_DM_CHAT,
+            "sender_id": bridge.OWNER,
+            "message_id": "om_qu_1",
+            "event_id": "evt_qu_1",
+            "create_time": str(int(time.time() * 1000)),
+            "content": "quiet update test",
+        }
+        with self.db:
+            self.db.execute(
+                "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')",
+                (TICKET, "om_qu_1", json.dumps(ev)),
+            )
+            bridge.conversation.register(self.db, TICKET, ev, bridge.OWNER_SCOPE)
+            self.db.execute(
+                "INSERT INTO progress_cards(ticket,mode,card,stage,version,ping_at) VALUES (?,?,?,?,?,?)",
+                (TICKET, "card", "om_card_qu_1", progress.FIRST_CARD_TEXT, 1, 0),
+            )
+
+        eligible = "mode='card' AND card IS NOT NULL AND stage IS NOT NULL AND state='claimed' AND finish_color IS NULL"
+
+        class DummyActivity:
+            cache = {}
+
+            def __call__(self, _ticket):
+                return {"model": "Gemini 4 Hydrogen", "action": "▶ 正在运行命令"}
+
+        activity = DummyActivity()
+        direct = Mock()
+        direct.patch_card.side_effect = bridge.feishu_direct.DirectUnavailable("unavailable")
+        cli_ok = json.dumps({"ok": True, "data": {}}).encode("utf-8")
+
+        with (
+            patch.object(bridge, "config", return_value={"owner_dm": True, "group": None}),
+            patch.object(bridge, "accepts", return_value=True),
+            patch.object(bridge, "verify_identity"),
+            patch.object(bridge, "float_progress", return_value=False),
+            patch.object(bridge.progress, "_resolve_direct_client", return_value=direct),
+            patch.object(bridge.feishu_direct, "cli_check_output", return_value=cli_ok),
+        ):
+            progress_monitor.quiet_update(bridge, self.db, activity, TICKET, 0, progress.FIRST_CARD_TEXT, eligible)
+
+        with (
+            patch.object(bridge, "config", return_value={"owner_dm": True, "group": None}),
+            patch.object(bridge, "accepts", return_value=True),
+            patch.object(bridge, "verify_identity"),
+            patch.object(bridge, "float_progress", return_value=False),
+            patch.object(bridge.progress, "_resolve_direct_client", return_value=None),
+            patch.object(bridge.feishu_direct, "cli_check_output", side_effect=TimeoutError("patch timed out")),
+        ):
+            activity.cache.clear()
+            with self.db:
+                self.db.execute("UPDATE progress_cards SET ping_at=0 WHERE ticket=?", (TICKET,))
+            with self.assertRaises(TimeoutError):
+                progress_monitor.quiet_update(bridge, self.db, activity, TICKET, 0, progress.FIRST_CARD_TEXT, eligible)
+
+        rows = self._rows("bridge-progress.jsonl")
+        self.assertEqual(
+            [(r["outcome"], r["level"]) for r in rows],
+            [("retry_patch", "WARNING"), ("timeout_patch", "WARNING")],
+        )
+        self.assertTrue(all(r["trace_id"] == "evt_qu_1" for r in rows))
+
+    def test_read_history_without_ticket_inherits_active_span_trace(self):
+        history_log = pika_observability.Observability("orca-telemetry", private_dir=self.private)
+        with (
+            patch.object(telemetry, "_history_log", history_log),
+            patch("telemetry.orca_runtime.call", side_effect=TimeoutError("rpc timeout")),
+        ):
+            with self.runtime_log.span("stop_recovery", trace_id="span_keep_1"):
+                telemetry._read_history(SESSION, time.monotonic() + 1.0, 20, ticket=None)
+
+        rows = self._rows("orca-telemetry.jsonl")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["trace_id"], "span_keep_1")
+
+    def test_callback_span_and_emit_do_not_overwrite_origin_ticket_trace(self):
+        pika_observability.remember_ticket_trace(TICKET, "origin_trace_1")
+        with self.runtime_log.span("card.progress", trace_id="cb_trace_9", ticket=TICKET):
+            emitted = self.runtime_log.emit("card.progress.step", trace_id="cb_emit_2", ticket=TICKET)
+
+        self.assertEqual(emitted["trace_id"], "cb_emit_2")
+        self.assertEqual(self._rows("bridge.jsonl")[-1]["trace_id"], "cb_trace_9")
+        self.assertEqual(pika_observability.lookup_ticket_trace(TICKET), "origin_trace_1")
+
+    def test_flush_finish_does_not_retry_or_sleep_on_circuit_open(self):
+        ev = {
+            "type": bridge.EVENT,
+            "message_type": "text",
+            "sender_type": "user",
+            "chat_type": "p2p",
+            "chat_id": bridge.OWNER_DM_CHAT,
+            "sender_id": bridge.OWNER,
+            "message_id": "om_fin_cb",
+            "event_id": "evt_fin_cb",
+            "create_time": "1700000000000",
+            "content": "circuit open finish test",
+        }
+        with self.db:
+            self.db.execute(
+                "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')",
+                (TICKET, "om_fin_cb", json.dumps(ev)),
+            )
+            bridge.conversation.register(self.db, TICKET, ev, bridge.OWNER_SCOPE)
+            self.db.execute(
+                "INSERT INTO progress_cards(ticket,mode,card,stage,version,finish_color,finish_pending) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (TICKET, "card", "om_card_fin_cb", "已完成", 1, "green", 1),
+            )
+
+        goal_receipt = {
+            "choices": [
+                {"message": {"content": json.dumps({"title": "测试任务", "summary": "熔断测试"}, ensure_ascii=False)}}
+            ]
+        }
+        direct = Mock()
+        direct.patch_card.side_effect = bridge.feishu_direct.CircuitOpen()
+
+        with (
+            patch.object(bridge.task_goal.deepseek_client, "chat_completion", return_value=(goal_receipt, None, None)),
+            patch.object(bridge.progress, "_resolve_direct_client", return_value=direct),
+            patch.object(delivery_retry.time, "sleep") as sleep_mock,
+        ):
+            result = progress_monitor.flush_finish(bridge, self.db, TICKET)
+
+        self.assertFalse(result)
+        self.assertEqual(direct.patch_card.call_count, 1)
+        sleep_mock.assert_not_called()
+        self.assertEqual(
+            self.db.execute("SELECT finish_pending FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone()[0], 1
+        )
+        rows = self._rows("bridge-progress.jsonl")
+        self.assertEqual(rows[-1]["outcome"], "finish_failed")
+        self.assertEqual(rows[-1]["summary"].get("error_type"), "CircuitOpen")
 
 
 if __name__ == "__main__":

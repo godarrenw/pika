@@ -102,11 +102,28 @@ def send_notice(bridge, event, *, pending):
     )
 
 
+def is_timeout_error(bridge, exc):
+    """Return True when exc represents a patch timeout or deadline expiry."""
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return True
+    if not (hasattr(bridge, "progress") and isinstance(exc, bridge.progress.RequestError)):
+        return False
+    diag = (getattr(exc, "diagnostic", None) or "").lower()
+    return (
+        isinstance(getattr(exc, "__cause__", None), (TimeoutError, subprocess.TimeoutExpired))
+        or "deadline" in diag
+        or "timeout" in diag
+    )
+
+
 def is_retryable_finish_error(bridge, exc):
     """Return True when a finish card patch failed due to a transient transport error."""
-    if hasattr(bridge, "feishu_direct") and isinstance(
-        exc, (bridge.feishu_direct.CliCircuitOpen, bridge.feishu_direct.CircuitOpen)
-    ):
+    circuit_types = ()
+    if hasattr(bridge, "feishu_direct"):
+        circuit_types += (bridge.feishu_direct.CliCircuitOpen, bridge.feishu_direct.CircuitOpen)
+    if hasattr(bridge, "progress") and hasattr(bridge.progress, "CircuitOpen"):
+        circuit_types += (bridge.progress.CircuitOpen,)
+    if circuit_types and isinstance(exc, circuit_types):
         return False
     if hasattr(bridge, "progress") and isinstance(exc, (bridge.progress.Rejected, bridge.progress.RateLimited)):
         return False

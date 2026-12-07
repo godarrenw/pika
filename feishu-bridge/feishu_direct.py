@@ -43,19 +43,7 @@ DOC_COMMENT_EVENT = "drive.notice.comment_add_v1"
 TOKEN_REFRESH_MARGIN_SECONDS = 300
 RATE_LIMIT_CODE = 99991400
 TOKEN_EXPIRED_CODES = frozenset({99991663, 99991664, 99991668})
-REJECTED_CODES = frozenset(
-    {
-        99991679,
-        230001,
-        230011,
-        230025,
-        230027,
-        230031,
-        230054,
-        230099,
-        230110,
-    }
-)
+REJECTED_CODES = frozenset({99991679, 230001, 230011, 230025, 230027, 230031, 230054, 230099, 230110})
 RETRY_BACKOFF_BASE = (0.8, 1.8)
 
 try:
@@ -79,6 +67,12 @@ _CLI_NETWORK_ERROR = re.compile(
 _NETWORK_ERRNOS = {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH}
 _request_deadline = ContextVar("feishu_request_deadline", default=None)
 _operation = ContextVar("feishu_operation", default=None)
+_last_operation = ContextVar("feishu_last_operation", default=None)
+
+
+def last_operation_meta():
+    """Return attempt metadata from the most recently completed operation_budget."""
+    return dict(_last_operation.get() or {})
 
 
 @contextmanager
@@ -202,11 +196,13 @@ def operation_budget(kind, timeout, *, sleep_fn=None, cli_fallback=False):
         yield current
         return
     operation = _Operation(kind, sleep_fn=sleep_fn, cli_fallback=cli_fallback)
+    _last_operation.set(None)
     token = _operation.set(operation)
     try:
         with request_deadline(time.monotonic() + timeout):
             yield operation
     finally:
+        _last_operation.set({"attempts": operation.attempts, "retried": operation.attempts > 1})
         _operation.reset(token)
 
 
