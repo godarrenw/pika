@@ -1,6 +1,10 @@
 """Regression tests for private state directory permissions and doctor/hygiene checks."""
 
 from contextlib import closing
+import hashlib
+import io
+import json
+import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -20,6 +24,7 @@ if _BRIDGE_DIR not in sys.path:
 
 import deepseek_client  # noqa: E402
 import progress_monitor  # noqa: E402
+import windows  # noqa: E402
 
 
 class PrivatePermissionsTests(unittest.TestCase):
@@ -131,6 +136,47 @@ class PrivatePermissionsTests(unittest.TestCase):
         quick_rows = {row["detail"].split(":", 1)[0]: row for row in rows if row["name"] == "sqlite_quick_check"}
         self.assertEqual(quick_rows["clean.sqlite"]["status"], "ok")
         self.assertEqual(quick_rows["loose.sqlite"]["status"], "skip")
+
+    def test_deepseek_chat_completion_ignores_non_regular_usage_log(self):
+        with self.assertRaises(ValueError):
+            files.open_private_append(Path("/dev/null"))
+        receipt = {
+            "id": "ds-devnull-1",
+            "model": "deepseek-flash",
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        }
+        with (
+            patch.dict(os.environ, {"PIKA_DEEPSEEK_USAGE_LOG": "/dev/null"}),
+            patch("deepseek_client._resolve_direct_credential", return_value="unit-key"),
+            patch("deepseek_client.urllib.request.build_opener") as factory,
+        ):
+            opener = factory.return_value
+            opener.open.side_effect = [OSError("magpie down"), io.BytesIO(json.dumps(receipt).encode())]
+            result, route, status = deepseek_client.chat_completion(
+                {"messages": [{"role": "user", "content": "hi"}]},
+                caller="unit-test",
+                fallback_direct=True,
+            )
+        self.assertEqual((route, status), ("direct", 200))
+        self.assertEqual(result["id"], "ds-devnull-1")
+        self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+
+    def test_launch_lock_tightens_existing_0644_lock_without_replacing_inode(self):
+        db_path = self.private / "bridge.sqlite"
+        with closing(sqlite3.connect(db_path)) as db:
+            marker = "room:oc_test"
+            locks_dir = self.private / ".window-locks"
+            locks_dir.mkdir(mode=0o700)
+            key = hashlib.sha256(os.fsencode(str(db_path)) + b"\0" + marker.encode()).hexdigest()
+            lock_file = locks_dir / key
+            lock_file.write_bytes(b"existing")
+            lock_file.chmod(0o644)
+            original_ino = lock_file.stat().st_ino
+            with windows._launch_lock(db, marker):
+                info = lock_file.stat()
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                self.assertEqual(info.st_ino, original_ino)
 
 
 if __name__ == "__main__":

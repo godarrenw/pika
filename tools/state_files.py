@@ -152,25 +152,30 @@ def open_private_append(path, *, encoding=None):
         raise
 
 
-def tighten_mode(path, expected_mode, *, is_dir=False, dry_run=False):
+def tighten_fd(fd, expected_mode, *, is_dir=False, dry_run=False):
+    """Tighten an already-opened directory or regular file descriptor."""
+    info = os.fstat(fd)
+    if is_dir and not stat.S_ISDIR(info.st_mode):
+        return False
+    if not is_dir and not stat.S_ISREG(info.st_mode):
+        return False
+    if stat.S_IMODE(info.st_mode) == expected_mode:
+        return False
+    if not dry_run:
+        os.fchmod(fd, expected_mode)
+    return True
+
+
+def tighten_mode(path, expected_mode, *, is_dir=False, dry_run=False, dir_fd=None):
     """Tighten an existing file or directory mode without following symlinks."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_dir else os.O_NONBLOCK)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, flags, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
             return False
         raise
     try:
-        info = os.fstat(fd)
-        if is_dir and not stat.S_ISDIR(info.st_mode):
-            return False
-        if not is_dir and not stat.S_ISREG(info.st_mode):
-            return False
-        if stat.S_IMODE(info.st_mode) == expected_mode:
-            return False
-        if not dry_run:
-            os.fchmod(fd, expected_mode)
-        return True
+        return tighten_fd(fd, expected_mode, is_dir=is_dir, dry_run=dry_run)
     finally:
         os.close(fd)

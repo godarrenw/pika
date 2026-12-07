@@ -1,6 +1,7 @@
 """Bounded local maintenance for Pika's live databases, logs and media."""
 
 from contextlib import closing, ExitStack
+import errno
 import fcntl
 import gc
 import json
@@ -266,26 +267,63 @@ def _maintain_logs(private, limit, dry_run, report):
     )
 
 
-def _tighten_private_permissions(private, dry_run):
+def _tighten_private_permissions(private, dry_run, errors=None):
     """Tighten private directories to 0700 and regular files to 0600 without following symlinks."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_fd = os.open(private, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+            return []
+        raise
     tightened = []
-    pending = [private]
-    while pending:
-        path = pending.pop()
+
+    def _record_error(rel, exc):
+        if errors is not None:
+            errors[f"permissions:{rel}"] = type(exc).__name__
+
+    def _walk(dir_fd, prefix):
         try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISDIR(info.st_mode):
-            if state_files.tighten_mode(path, 0o700, is_dir=True, dry_run=dry_run):
-                tightened.append("." if path == private else str(path.relative_to(private)))
+            with os.scandir(dir_fd) as it:
+                entries = sorted(it, key=lambda entry: entry.name)
+        except OSError as exc:
+            _record_error(prefix or ".", exc)
+            return
+        for entry in entries:
+            rel = entry.name if not prefix else f"{prefix}/{entry.name}"
             try:
-                pending.extend(sorted(path.iterdir(), reverse=True))
-            except OSError:
-                continue
-        elif path != private and stat.S_ISREG(info.st_mode):
-            if state_files.tighten_mode(path, 0o600, is_dir=False, dry_run=dry_run):
-                tightened.append(str(path.relative_to(private)))
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        child_fd = os.open(entry.name, dir_flags, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                            continue
+                        _record_error(rel, exc)
+                        continue
+                    try:
+                        try:
+                            if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
+                                tightened.append(rel)
+                        except OSError as exc:
+                            _record_error(rel, exc)
+                        _walk(child_fd, rel)
+                    finally:
+                        os.close(child_fd)
+                elif entry.is_file(follow_symlinks=False):
+                    if state_files.tighten_mode(entry.name, 0o600, is_dir=False, dry_run=dry_run, dir_fd=dir_fd):
+                        tightened.append(rel)
+            except OSError as exc:
+                _record_error(rel, exc)
+
+    try:
+        try:
+            if state_files.tighten_fd(root_fd, 0o700, is_dir=True, dry_run=dry_run):
+                tightened.append(".")
+        except OSError as exc:
+            _record_error(".", exc)
+        _walk(root_fd, "")
+    finally:
+        os.close(root_fd)
     return sorted(tightened)
 
 
@@ -315,7 +353,7 @@ def run_hygiene_cycle(
     }
     try:
         if private.is_dir():
-            report["tightened_permissions"] = _tighten_private_permissions(private, dry_run)
+            report["tightened_permissions"] = _tighten_private_permissions(private, dry_run, report["errors"])
     except OSError as exc:
         report["errors"]["permissions"] = type(exc).__name__
     try:

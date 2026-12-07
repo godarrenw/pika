@@ -146,7 +146,7 @@ def record_direct_usage(
             fh.flush()
             os.fsync(fh.fileno())
             # Closing releases the inode lock, including on a failed flush.
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 

@@ -327,6 +327,63 @@ class RuntimeHygieneTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(update_state.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
 
+    def test_hygiene_isolates_permission_errors_per_path(self):
+        import stat
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o700)
+        a_json = self.private / "a.json"
+        b_json = self.private / "b.json"
+        z_json = self.private / "z.json"
+        for path, mode in ((a_json, 0o644), (b_json, 0o000), (z_json, 0o644)):
+            path.write_text("{}")
+            path.chmod(mode)
+        self.addCleanup(lambda: b_json.chmod(0o600) if b_json.exists() else None)
+
+        report = self.cycle()
+        self.assertEqual(stat.S_IMODE(a_json.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(z_json.stat().st_mode), 0o600)
+        self.assertIn("a.json", report["tightened_permissions"])
+        self.assertIn("z.json", report["tightened_permissions"])
+        self.assertEqual(report["errors"].get("permissions:b.json"), "PermissionError")
+
+    def test_hygiene_permission_walk_pins_dir_fd_against_symlink_swap(self):
+        import stat
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o700)
+        outside = Path(tempfile.mkdtemp())
+        outside_file = outside / "secret.txt"
+        outside_file.write_text("keep")
+        outside_file.chmod(0o644)
+        self.addCleanup(lambda: outside.rmdir() if outside.exists() else None)
+        self.addCleanup(lambda: outside_file.unlink(missing_ok=True))
+
+        sub = self.private / "sub"
+        sub.mkdir(mode=0o755)
+        sub.chmod(0o755)
+        sub_file = sub / "inner.json"
+        sub_file.write_text("{}")
+        sub_file.chmod(0o644)
+
+        orig_tighten_fd = hygiene.state_files.tighten_fd
+
+        def swap_after_open(fd, expected_mode, *, is_dir=False, dry_run=False):
+            changed = orig_tighten_fd(fd, expected_mode, is_dir=is_dir, dry_run=dry_run)
+            if is_dir and os.fstat(fd).st_ino == sub_ino:
+                sub.rename(self.private / "sub.moved")
+                sub.symlink_to(outside, target_is_directory=True)
+            return changed
+
+        sub_ino = sub.stat().st_ino
+        with patch.object(hygiene.state_files, "tighten_fd", side_effect=swap_after_open):
+            report = self.cycle()
+
+        self.assertIn("sub", report["tightened_permissions"])
+        self.assertIn("sub/inner.json", report["tightened_permissions"])
+        self.assertEqual(stat.S_IMODE((self.private / "sub.moved" / "inner.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
+
 
 if __name__ == "__main__":
     unittest.main()
