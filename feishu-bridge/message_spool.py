@@ -1,7 +1,9 @@
 """Keep WebSocket messages durable when the bridge SQLite writer is busy."""
 
+from contextlib import closing
 import heapq
 import json
+import os
 import secrets
 import sqlite3
 import sys
@@ -24,13 +26,28 @@ def prepare(bridge):
         staging.unlink(missing_ok=True)
 
 
+def _frames(path):
+    try:
+        with os.scandir(path) as entries:
+            for item in entries:
+                if item.name.endswith(".json"):
+                    yield item.name
+    except FileNotFoundError:
+        return
+
+
 def receive(bridge, event, start, wake, *, recall=False):
     bridge.check_intake()
     received_ms = time.time_ns() // 1_000_000
     path = directory(bridge)
+    # Keep subsequent messages and recalls behind already buffered messages.
     try:
-        # Keep subsequent messages and recalls behind already buffered messages.
-        if not next(path.glob("*.json"), None):
+        with closing(_frames(path)) as entries:
+            buffered = next(entries, None) is not None
+    except OSError as exc:
+        raise RuntimeError(f"Feishu could not inspect the local intake queue ({type(exc).__name__})") from None
+    try:
+        if not buffered:
             if recall:
                 bridge.accept_aux_frame(bridge.feishu_direct.RECALL_EVENT, event)
             else:
@@ -64,10 +81,12 @@ def drain(bridge, db, wake):
 
 
 def _drain(bridge, db, wake):
-    paths = heapq.nsmallest(32, directory(bridge).glob("*.json"))
-    for path in paths:
+    directory_path = directory(bridge)
+    names = heapq.nsmallest(32, _frames(directory_path))
+    for name in names:
         if bridge.stopping():
             return False
+        path = directory_path / name
         try:
             event, start, received_ms, recall = json.loads(path.read_bytes())
         except (ValueError, TypeError):
@@ -84,4 +103,4 @@ def _drain(bridge, db, wake):
             return False
         # If interrupted here, reprocessing hits the inbox or auxiliary dedupe key.
         path.unlink()
-    return bool(paths)
+    return bool(names)
