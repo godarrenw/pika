@@ -282,48 +282,57 @@ def _tighten_private_permissions(private, dry_run, errors=None):
         if errors is not None:
             errors[f"permissions:{rel}"] = type(exc).__name__
 
-    def _walk(dir_fd, prefix):
-        try:
-            with os.scandir(dir_fd) as it:
-                entries = sorted(it, key=lambda entry: entry.name)
-        except OSError as exc:
-            _record_error(prefix or ".", exc)
-            return
-        for entry in entries:
-            rel = entry.name if not prefix else f"{prefix}/{entry.name}"
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    try:
-                        child_fd = os.open(entry.name, dir_flags, dir_fd=dir_fd)
-                    except OSError as exc:
-                        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                            continue
-                        _record_error(rel, exc)
-                        continue
-                    try:
-                        try:
-                            if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
-                                tightened.append(rel)
-                        except OSError as exc:
-                            _record_error(rel, exc)
-                        _walk(child_fd, rel)
-                    finally:
-                        os.close(child_fd)
-                elif entry.is_file(follow_symlinks=False):
-                    if state_files.tighten_mode(entry.name, 0o600, is_dir=False, dry_run=dry_run, dir_fd=dir_fd):
-                        tightened.append(rel)
-            except OSError as exc:
-                _record_error(rel, exc)
-
+    pending = [(root_fd, "")]
     try:
         try:
             if state_files.tighten_fd(root_fd, 0o700, is_dir=True, dry_run=dry_run):
                 tightened.append(".")
         except OSError as exc:
             _record_error(".", exc)
-        _walk(root_fd, "")
+        while pending:
+            dir_fd, prefix = pending.pop()
+            try:
+                try:
+                    with os.scandir(dir_fd) as it:
+                        entries = sorted(it, key=lambda entry: entry.name)
+                except OSError as exc:
+                    _record_error(prefix or ".", exc)
+                    continue
+                children = []
+                for entry in entries:
+                    rel = entry.name if not prefix else f"{prefix}/{entry.name}"
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            try:
+                                child_fd = os.open(entry.name, dir_flags, dir_fd=dir_fd)
+                            except OSError as exc:
+                                if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                                    continue
+                                _record_error(rel, exc)
+                                continue
+                            try:
+                                if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
+                                    tightened.append(rel)
+                            except OSError as exc:
+                                _record_error(rel, exc)
+                            children.append((child_fd, rel))
+                        elif entry.is_file(follow_symlinks=False):
+                            if state_files.tighten_mode(
+                                entry.name, 0o600, is_dir=False, dry_run=dry_run, dir_fd=dir_fd
+                            ):
+                                tightened.append(rel)
+                    except OSError as exc:
+                        _record_error(rel, exc)
+                pending.extend(reversed(children))
+            finally:
+                os.close(dir_fd)
     finally:
-        os.close(root_fd)
+        while pending:
+            fd, _ = pending.pop()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return sorted(tightened)
 
 

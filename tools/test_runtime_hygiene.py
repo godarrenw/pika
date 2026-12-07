@@ -384,6 +384,48 @@ class RuntimeHygieneTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.private / "sub.moved" / "inner.json").stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
 
+    def test_hygiene_tightens_deep_directory_chain_without_recursion_error(self):
+        import stat
+        import sys
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o700)
+        depth = sys.getrecursionlimit() + 50
+        cur = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for _ in range(depth):
+                os.mkdir("d", mode=0o755, dir_fd=cur)
+                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.fchmod(nxt, 0o755)
+                os.close(cur)
+                cur = nxt
+            leaf_fd = os.open("leaf.json", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o644, dir_fd=cur)
+            try:
+                os.fchmod(leaf_fd, 0o644)
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(cur)
+
+        report = self.cycle()
+        self.assertEqual(report["errors"], {})
+        leaf_rel = "/".join(["d"] * depth) + "/leaf.json"
+        self.assertIn(leaf_rel, report["tightened_permissions"])
+        cur = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for _ in range(depth):
+                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            self.assertEqual(stat.S_IMODE(os.fstat(cur).st_mode), 0o700)
+            leaf_fd = os.open("leaf.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur)
+            try:
+                self.assertEqual(stat.S_IMODE(os.fstat(leaf_fd).st_mode), 0o600)
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(cur)
+
 
 if __name__ == "__main__":
     unittest.main()
