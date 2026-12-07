@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import bridge
 import telemetry
 from tools import pika_observability
 
@@ -195,6 +198,7 @@ class SubagentTakeoverAndBudgetTests(unittest.TestCase):
         pages_exhausted = {
             OWNER: _history(
                 _spawn("ctx_old", "较早子任务"),
+                _spawn("ctx_w4", "超时4"),
                 _spawn("ctx_w3", "超时3"),
                 _spawn("ctx_w2", "超时2"),
                 _spawn("ctx_w1", "超时1"),
@@ -206,8 +210,9 @@ class SubagentTakeoverAndBudgetTests(unittest.TestCase):
             if argv[1:4] == ["orchestration", "worker-show", "--dispatch"]:
                 did = argv[4]
                 queried.append(did)
-                clock[0] += 1.5
-                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 1.5))
+                timeout = kwargs["timeout"]
+                clock[0] += timeout
+                raise subprocess.TimeoutExpired(argv, timeout)
             if argv[1:5] == ["orchestration", "task-list", "--run", "run_1"]:
                 return _cli_ok({"tasks": tasks})
             raise AssertionError(argv[:6])
@@ -224,8 +229,9 @@ class SubagentTakeoverAndBudgetTests(unittest.TestCase):
             ),
         ):
             telemetry.inspect_live(OWNER, TICKET)
-        self.assertEqual(queried, ["ctx_w1", "ctx_w2", "ctx_w3"])
+        self.assertEqual(queried, ["ctx_w1", "ctx_w2", "ctx_w3", "ctx_w4"])
         self.assertNotIn("ctx_old", queried)
+        self.assertLessEqual(clock[0] - 600.0, telemetry._MAX_TOTAL_LOOKUP_SECONDS + 1e-6)
 
     def test_running_bound_worker_with_plan_without_milestone_falls_back_to_owner_milestone(self):
         pages = {
@@ -254,3 +260,150 @@ class SubagentTakeoverAndBudgetTests(unittest.TestCase):
         self.assertIn("子代理新计划", live["plan"])
         self.assertNotIn("主控旧计划", live["plan"])
         self.assertEqual(live["milestone"], "主控里程碑")
+
+    def test_running_bound_worker_with_empty_plan_keeps_empty_plan_and_allows_milestone_fallback(self):
+        pages = {
+            OWNER: _history(
+                _plan_tool([{"title": "主控旧计划", "status": "in_progress"}]),
+                _msg("主控里程碑"),
+                _spawn(WORKER.removeprefix("dispatch:"), "执行任务"),
+                working=False,
+            ),
+            CHILD: _history(
+                _plan_tool([]),
+                _tool("read_file", "running", call_id="c1"),
+                working=True,
+            ),
+        }
+        records = {WORKER.removeprefix("dispatch:"): {"sessionId": CHILD, "runId": "run_1", "taskId": "t1"}}
+        with (
+            patch.object(telemetry.subprocess, "run", side_effect=_worker_cli(records, [])),
+            patch.object(
+                telemetry.orca_runtime,
+                "call",
+                side_effect=lambda m, p, timeout: pages[p["sessionId"]] if m == "agentSession.history" else _options(),
+            ),
+        ):
+            live = telemetry.inspect_live(OWNER, TICKET, WORKER)
+        self.assertEqual(live["plan"], "")
+        self.assertEqual(live["milestone"], "主控里程碑")
+
+        pages[CHILD] = _history(
+            _plan_tool([]),
+            _msg("子代理里程碑"),
+            _tool("read_file", "running", call_id="c1"),
+            working=True,
+        )
+        with (
+            patch.object(telemetry.subprocess, "run", side_effect=_worker_cli(records, [])),
+            patch.object(
+                telemetry.orca_runtime,
+                "call",
+                side_effect=lambda m, p, timeout: pages[p["sessionId"]] if m == "agentSession.history" else _options(),
+            ),
+        ):
+            live_own_milestone = telemetry.inspect_live(OWNER, TICKET, WORKER)
+        self.assertEqual(live_own_milestone["plan"], "")
+        self.assertEqual(live_own_milestone["milestone"], "子代理里程碑")
+
+    def test_auto_bound_sibling_preserves_other_running_sibling_across_rounds(self):
+        now = [1800000000.0]
+        with contextlib.ExitStack() as stack:
+            private = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            stack.enter_context(
+                patch.multiple(bridge, PRIVATE=private, _DEFAULT_PRIVATE=private, CONFIG=private / "bridge.json")
+            )
+            stack.enter_context(patch.object(bridge, "config", return_value={"group": bridge.JOINED, "owner_dm": True}))
+            stack.enter_context(patch.object(bridge, "verify_identity"))
+            stack.enter_context(patch.object(bridge.feishu_direct, "get_default_client", return_value=None))
+            stack.enter_context(patch.object(bridge.task_goal, "ask_magpie", side_effect=lambda _, fb: fb))
+            db = stack.enter_context(contextlib.closing(bridge.open_bridge()))
+            event = {
+                "type": bridge.EVENT,
+                "message_type": "text",
+                "sender_type": "user",
+                "chat_type": "p2p",
+                "chat_id": bridge.OWNER_DM_CHAT,
+                "sender_id": bridge.OWNER,
+                "message_id": "om_sib",
+                "create_time": "1700000000000",
+                "content": "兄弟并发测试",
+                "reply_to": "",
+                "mentions": [],
+            }
+            with db:
+                db.execute(
+                    "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'claimed')",
+                    (TICKET, "om_sib", json.dumps(event)),
+                )
+                bridge.conversation.register(db, TICKET, event, bridge.OWNER_SCOPE)
+                db.execute("UPDATE work SET owner_chat=?, created=1700000000000 WHERE ticket=?", (OWNER, TICKET))
+
+            pages = {
+                OWNER: _history(_spawn("ctx_a", "兄弟A"), _spawn("ctx_b", "兄弟B"), working=False),
+                "sa": _history(
+                    _plan_tool([{"title": "A首轮计划", "status": "in_progress"}]),
+                    _msg("A首轮里程碑"),
+                    _tool("read_file", "running", call_id="a1"),
+                    working=True,
+                ),
+                "sb": _history(
+                    _plan_tool([{"title": "B首轮计划", "status": "in_progress"}]),
+                    _msg("B首轮里程碑"),
+                    _tool("apply_patch", "running", call_id="b1"),
+                    working=True,
+                ),
+            }
+            records = {
+                "ctx_a": {"sessionId": "sa", "runId": "run_1", "taskId": "ta"},
+                "ctx_b": {"sessionId": "sb", "runId": "run_1", "taskId": "tb"},
+            }
+            tasks = [
+                {"id": "ta", "dispatchId": "ctx_a", "spec": f"Ticket {TICKET}"},
+                {"id": "tb", "dispatchId": "ctx_b", "spec": f"Ticket {TICKET}"},
+            ]
+
+            def activity(_ticket):
+                row = db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone()
+                return telemetry.inspect_live(OWNER, TICKET, worker=row[0], detailed=True)
+
+            activity.cache = {}
+
+            def fake_cli(argv, _env, **_kw):
+                if "patch" in argv:
+                    return b'{"ok":true,"data":{}}'
+                return json.dumps({"ok": True, "data": {"message_id": "om_card_sib"}}).encode()
+
+            with (
+                patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+                patch.object(telemetry.subprocess, "run", side_effect=_worker_cli(records, tasks)),
+                patch.object(
+                    telemetry.orca_runtime,
+                    "call",
+                    side_effect=lambda m, p, timeout: (
+                        pages[p["sessionId"]] if m == "agentSession.history" else _options()
+                    ),
+                ),
+                patch("time.time", side_effect=lambda: now[0]),
+            ):
+                bridge.quiet_updates(db, activity)
+                self.assertEqual(
+                    db.execute("SELECT worker FROM work WHERE ticket=?", (TICKET,)).fetchone()[0], "dispatch:ctx_b"
+                )
+                pages["sa"] = _history(
+                    _plan_tool([{"title": "A二轮更新", "status": "in_progress"}]),
+                    _msg("A二轮里程碑"),
+                    _tool("read_file", "running", call_id="a2"),
+                    working=True,
+                )
+                now[0] += 5
+                with db:
+                    db.execute("UPDATE progress_cards SET ping_at=0 WHERE ticket=?", (TICKET,))
+                bridge.quiet_updates(db, activity)
+                plan_text, milestone = db.execute(
+                    "SELECT plan_text, milestone FROM progress_live WHERE ticket=?", (TICKET,)
+                ).fetchone()
+            self.assertIn("A二轮更新", plan_text)
+            self.assertIn("B首轮计划", plan_text)
+            self.assertIn("A二轮里程碑", milestone)
+            self.assertIn("B首轮里程碑", milestone)
