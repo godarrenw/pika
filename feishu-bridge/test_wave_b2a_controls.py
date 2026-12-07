@@ -931,12 +931,14 @@ class OwnerControlTest(unittest.TestCase):
             patch.object(bridge.inbox_cards, "DEFAULT_DB", self.private / "missing-inbox"),
             patch.object(bridge.control_status, "_items", side_effect=slow_items) as items,
             patch.object(bridge.control_status, "_tasks", return_value=2),
+            patch.object(bridge.control_status, "wait", wraps=bridge.control_status.wait) as wait_mock,
             patch.object(Path, "home", return_value=self.private),
         ):
             try:
                 started = time.monotonic()
                 snapshot = bridge.collect_live_status(self.db)
                 self.assertLess(time.monotonic() - started, 1.0)
+                self.assertIn(0.28, [c.kwargs.get("timeout") for c in wait_mock.call_args_list])
                 self.assertIn("items", snapshot["pending"])
                 self.assertEqual(snapshot["running"], 2)
                 self.assertEqual(snapshot["inbox"], {"count": 0, "titles": []})
