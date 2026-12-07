@@ -1,6 +1,7 @@
 """Exercise real SQLite lock contention and Orca delivery recovery offline."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import subprocess
 import threading
@@ -182,6 +183,93 @@ def test_committed_spool_file_cannot_block_later_batches(inbox, monkeypatch):
     assert not message_spool.drain(bridge, db, wake, cleanup_pending)
     assert not oldest.exists()
     assert bridge._acks.submit.call_count == 35
+
+
+def test_new_file_cannot_reuse_pending_cleanup_identity(inbox, monkeypatch):
+    db, event, received_ms = inbox
+    wake = threading.Event()
+    start = received_ms - 2000
+    cleanup_pending: set[str] = set()
+    db.execute("BEGIN IMMEDIATE")
+    message_spool.MessageIntake(bridge, start, wake).receive(event)
+    oldest = next(message_spool.directory(bridge).glob("*.json"))
+    writer = message_spool.MessageIntake(bridge, start, wake, cleanup_pending)
+    b = dict(event, message_id="om_newroot")
+    c = dict(event, sender_id="ou_fixturemember", message_id="om_followup", root_id="om_newroot", mentions=[])
+    observed_backlog = threading.Event()
+    removed_old_file = threading.Event()
+    bufferable = bridge.bufferable_message
+    unlink = type(oldest).unlink
+
+    def wait_after_scan(frame, *args):
+        if frame is b:
+            observed_backlog.set()
+            assert removed_old_file.wait(5)
+        return bufferable(frame, *args)
+
+    monkeypatch.setattr(bridge, "bufferable_message", wait_after_scan)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        root = pool.submit(writer.receive, b)
+        try:
+            assert observed_backlog.wait(5)
+            db.rollback()
+
+            def unlink_old(file, *, missing_ok=False):
+                if file != oldest:
+                    return unlink(file, missing_ok=missing_ok)
+                if oldest.name not in cleanup_pending or not first_pass_done:
+                    raise PermissionError("synthetic cleanup error")
+                unlink(file, missing_ok=missing_ok)
+                removed_old_file.set()
+                root.result(timeout=5)
+                writer.receive(c)
+
+            first_pass_done = False
+            monkeypatch.setattr(type(oldest), "unlink", unlink_old)
+            assert message_spool.drain(bridge, db, wake, cleanup_pending)
+            first_pass_done = True
+            assert message_spool.drain(bridge, db, wake, cleanup_pending)
+        finally:
+            removed_old_file.set()
+    assert db.execute("SELECT mid FROM inbox ORDER BY rowid").fetchall() == [
+        ("om_buffered",),
+        ("om_newroot",),
+        ("om_followup",),
+    ]
+    assert not list(message_spool.directory(bridge).glob("*.json"))
+
+
+def test_retained_recall_is_not_redispatched_after_auxiliary_expiry(inbox, monkeypatch):
+    db, event, received_ms = inbox
+    wake = threading.Event()
+    intake = message_spool.MessageIntake(bridge, received_ms - 2000, wake)
+    recall = dict(event_id="recall-fixture", message_id=event["message_id"], chat_id=event["chat_id"])
+    db.execute("BEGIN IMMEDIATE")
+    intake.receive(event)
+    intake.receive(recall, recall=True)
+    db.rollback()
+    retained = max(message_spool.directory(bridge).glob("*.json"))
+    unlink = type(retained).unlink
+
+    def fail_recall_unlink(file, *, missing_ok=False):
+        if file == retained:
+            raise PermissionError("synthetic cleanup error")
+        return unlink(file, missing_ok=missing_ok)
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(type(retained), "unlink", fail_recall_unlink)
+        assert message_spool.drain(bridge, db, wake, set())
+        assert bridge.drain_auxiliary_frame(db)
+        assert db.execute("SELECT state FROM inbox").fetchone() == ("done",)
+        with db:
+            bridge.expire_frames(db, time.time() + 2 * 86400)
+        with contextlib.closing(bridge.open_bridge()) as restarted:
+            assert not message_spool.drain(bridge, restarted, wake, set())
+            assert not bridge.drain_auxiliary_frame(restarted)
+            assert restarted.execute("SELECT state,payload FROM intake_frames").fetchall() == [("replayed", "")]
+    assert not message_spool.drain(bridge, db, wake, set())
+    assert db.execute("SELECT count(*) FROM intake_frames").fetchone() == (0,)
+    assert not retained.exists()
 
 
 def test_spool_write_failure_is_reported_to_sdk_without_private_details(inbox, monkeypatch):

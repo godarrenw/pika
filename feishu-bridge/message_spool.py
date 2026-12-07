@@ -4,12 +4,15 @@ from contextlib import closing
 import heapq
 import json
 import os
+import secrets
 import sqlite3
 import sys
 import time
 
 import bridge_store
 from tools import state_files
+
+_REPLAY_RECEIPT = "message_spool_receipt"
 
 
 def directory(bridge):
@@ -80,7 +83,7 @@ class MessageIntake:
                     (int(prefix) for prefix in prefixes if prefix.isascii() and prefix.isdecimal()), default=0
                 )
             self.sequence += 1
-            target = self.path / f"{self.sequence:020d}.json"
+            target = self.path / f"{self.sequence:020d}-{secrets.token_hex(16)}.json"
             state_files.atomic_write_json(target, [event, self.start, received_ms, recall], mode=0o600)
         except (OSError, ValueError) as exc:
             # The SDK logs the exception string, including any paths on an OSError.
@@ -99,16 +102,15 @@ def drain(bridge, db, wake, cleanup_pending):
 
 def _drain(bridge, db, wake, cleanup_pending):
     directory_path = directory(bridge)
-    for name in tuple(cleanup_pending):
-        try:
-            (directory_path / name).unlink(missing_ok=True)
-        except OSError:
-            continue
-        cleanup_pending.remove(name)
+    cleanup_pending.update(
+        name for (name,) in db.execute("SELECT id FROM intake_frames WHERE kind=?", (_REPLAY_RECEIPT,))
+    )
+    removed = [name for name in cleanup_pending if _try_unlink(directory_path / name)]
     names = heapq.nsmallest(32, (name for name in _frames(directory_path) if name not in cleanup_pending))
+    replayed = False
     for name in names:
         if bridge.stopping():
-            return False
+            break
         path = directory_path / name
         try:
             event, start, received_ms, recall = json.loads(path.read_bytes())
@@ -119,6 +121,7 @@ def _drain(bridge, db, wake, cleanup_pending):
         except (ValueError, TypeError):
             path.rename(path.with_suffix(".invalid"))
             print("Feishu recovery found an unreadable buffered message", file=sys.stderr, flush=True)
+            replayed = True
             continue
         try:
             if recall:
@@ -127,12 +130,34 @@ def _drain(bridge, db, wake, cleanup_pending):
                 bridge.accept_message(db, event, start, wake, received_ms=received_ms)
         except bridge.IntakeBusy:
             # Let the auxiliary consumer make room, then resume from disk.
-            return False
-        # The SQLite commit is already durable. Retry cleanup without replaying
-        # the file on every pass. After restart, SQLite deduplicates any replay.
-        try:
-            path.unlink()
-        except OSError as exc:
-            cleanup_pending.add(name)
+            break
+        # This consumer records the receipt before it dispatches auxiliary
+        # actions. Keep it until the file is gone, even after auxiliary expiry.
+        with db:
+            db.execute(
+                """INSERT OR IGNORE INTO intake_frames(kind,id,payload,state,stamp)
+                VALUES (?,?,'','replayed',0)""",
+                (_REPLAY_RECEIPT, name),
+            )
+        cleanup_pending.add(name)
+        replayed = True
+        if _try_unlink(path, report=True):
+            removed.append(name)
+    if removed:
+        state_files.fsync_directory(directory_path)
+        with db:
+            db.executemany(
+                "DELETE FROM intake_frames WHERE kind=? AND id=?", [(_REPLAY_RECEIPT, name) for name in removed]
+            )
+        cleanup_pending.difference_update(removed)
+    return replayed
+
+
+def _try_unlink(path, *, report=False):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        if report:
             print("Feishu buffered message cleanup deferred:", type(exc).__name__, file=sys.stderr, flush=True)
-    return bool(names)
+        return False
+    return True
