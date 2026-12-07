@@ -19,10 +19,39 @@ import tomllib
 
 CACHE = Path(".cache/check_changed.json")
 TEST_DIRS = ("feishu-bridge", "tools", "scripts")
+_GIT_REPO_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
 
 
 def git(root, *args):
     return subprocess.check_output(["git", *args], cwd=root, timeout=60)
+
+
+def git_config_get(root, *args):
+    result = subprocess.run(
+        ["git", "config", *args],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    return result.stdout.strip() or None
+
+
+def _snapshot_env():
+    return {key: value for key, value in os.environ.items() if key not in _GIT_REPO_ENV_VARS}
 
 
 def merge_base(root, requested):
@@ -196,28 +225,81 @@ def pytest_commands(tests, use_xdist):
 
 def run_staged_checks(root):
     staged = staged_files(root)
-    python_files = [str(path) for path in staged if path.suffix == ".py" and (root / path).is_file()]
     print(f"{len(staged)} staged paths", flush=True)
-    commands = ruff_commands(python_files)
-    commands.extend(mypy_commands(root, staged, python_files))
-    commands.append([sys.executable, "scripts/ratchets/run_all.py"])
-    for command in commands:
-        print(f"$ {shlex.join(command)}", flush=True)
-        subprocess.run(command, cwd=root, check=True, timeout=600)
+    env = _snapshot_env()
+    with tempfile.TemporaryDirectory(prefix="pika-staged-") as tmpdir:
+        snapshot = Path(tmpdir).resolve()
+        git(root, "checkout-index", "--all", "--force", f"--prefix={snapshot}/")
+        subprocess.run(
+            ["git", "-c", "init.defaultBranch=main", "init", "-q"],
+            cwd=snapshot,
+            env=env,
+            check=True,
+            timeout=60,
+        )
+        subprocess.run(["git", "add", "-A", "-f"], cwd=snapshot, env=env, check=True, timeout=60)
+        if not (snapshot / "scripts/ratchets/run_all.py").is_file():
+            raise FileNotFoundError("staged snapshot is missing scripts/ratchets/run_all.py")
+        python_files = [str(path) for path in staged if path.suffix == ".py" and (snapshot / path).is_file()]
+        commands = ruff_commands(python_files)
+        commands.extend(mypy_commands(snapshot, staged, python_files))
+        commands.append([sys.executable, "scripts/ratchets/run_all.py"])
+        for command in commands:
+            print(f"$ {shlex.join(command)}", flush=True)
+            subprocess.run(command, cwd=snapshot, env=env, check=True, timeout=600)
     print("Staged pre-commit checks passed.")
 
 
-def install_hooks(root):
+def _ensure_executable(path):
+    mode = path.stat().st_mode
+    if not mode & 0o111:
+        path.chmod(mode | 0o755)
+
+
+def install_hooks(root, force=False):
     hook = root / ".githooks" / "pre-commit"
     if not hook.is_file():
         raise FileNotFoundError(f"missing hook script: {hook}")
-    mode = hook.stat().st_mode
-    if not mode & 0o111:
-        hook.chmod(mode | 0o755)
+    local_hooks = git_config_get(root, "--local", "--get", "core.hooksPath")
+    if local_hooks == ".githooks":
+        _ensure_executable(hook)
+        print(
+            "Repo-local git hooks already enabled (core.hooksPath=.githooks). "
+            "Disable with: git config --local --unset core.hooksPath"
+        )
+        return
+
+    conflicts = []
+    effective_hooks = git_config_get(root, "--get", "core.hooksPath")
+    if effective_hooks is not None and effective_hooks != ".githooks":
+        conflicts.append(f"existing core.hooksPath={effective_hooks!r}")
+    hooks_dir_raw = git(root, "rev-parse", "--git-path", "hooks").decode().strip()
+    hooks_dir = Path(hooks_dir_raw) if Path(hooks_dir_raw).is_absolute() else root / hooks_dir_raw
+    if hooks_dir.is_dir():
+        custom = [
+            entry.name
+            for entry in sorted(hooks_dir.iterdir())
+            if entry.is_file() and not entry.name.endswith(".sample") and (entry.stat().st_mode & 0o111) != 0
+        ]
+        if custom:
+            conflicts.append(f"existing executable hook(s) in {hooks_dir}: {', '.join(custom)}")
+    if conflicts and not force:
+        raise ValueError(
+            "Refusing to override existing Git hooks without --force ("
+            + "; ".join(conflicts)
+            + "). Chain .githooks/pre-commit from your existing hook or rerun with --install-hooks --force."
+        )
+
+    _ensure_executable(hook)
     git(root, "config", "--local", "core.hooksPath", ".githooks")
+    rollback = (
+        f"git config --local core.hooksPath {shlex.quote(local_hooks)}"
+        if local_hooks is not None
+        else "git config --local --unset core.hooksPath"
+    )
     print(
-        "Installed repo-local git hooks (core.hooksPath=.githooks). "
-        "Disable with: git config --local --unset core.hooksPath"
+        "Installed repo-local git hooks (core.hooksPath=.githooks; commits will execute scripts in this checkout). "
+        f"Rollback with: {rollback}"
     )
 
 
@@ -269,7 +351,11 @@ def main():
     parser.add_argument(
         "--base", help="compare with the merge base of this ref and HEAD (default: origin/main or HEAD)"
     )
-    parser.add_argument("--force", action="store_true", help="ignore a cached pass")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="ignore a cached pass, or override existing Git hooks with --install-hooks",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--staged", action="store_true", help="run fast checks on staged files only (for pre-commit)")
     mode.add_argument(
@@ -281,7 +367,7 @@ def main():
     try:
         root = Path(os.fsdecode(git(Path.cwd(), "rev-parse", "--show-toplevel")).rstrip("\n"))
         if args.install_hooks:
-            install_hooks(root)
+            install_hooks(root, force=args.force)
         elif args.staged:
             run_staged_checks(root)
         else:

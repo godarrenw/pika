@@ -53,12 +53,12 @@ pytest
 
 The checks in `run_all.py` enforce repository rules, including scanning tracked production code, docs and configuration for private identifiers and credentials, and preventing new flaky sleep or sub-second wall-clock timing assertions in tests. The changed-file check selects affected tests using the merge base with `origin/main`, falling back to `HEAD`. Use `--base=<branch>` to select a different base.
 
-To enable the optional repo-local pre-commit hook (runs `ruff`, `mypy`, and `scripts/ratchets/run_all.py` on staged files without changing global git config):
+To enable the optional repo-local pre-commit hook on a trusted checkout (runs `ruff`, `mypy`, and `scripts/ratchets/run_all.py` against an isolated snapshot of the Git index without altering working-tree files or global git config):
 
 ```sh
 python3 scripts/check_changed.py --install-hooks
-# Or directly: git config --local core.hooksPath .githooks
+# Refuses to overwrite existing core.hooksPath or custom .git/hooks/* unless --force is passed
 # Disable anytime: git config --local --unset core.hooksPath
 ```
 
-You can also run the staged check manually with `python3 scripts/check_changed.py --staged`.
+You can also run the staged index check manually with `python3 scripts/check_changed.py --staged`.

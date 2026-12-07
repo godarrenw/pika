@@ -164,3 +164,59 @@ def test_flaky_ratchet_ignores_non_test_files_tracks_baseline_and_prunes(repo):
     write(repo, "test_sample.py", "def test_fixed():\n    assert True\n")
     assert invoke(repo, "--prune").returncode == 0
     assert json.loads(limits.read_text(encoding="utf-8")) == {}
+
+
+def test_alias_rebind_and_captured_binding_patch_semantics():
+    source = (
+        "import time\n"
+        "from time import monotonic as mono, sleep as pause\n"
+        "from unittest.mock import patch\n"
+        "def test_rebind():\n"
+        "    pause(0.2)\n"
+        "    with patch('time.sleep'):\n"
+        "        time.sleep(0.2)\n"
+        "        pause(0.2)\n"
+        "    pause = lambda _: None\n"
+        "    pause(0.2)\n"
+        "def test_captured_clock(self):\n"
+        "    s = mono()\n"
+        "    with patch('time.monotonic'):\n"
+        "        self.assertLess(mono() - s, 0.1)\n"
+        "        fake_s = time.monotonic()\n"
+        "        self.assertLess(time.monotonic() - fake_s, 0.1)\n"
+    )
+    assert scan_rules(source) == [
+        (5, "real-time-sleep"),
+        (8, "real-time-sleep"),
+        (14, "tight-wall-clock"),
+    ]
+
+
+def test_branch_provenance_and_measurement_time_patch_state():
+    source = (
+        "import time\n"
+        "from unittest.mock import patch\n"
+        "def test_branches(self, cond):\n"
+        "    started = time.monotonic()\n"
+        "    elapsed = time.monotonic() - started\n"
+        "    if cond:\n"
+        "        elapsed = 0\n"
+        "    self.assertLess(elapsed, 0.1)\n"
+        "    if cond:\n"
+        "        elapsed = 0\n"
+        "    else:\n"
+        "        elapsed = 1\n"
+        "    self.assertLess(elapsed, 0.1)\n"
+        "def test_measurement_patch_timing(self):\n"
+        "    s = time.monotonic()\n"
+        "    real_elapsed = time.monotonic() - s\n"
+        "    with patch('time.monotonic'):\n"
+        "        self.assertLess(real_elapsed, 0.1)\n"
+        "        patched_s = time.monotonic()\n"
+        "        patched_elapsed = time.monotonic() - patched_s\n"
+        "    self.assertLess(patched_elapsed, 0.1)\n"
+    )
+    assert scan_rules(source) == [
+        (8, "tight-wall-clock"),
+        (18, "tight-wall-clock"),
+    ]

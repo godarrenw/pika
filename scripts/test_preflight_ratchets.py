@@ -261,7 +261,11 @@ def _seed_hook_and_mypy_repo(repo):
     write(
         repo,
         "scripts/ratchets/run_all.py",
-        'from pathlib import Path\n\nwith Path(".cache/staged_ratchets").open("a") as stream:\n    stream.write("r")\n',
+        "import os\nfrom pathlib import Path\nimport subprocess\n\n"
+        'top = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, text=True, timeout=15)\n'
+        'if log := os.environ.get("PIKA_TEST_RATCHET_LOG"):\n'
+        '    with Path(log).open("a", encoding="utf-8") as stream:\n'
+        '        stream.write(top.stdout.strip() + "\\n")\n',
     )
     write(
         repo,
@@ -273,24 +277,32 @@ def _seed_hook_and_mypy_repo(repo):
     git(repo, "commit", "-qm", "seed hooks and config")
 
 
-def test_install_hooks_and_staged_pre_commit_enforce_lint_mypy_and_ratchets(repo):
+def test_install_hooks_and_staged_snapshot_enforce_lint_mypy_and_ratchets(repo, tmp_path):
     _seed_hook_and_mypy_repo(repo)
     check_changed.install_hooks(repo)
     assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
     assert (repo / ".githooks/pre-commit").stat().st_mode & 0o111
+    check_changed.install_hooks(repo)  # idempotent when already set to .githooks
 
+    ratchet_log = tmp_path / "ratchet-roots.log"
+    env = dict(os.environ, PIKA_PYTHON=sys.executable, PIKA_TEST_RATCHET_LOG=str(ratchet_log))
     write(repo, "typed.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
     git(repo, "add", "typed.py")
-    env = dict(os.environ, PIKA_PYTHON=sys.executable)
+    # Dirty the working tree without staging: staged check must still pass on the clean index.
+    write(repo, "typed.py", "def add(x:int,y:int)->str:\n  return x+y\n")
     clean = subprocess.run(
         [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
     )
     assert clean.returncode == 0, clean.stderr + clean.stdout
     assert not (repo / check_changed.CACHE).exists()
-    assert (repo / ".cache/staged_ratchets").read_text() == "r"
+    recorded_roots = ratchet_log.read_text(encoding="utf-8").splitlines()
+    assert len(recorded_roots) == 1 and Path(recorded_roots[0]).resolve() != repo.resolve()
+    assert "return x+y" in (repo / "typed.py").read_text(encoding="utf-8")
 
+    # Stage broken formatting, then fix on disk without staging: index bytes must still fail.
     write(repo, "typed.py", "def add(x:int,y:int)->int:\n  return x+y\n")
     git(repo, "add", "typed.py")
+    write(repo, "typed.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
     bad_fmt = subprocess.run(
         [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
     )
@@ -303,6 +315,42 @@ def test_install_hooks_and_staged_pre_commit_enforce_lint_mypy_and_ratchets(repo
     )
     assert bad_type.returncode != 0
     assert "Incompatible return value type" in bad_type.stdout + bad_type.stderr
+
+
+def test_staged_snapshot_catches_force_added_private_file(repo):
+    repo_root = Path(__file__).resolve().parent.parent
+    write(repo, ".gitignore", ".cache/\ndeploy/pika.toml\n")
+    for rel in ("scripts/ratchets/ratchet_baseline.py", "scripts/ratchets/check_privacy_ratchet.py"):
+        write(repo, rel, (repo_root / rel).read_text(encoding="utf-8"))
+    write(
+        repo,
+        "scripts/ratchets/run_all.py",
+        "import subprocess, sys\nfrom pathlib import Path\n"
+        'raise SystemExit(subprocess.run([sys.executable, Path(__file__).with_name("check_privacy_ratchet.py")], timeout=60).returncode)\n',
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "seed privacy check")
+    write(repo, "deploy/pika.toml", "secret = 'example'\n")
+    git(repo, "add", "-f", "deploy/pika.toml")
+    with pytest.raises(subprocess.CalledProcessError):
+        check_changed.run_staged_checks(repo)
+
+
+def test_install_hooks_protects_existing_hooks_unless_forced(repo):
+    _seed_hook_and_mypy_repo(repo)
+    git(repo, "config", "--local", "core.hooksPath", ".other-hooks")
+    with pytest.raises(ValueError, match="core.hooksPath"):
+        check_changed.install_hooks(repo)
+    check_changed.install_hooks(repo, force=True)
+    assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
+
+    subprocess.run(["git", "config", "--local", "--unset", "core.hooksPath"], cwd=repo, check=True, timeout=15)
+    hook = write(repo, ".git/hooks/pre-commit", "#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    with pytest.raises(ValueError, match="pre-commit"):
+        check_changed.install_hooks(repo)
+    check_changed.install_hooks(repo, force=True)
+    assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
 
 
 def test_run_checks_executes_mypy_when_configured(repo):
