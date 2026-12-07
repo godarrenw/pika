@@ -548,10 +548,10 @@ def _launch_lock(db, marker):
         with _memory_launch_lock:
             yield
         return
-    directory = Path(path).parent / ".window-locks"
-    directory.mkdir(mode=0o700, exist_ok=True)
+    d = Path(path).parent / ".window-locks"
+    d.mkdir(mode=0o700, exist_ok=True)
     key = hashlib.sha256(os.fsencode(path) + b"\0" + marker.encode()).hexdigest()
-    with (directory / key).open("a") as lock:
+    with os.fdopen(os.open(d / key, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

@@ -3,6 +3,11 @@ from contextlib import closing
 import sqlite3
 from pathlib import Path
 
+if __package__:
+    from . import state_files
+else:
+    import state_files
+
 
 def connect(*args, **kwargs):
     db = sqlite3.connect(*args, **kwargs)
@@ -60,6 +65,11 @@ def open_writer(path, profile="critical", timeout_ms=15000):
         # Apple SQLite needs the writer to initialize WAL sidecars before
         # mode=ro can inspect a newly created, still-empty database.
         db.execute("PRAGMA schema_version").fetchone()
+        text = str(path)
+        if text != ":memory:" and not text.startswith("file:"):
+            base = Path(path)
+            for suffix in ("", "-wal", "-shm"):
+                state_files.tighten_mode(base.with_name(base.name + suffix), 0o600)
         return db
     except BaseException:
         db.close()

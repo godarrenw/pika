@@ -287,7 +287,7 @@ def ticket_guard(db, ticket, *, blocking=True):
         return
     directory = Path(path).parent / ".ticket-locks"
     directory.mkdir(mode=0o700, exist_ok=True)
-    with (directory / progress.digest(ticket)).open("a") as lock:
+    with state_files.open_private_append(directory / progress.digest(ticket)) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -609,7 +609,7 @@ def bind_url():
 
 
 def update_config(**changes):
-    with CONFIG.with_suffix(".lock").open("a") as lock:
+    with state_files.open_private_append(CONFIG.with_suffix(".lock")) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = config()
         cfg.update(changes)
@@ -5924,7 +5924,7 @@ def listen_native(creds, start, wake, env):
 
 
 def listen(db, *, allow_cli_fallback=False):
-    with (PRIVATE / "listener.lock").open("a") as lock:
+    with state_files.open_private_append(PRIVATE / "listener.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with listener_lifecycle():
             listen_locked(db, allow_cli_fallback=allow_cli_fallback)

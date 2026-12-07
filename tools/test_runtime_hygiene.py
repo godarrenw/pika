@@ -288,6 +288,45 @@ class RuntimeHygieneTests(unittest.TestCase):
         self.assertTrue(expired.exists())
         self.assertTrue(link.is_symlink())
 
+    def test_hygiene_tightens_private_modes_without_following_symlinks(self):
+        import stat
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o755)
+        cache_dir = self.private / "cache"
+        cache_dir.mkdir(mode=0o755)
+        cache_dir.chmod(0o755)
+        meta = cache_dir / "remote_meta.meta.json"
+        meta.write_text("{}")
+        meta.chmod(0o644)
+        update_state = self.private / "update-state.json"
+        update_state.write_text("{}")
+        update_state.chmod(0o644)
+
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: outside.rmdir() if outside.exists() else None)
+        target = outside / "outside.txt"
+        target.write_text("keep")
+        target.chmod(0o644)
+        self.addCleanup(lambda: target.unlink(missing_ok=True))
+        (self.private / "external-link").symlink_to(target)
+
+        dry = self.cycle(dry_run=True)
+        self.assertEqual(
+            dry["tightened_permissions"], [".", "cache", "cache/remote_meta.meta.json", "update-state.json"]
+        )
+        self.assertEqual(stat.S_IMODE(meta.stat().st_mode), 0o644)
+
+        report = self.cycle()
+        self.assertEqual(
+            report["tightened_permissions"], [".", "cache", "cache/remote_meta.meta.json", "update-state.json"]
+        )
+        self.assertEqual(stat.S_IMODE(self.private.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(meta.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(update_state.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+
 
 if __name__ == "__main__":
     unittest.main()

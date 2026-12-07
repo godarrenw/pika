@@ -15,12 +15,13 @@ import uuid
 
 if __package__:
     from . import private_config
-    from . import orca_reaper, pika_observability as observability
+    from . import orca_reaper, pika_observability as observability, state_files
     from .sqlite_utils import connect
 else:
     import private_config
     import orca_reaper
     import pika_observability as observability
+    import state_files
     from sqlite_utils import connect
 
 
@@ -265,6 +266,29 @@ def _maintain_logs(private, limit, dry_run, report):
     )
 
 
+def _tighten_private_permissions(private, dry_run):
+    """Tighten private directories to 0700 and regular files to 0600 without following symlinks."""
+    tightened = []
+    pending = [private]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            if state_files.tighten_mode(path, 0o700, is_dir=True, dry_run=dry_run):
+                tightened.append("." if path == private else str(path.relative_to(private)))
+            try:
+                pending.extend(sorted(path.iterdir(), reverse=True))
+            except OSError:
+                continue
+        elif path != private and stat.S_ISREG(info.st_mode):
+            if state_files.tighten_mode(path, 0o600, is_dir=False, dry_run=dry_run):
+                tightened.append(str(path.relative_to(private)))
+    return sorted(tightened)
+
+
 def run_hygiene_cycle(
     *,
     private_dir=PRIVATE,
@@ -282,12 +306,18 @@ def run_hygiene_cycle(
         "checkpoints": {},
         "rotated_logs": {},
         "pruned_logs": {},
+        "tightened_permissions": [],
         "media_files": 0,
         "media_bytes": 0,
         "gc_collected": 0,
         "errors": {},
         "dry_run": bool(dry_run),
     }
+    try:
+        if private.is_dir():
+            report["tightened_permissions"] = _tighten_private_permissions(private, dry_run)
+    except OSError as exc:
+        report["errors"]["permissions"] = type(exc).__name__
     try:
         if dry_run:
             _maintain_logs(private, max_log_bytes, True, report)

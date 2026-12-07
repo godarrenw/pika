@@ -1,5 +1,6 @@
 """Durable local state files for POSIX filesystems."""
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -133,3 +134,43 @@ def locked_append_jsonl(path, record, *, return_stat=False):
         os.fsync(stream.fileno())
         fsync_directory(path.parent)
         return os.fstat(stream.fileno()) if return_stat else quarantine
+
+
+def open_private_append(path, *, encoding=None):
+    """Open or create a regular private file for appending with mode 0600."""
+    path = Path(path)
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular file at {path}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", encoding=encoding) if encoding is not None else os.fdopen(fd, "ab")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def tighten_mode(path, expected_mode, *, is_dir=False, dry_run=False):
+    """Tighten an existing file or directory mode without following symlinks."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_dir else os.O_NONBLOCK)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+            return False
+        raise
+    try:
+        info = os.fstat(fd)
+        if is_dir and not stat.S_ISDIR(info.st_mode):
+            return False
+        if not is_dir and not stat.S_ISREG(info.st_mode):
+            return False
+        if stat.S_IMODE(info.st_mode) == expected_mode:
+            return False
+        if not dry_run:
+            os.fchmod(fd, expected_mode)
+        return True
+    finally:
+        os.close(fd)
