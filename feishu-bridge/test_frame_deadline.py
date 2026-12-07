@@ -4,6 +4,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 import contextlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
@@ -90,10 +91,26 @@ class FrameDeadlineContentionTest(unittest.TestCase):
                             and sql.startswith(("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE"))
                             and not contending.is_set()
                         ):
-                            recorded["deadline"] = conn.deadline
-                            recorded["initial_ms"] = bridge.bridge_store.remaining_ms(conn.deadline)
+                            saved_deadline = conn.deadline
+                            recorded["deadline"] = saved_deadline
+                            recorded["initial_ms"] = bridge.bridge_store.remaining_ms(saved_deadline)
+                            # Probe with busy_timeout=0 while the holder still holds the lock to prove
+                            # the write genuinely hits SQLite lock contention before waiting.
+                            conn.deadline = None
+                            sqlite3.Connection.execute(conn, "PRAGMA busy_timeout=0")
+                            try:
+                                try:
+                                    orig_execute(conn, *args, **kwargs)
+                                except sqlite3.OperationalError as exc:
+                                    if not bridge.bridge_store.is_lock_error(exc):
+                                        raise
+                                    recorded["contended"] = True
+                                else:
+                                    raise AssertionError(f"Expected write-lock contention for {label}")
+                            finally:
+                                conn.deadline = saved_deadline
                             now[0] += 0.08
-                            recorded["after_wait_ms"] = bridge.bridge_store.remaining_ms(conn.deadline)
+                            recorded["after_wait_ms"] = bridge.bridge_store.remaining_ms(saved_deadline)
                             contending.set()
                         return orig_execute(conn, *args, **kwargs)
 
@@ -107,6 +124,7 @@ class FrameDeadlineContentionTest(unittest.TestCase):
                         contending.set()
                         holder.join(timeout=2)
                     self.assertFalse(holder.is_alive())
+                    self.assertTrue(recorded.get("contended"))
                     self.assertAlmostEqual(recorded["deadline"], start_mono + bridge._FRAME_DEADLINE)
                     self.assertAlmostEqual(recorded["initial_ms"], round(bridge._FRAME_DEADLINE * 1000), delta=1)
                     self.assertAlmostEqual(
