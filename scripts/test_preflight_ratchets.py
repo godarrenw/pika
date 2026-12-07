@@ -3,6 +3,7 @@
 import ast
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -208,7 +209,7 @@ def test_occurrences_follow_code_and_reject_new_or_duplicate_violations(repo, mo
 
 
 def test_filename_check_and_runner_cover_untracked_files(repo):
-    for name in ["bare-except", "subprocess-timeout", "max-lines"]:
+    for name in ["bare-except", "subprocess-timeout", "max-lines", "flaky-test"]:
         baseline(repo, name, {})
     baseline(repo, "vague-filenames", ["legacy/utils.py"])
     write(repo, "legacy/utils.py", "")
@@ -251,3 +252,141 @@ def test_privacy_rejects_force_added_private_files(repo):
         git(repo, "add", "-f", name)
     result = invoke(check_privacy_ratchet, repo)
     assert result.returncode == 1 and result.stderr.count("private file is tracked") == 3
+
+
+def _seed_hook_and_mypy_repo(repo):
+    repo_root = Path(__file__).resolve().parent.parent
+    write(repo, ".githooks/pre-commit", (repo_root / ".githooks/pre-commit").read_text(encoding="utf-8"))
+    write(repo, "scripts/check_changed.py", (repo_root / "scripts/check_changed.py").read_text(encoding="utf-8"))
+    write(
+        repo,
+        "scripts/ratchets/run_all.py",
+        "import os\nfrom pathlib import Path\nimport subprocess\n\n"
+        'top = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, text=True, check=True, timeout=15)\n'
+        'if log := os.environ.get("PIKA_TEST_RATCHET_LOG"):\n'
+        '    with Path(log).open("a", encoding="utf-8") as stream:\n'
+        '        stream.write(top.stdout.strip() + "\\n")\n',
+    )
+    write(
+        repo,
+        "pyproject.toml",
+        '[tool.ruff]\ntarget-version = "py313"\n\n'
+        '[tool.mypy]\npython_version = "3.13"\nfiles = ["typed.py"]\ncache_dir = ".cache/mypy"\n',
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "seed hooks and config")
+
+
+def test_install_hooks_and_staged_snapshot_enforce_lint_mypy_and_ratchets(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    _seed_hook_and_mypy_repo(repo)
+    check_changed.install_hooks(repo)
+    assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
+    assert (repo / ".githooks/pre-commit").stat().st_mode & 0o100
+    check_changed.install_hooks(repo)  # idempotent when already set to .githooks
+
+    ratchet_log = tmp_path / "ratchet-roots.log"
+    env = dict(os.environ, PIKA_PYTHON=sys.executable, PIKA_TEST_RATCHET_LOG=str(ratchet_log))
+    write(repo, "typed.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
+    git(repo, "add", "typed.py")
+    # Dirty the working tree and add encoding attributes without staging: staged snapshot uses raw blobs.
+    write(repo, ".gitattributes", "*.py working-tree-encoding=UTF-16LE\n")
+    write(repo, "typed.py", "def add(x:int,y:int)->str:\n  return x+y\n")
+    clean = subprocess.run(
+        [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert clean.returncode == 0, clean.stderr + clean.stdout
+    assert not (repo / check_changed.CACHE).exists()
+    recorded_roots = ratchet_log.read_text(encoding="utf-8").splitlines()
+    assert len(recorded_roots) == 1
+    assert Path(recorded_roots[0]).is_absolute() and Path(recorded_roots[0]).resolve() != repo.resolve()
+    assert "return x+y" in (repo / "typed.py").read_text(encoding="utf-8")
+    (repo / ".gitattributes").unlink()
+
+    # Stage broken formatting, then fix on disk without staging: index bytes must still fail.
+    write(repo, "typed.py", "def add(x:int,y:int)->int:\n  return x+y\n")
+    git(repo, "add", "typed.py")
+    write(repo, "typed.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
+    bad_fmt = subprocess.run(
+        [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert bad_fmt.returncode != 0
+
+    write(repo, "typed.py", "def add(x: int, y: int) -> str:\n    return x + y\n")
+    git(repo, "add", "typed.py")
+    bad_type = subprocess.run(
+        [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert bad_type.returncode != 0
+    assert "Incompatible return value type" in bad_type.stdout + bad_type.stderr
+
+
+def test_staged_snapshot_catches_force_added_private_file(repo, monkeypatch):
+    repo_root = Path(__file__).resolve().parent.parent
+    git(repo, "config", "--local", "core.splitIndex", "true")
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
+    write(repo, ".gitignore", ".cache/\ndeploy/pika.toml\n")
+    write(repo, ".gitattributes", "notes.txt working-tree-encoding=UTF-16LE\n")
+    (repo / "notes.txt").write_bytes("hello!\n".encode("utf-16-le"))
+    for rel in ("scripts/ratchets/ratchet_baseline.py", "scripts/ratchets/check_privacy_ratchet.py"):
+        write(repo, rel, (repo_root / rel).read_text(encoding="utf-8"))
+    write(
+        repo,
+        "scripts/ratchets/run_all.py",
+        "import subprocess, sys\nfrom pathlib import Path\n"
+        'raise SystemExit(subprocess.run([sys.executable, Path(__file__).with_name("check_privacy_ratchet.py")], timeout=60).returncode)\n',
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "seed privacy check")
+    assert list((repo / ".git").glob("sharedindex.*"))
+    check_changed.run_staged_checks(repo)
+    write(repo, "deploy/pika.toml", "secret = 'example'\n")
+    git(repo, "add", "-f", "deploy/pika.toml")
+    with pytest.raises(subprocess.CalledProcessError):
+        check_changed.run_staged_checks(repo)
+
+
+def test_install_hooks_protects_existing_hooks_unless_forced(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    _seed_hook_and_mypy_repo(repo)
+    (repo / ".githooks/pre-commit").chmod(0o654)
+    check_changed.install_hooks(repo)
+    assert (repo / ".githooks/pre-commit").stat().st_mode & 0o100
+
+    git(repo, "config", "--local", "core.hooksPath", ".other-hooks")
+    with pytest.raises(ValueError, match="core.hooksPath"):
+        check_changed.install_hooks(repo)
+    check_changed.install_hooks(repo, force=True)
+    assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
+
+    subprocess.run(["git", "config", "--local", "--unset", "core.hooksPath"], cwd=repo, check=True, timeout=15)
+    hook = write(repo, ".git/hooks/pre-commit", "#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    with pytest.raises(ValueError, match="pre-commit"):
+        check_changed.install_hooks(repo)
+    check_changed.install_hooks(repo, force=True)
+    assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
+
+
+def test_mypy_commands_checks_configured_tree_when_pyproject_changes(repo):
+    write(repo, "pyproject.toml", '[tool.mypy]\npython_version = "3.13"\n')
+    assert check_changed.mypy_commands(repo, [Path("pyproject.toml"), Path("typed.py")], ["typed.py"]) == [
+        [*check_changed.resolve_mypy(), "--config-file", "pyproject.toml"]
+    ]
+    assert check_changed.mypy_commands(repo, [Path("typed.py")], ["typed.py"]) == [
+        [*check_changed.resolve_mypy(), "--config-file", "pyproject.toml", "--", "typed.py"]
+    ]
+
+
+def test_run_checks_executes_mypy_when_configured(repo):
+    _seed_hook_and_mypy_repo(repo)
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "typed.py", "def ok(x: int) -> int:\n    return x\n")
+    check_changed.run_checks(repo, base)
+    assert (repo / check_changed.CACHE).is_file()
+
+    write(repo, "typed.py", "def ok(x: int) -> str:\n    return x + 1\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        check_changed.run_checks(repo, base)

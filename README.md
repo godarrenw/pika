@@ -42,12 +42,24 @@ Run `python tools/pika_doctor.py --live` and check for exit code 0. As the owner
 With Python 3.13 active, run these commands from the checkout.
 
 ```sh
-python -m pip install ruff==0.15.10 pytest==9.0.3
+python -m pip install ruff==0.15.10 mypy==1.15.0 pytest==9.0.3
 ruff check
 ruff format --check
+mypy
 python3 scripts/ratchets/run_all.py
 python3 scripts/check_changed.py
 pytest
 ```
 
-The checks in `run_all.py` enforce repository rules, including scanning tracked production code, docs and configuration for private identifiers and credentials. The changed-file check selects affected tests using the merge base with `origin/main`, falling back to `HEAD`. Use `--base=<branch>` to select a different base.
+The checks in `run_all.py` enforce repository rules, including scanning tracked production code, docs and configuration for private identifiers and credentials, and preventing new flaky sleep or sub-second wall-clock timing assertions in tests. The changed-file check selects affected tests using the merge base with `origin/main`, falling back to `HEAD`. Use `--base=<branch>` to select a different base.
+
+To enable the optional repo-local pre-commit hook on a trusted checkout (runs `ruff`, `mypy`, and `scripts/ratchets/run_all.py` against an isolated snapshot of the Git index without altering working-tree files or global git config):
+
+```sh
+python3 scripts/check_changed.py --install-hooks
+# Refuses to overwrite existing core.hooksPath or custom .git/hooks/* unless --force is passed.
+# If --force replaced an existing local core.hooksPath, run the rollback command printed by the installer;
+# otherwise disable anytime with: git config --local --unset core.hooksPath
+```
+
+You can also run the staged index check manually with `python3 scripts/check_changed.py --staged`.

@@ -10,6 +10,7 @@ CHECKS = (
     "check_bare_except_ratchet.py",
     "check_subprocess_timeout_ratchet.py",
     "check_vague_filenames.py",
+    "check_flaky_test_ratchet.py",
 )
 
 

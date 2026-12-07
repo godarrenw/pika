@@ -5,3 +5,48 @@ line-length = 120
 [tool.ruff.lint]
 # Modules in feishu-bridge/ and tools/ insert the repo root into sys.path before sibling imports.
 ignore = ["E402"]
+
+[tool.mypy]
+python_version = "3.13"
+files = ["feishu-bridge", "tools", "scripts", "conftest.py"]
+cache_dir = ".cache/mypy"
+explicit_package_bases = true
+namespace_packages = true
+ignore_missing_imports = true
+warn_unused_ignores = true
+show_error_codes = true
+# Modules use dual-import guards (`if __package__: ... else: ...`) and untyped caches (`_CACHE = {}`).
+disable_error_code = ["no-redef", "var-annotated", "annotation-unchecked"]
+
+# Grandfathered error codes for existing legacy modules; tighten as modules are typed.
+[[tool.mypy.overrides]]
+module = ["bridge"]
+disable_error_code = ["attr-defined"]
+
+[[tool.mypy.overrides]]
+module = ["feishu_direct"]
+disable_error_code = ["return-value"]
+
+[[tool.mypy.overrides]]
+module = ["slash_router"]
+disable_error_code = ["operator", "index", "attr-defined"]
+
+[[tool.mypy.overrides]]
+module = ["tools.sync_feishu_bot_menu"]
+disable_error_code = ["index"]
+
+[[tool.mypy.overrides]]
+module = ["tools.pika_policy_lint"]
+disable_error_code = ["attr-defined", "union-attr"]
+
+[[tool.mypy.overrides]]
+module = ["tools.private_config"]
+disable_error_code = ["arg-type"]
+
+[[tool.mypy.overrides]]
+module = ["tools.pika_deploy_config", "tools.pika_usage_ledger", "tools.jev_client"]
+disable_error_code = ["assignment"]
+
+[[tool.mypy.overrides]]
+module = ["tools.test_net_resilience"]
+disable_error_code = ["attr-defined"]
