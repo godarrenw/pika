@@ -140,6 +140,11 @@ def ordered_commands(value):
         yield parts
 
 
+def is_delegation_command(command, orca_programs):
+    """Return True when command invokes an `orca orchestration` subcommand."""
+    return any(PurePath(p[0]).name in orca_programs and p[1:2] == ["orchestration"] for p in ordered_commands(command))
+
+
 def sanitize_session_text(raw, *, detailed, telemetry_mod, max_len=48):
     """Strip paths, secrets, and control markup from background/tool summary text."""
     if not isinstance(raw, str):
