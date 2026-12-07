@@ -24,6 +24,17 @@ _MAX_QUIET_STATES = 512
 SLOW_PATCH_THRESHOLD_MS = 3000
 
 
+def frame_identity(payload):
+    """Return sanitized event_id from a Feishu event or WS frame payload."""
+    header, event = payload.get("header"), payload.get("event")
+    event_id = (
+        (header.get("event_id") if isinstance(header, dict) else None)
+        or payload.get("event_id")
+        or (event.get("event_id") if isinstance(event, dict) else None)
+    )
+    return event_id if isinstance(event_id, str) and event_id else None
+
+
 def remember_event_trace(ticket, event):
     """Register a ticket's trace_id from an inbox event payload if present."""
     if not ticket or not isinstance(event, dict):
