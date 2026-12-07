@@ -57,8 +57,9 @@ To enable the optional repo-local pre-commit hook on a trusted checkout (runs `r
 
 ```sh
 python3 scripts/check_changed.py --install-hooks
-# Refuses to overwrite existing core.hooksPath or custom .git/hooks/* unless --force is passed
-# Disable anytime: git config --local --unset core.hooksPath
+# Refuses to overwrite existing core.hooksPath or custom .git/hooks/* unless --force is passed.
+# If --force replaced an existing local core.hooksPath, run the rollback command printed by the installer;
+# otherwise disable anytime with: git config --local --unset core.hooksPath
 ```
 
 You can also run the staged index check manually with `python3 scripts/check_changed.py --staged`.

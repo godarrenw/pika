@@ -169,9 +169,10 @@ def test_flaky_ratchet_ignores_non_test_files_tracks_baseline_and_prunes(repo):
 def test_alias_rebind_and_captured_binding_patch_semantics():
     source = (
         "import time\n"
-        "from time import monotonic as mono, sleep as pause\n"
+        "from time import monotonic as mono\n"
         "from unittest.mock import patch\n"
         "def test_rebind():\n"
+        "    from time import sleep as pause\n"
         "    pause(0.2)\n"
         "    with patch('time.sleep'):\n"
         "        time.sleep(0.2)\n"
@@ -186,9 +187,29 @@ def test_alias_rebind_and_captured_binding_patch_semantics():
         "        self.assertLess(time.monotonic() - fake_s, 0.1)\n"
     )
     assert scan_rules(source) == [
-        (5, "real-time-sleep"),
+        (6, "real-time-sleep"),
+        (9, "real-time-sleep"),
+        (15, "tight-wall-clock"),
+    ]
+
+
+def test_ignore_directives_require_comment_tokens_and_patches_must_be_unconditional():
+    source = (
+        "from contextlib import nullcontext\n"
+        "import time\n"
+        "from unittest.mock import patch\n"
+        "def test_directives(cond):\n"
+        "    note = '# flaky-test-ignore: real-time-sleep -- literal'\n"
+        "    time.sleep(0.2)\n"
+        "    x = 1  # flaky-test-ignore: real-time-sleep -- prior line\n"
+        "    time.sleep(0.2)\n"
+        "    with (patch('time.sleep') if cond else nullcontext()):\n"
+        "        time.sleep(0.2)\n"
+    )
+    assert scan_rules(source) == [
+        (6, "real-time-sleep"),
         (8, "real-time-sleep"),
-        (14, "tight-wall-clock"),
+        (10, "real-time-sleep"),
     ]
 
 

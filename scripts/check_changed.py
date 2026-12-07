@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,8 +32,8 @@ _GIT_REPO_ENV_VARS = (
 )
 
 
-def git(root, *args):
-    return subprocess.check_output(["git", *args], cwd=root, timeout=60)
+def git(root, *args, env=None):
+    return subprocess.check_output(["git", *args], cwd=root, env=env, timeout=60)
 
 
 def git_config_get(root, *args):
@@ -75,8 +76,8 @@ def changed_files(root, base):
     return sorted({Path(os.fsdecode(name)) for name in (tracked + untracked).split(b"\0") if name})
 
 
-def staged_files(root):
-    tracked = git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "--no-renames", "-z", "--")
+def staged_files(root, env=None):
+    tracked = git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "--no-renames", "-z", "--", env=env)
     return sorted({Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name})
 
 
@@ -117,10 +118,10 @@ def ruff_commands(python_files):
 def mypy_commands(root, changed, python_files):
     if not has_mypy_config(root):
         return []
-    if python_files:
-        return [[*resolve_mypy(), "--config-file", "pyproject.toml", "--", *python_files]]
     if Path("pyproject.toml") in changed:
         return [[*resolve_mypy(), "--config-file", "pyproject.toml"]]
+    if python_files:
+        return [[*resolve_mypy(), "--config-file", "pyproject.toml", "--", *python_files]]
     return []
 
 
@@ -223,13 +224,85 @@ def pytest_commands(tests, use_xdist):
         yield [*command, "--", *map(str, tests)]
 
 
+def _active_index_path(root):
+    raw_index = os.environ.get("GIT_INDEX_FILE")
+    if raw_index:
+        return Path(raw_index) if Path(raw_index).is_absolute() else root / raw_index
+    rel_index = git(root, "rev-parse", "--git-path", "index").decode().strip()
+    return Path(rel_index) if Path(rel_index).is_absolute() else root / rel_index
+
+
+def _materialize_index_snapshot(root, snapshot, raw_entries, env):
+    entries = []
+    unique_oids = []
+    seen_oids = set()
+    for raw in raw_entries.split(b"\0"):
+        if not raw:
+            continue
+        meta, rel_bytes = raw.split(b"\t", 1)
+        mode, oid, stage = meta.decode().split(" ")
+        rel = os.fsdecode(rel_bytes)
+        if stage != "0":
+            raise ValueError(f"cannot run staged check with unmerged index entry: {rel}")
+        if mode == "160000":
+            continue
+        entries.append((mode, oid, rel))
+        if oid not in seen_oids:
+            seen_oids.add(oid)
+            unique_oids.append(oid)
+
+    blobs = {}
+    if unique_oids:
+        batch_in = ("\n".join(unique_oids) + "\n").encode()
+        out = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            input=batch_in,
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=60,
+        ).stdout
+        pos = 0
+        for _ in unique_oids:
+            nl = out.index(b"\n", pos)
+            header = out[pos:nl].decode()
+            pos = nl + 1
+            parts = header.split(" ")
+            if len(parts) != 3 or parts[1] != "blob":
+                raise ValueError(f"unexpected git cat-file header: {header}")
+            size = int(parts[2])
+            blobs[parts[0]] = out[pos : pos + size]
+            pos += size + 1
+
+    for mode, oid, rel in entries:
+        dest = snapshot / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "120000":
+            os.symlink(os.fsdecode(blobs[oid]), dest)
+        else:
+            dest.write_bytes(blobs[oid])
+            if mode == "100755":
+                dest.chmod(0o755)
+
+
 def run_staged_checks(root):
-    staged = staged_files(root)
-    print(f"{len(staged)} staged paths", flush=True)
     env = _snapshot_env()
+    index_path = _active_index_path(root)
     with tempfile.TemporaryDirectory(prefix="pika-staged-") as tmpdir:
-        snapshot = Path(tmpdir).resolve()
-        git(root, "checkout-index", "--all", "--force", f"--prefix={snapshot}/")
+        base_tmp = Path(tmpdir).resolve()
+        snapshot = base_tmp / "tree"
+        snapshot.mkdir()
+        if index_path.is_file():
+            frozen_index = base_tmp / "frozen.index"
+            shutil.copyfile(index_path, frozen_index)
+            frozen_env = dict(os.environ, GIT_INDEX_FILE=str(frozen_index))
+            staged = staged_files(root, env=frozen_env)
+            raw_entries = git(root, "ls-files", "--stage", "-z", env=frozen_env)
+            _materialize_index_snapshot(root, snapshot, raw_entries, frozen_env)
+        else:
+            staged = []
+        print(f"{len(staged)} staged paths", flush=True)
         subprocess.run(
             ["git", "-c", "init.defaultBranch=main", "init", "-q"],
             cwd=snapshot,
@@ -240,7 +313,11 @@ def run_staged_checks(root):
         subprocess.run(["git", "add", "-A", "-f"], cwd=snapshot, env=env, check=True, timeout=60)
         if not (snapshot / "scripts/ratchets/run_all.py").is_file():
             raise FileNotFoundError("staged snapshot is missing scripts/ratchets/run_all.py")
-        python_files = [str(path) for path in staged if path.suffix == ".py" and (snapshot / path).is_file()]
+        python_paths = [path for path in staged if path.suffix == ".py"]
+        missing = [str(path) for path in python_paths if not (snapshot / path).is_file()]
+        if missing:
+            raise FileNotFoundError(f"staged Python path(s) missing from index snapshot: {', '.join(missing)}")
+        python_files = [str(path) for path in python_paths]
         commands = ruff_commands(python_files)
         commands.extend(mypy_commands(snapshot, staged, python_files))
         commands.append([sys.executable, "scripts/ratchets/run_all.py"])
@@ -252,7 +329,7 @@ def run_staged_checks(root):
 
 def _ensure_executable(path):
     mode = path.stat().st_mode
-    if not mode & 0o111:
+    if not (mode & stat.S_IXUSR):
         path.chmod(mode | 0o755)
 
 
@@ -261,7 +338,8 @@ def install_hooks(root, force=False):
     if not hook.is_file():
         raise FileNotFoundError(f"missing hook script: {hook}")
     local_hooks = git_config_get(root, "--local", "--get", "core.hooksPath")
-    if local_hooks == ".githooks":
+    effective_hooks = git_config_get(root, "--get", "core.hooksPath")
+    if local_hooks == ".githooks" and effective_hooks == ".githooks":
         _ensure_executable(hook)
         print(
             "Repo-local git hooks already enabled (core.hooksPath=.githooks). "
@@ -270,7 +348,6 @@ def install_hooks(root, force=False):
         return
 
     conflicts = []
-    effective_hooks = git_config_get(root, "--get", "core.hooksPath")
     if effective_hooks is not None and effective_hooks != ".githooks":
         conflicts.append(f"existing core.hooksPath={effective_hooks!r}")
     hooks_dir_raw = git(root, "rev-parse", "--git-path", "hooks").decode().strip()
@@ -292,6 +369,13 @@ def install_hooks(root, force=False):
 
     _ensure_executable(hook)
     git(root, "config", "--local", "core.hooksPath", ".githooks")
+    effective_after = git_config_get(root, "--get", "core.hooksPath")
+    if effective_after != ".githooks":
+        origin = git_config_get(root, "--show-scope", "--show-origin", "--get", "core.hooksPath") or effective_after
+        raise ValueError(
+            f"core.hooksPath=.githooks was written to local config, but Git still resolves {origin}; "
+            "unset or update that higher-priority setting."
+        )
     rollback = (
         f"git config --local core.hooksPath {shlex.quote(local_hooks)}"
         if local_hooks is not None

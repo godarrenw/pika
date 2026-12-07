@@ -6,8 +6,10 @@ import ast
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+import io
 from pathlib import Path
 import re
+import tokenize
 
 if __package__:
     from .ratchet_baseline import run_check, scoped_nodes, signature
@@ -35,13 +37,24 @@ def is_test_file(path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
-def _has_ignore_comment(source_lines: Sequence[str] | None, lineno: int, rule_id: str) -> bool:
+def _index_ignore_comments(source_lines: Sequence[str] | None) -> dict[int, set[str]]:
     if not source_lines:
-        return False
-    return any(
-        0 <= idx < len(source_lines) and any(m.group(1) == rule_id for m in _IGNORE_RE.finditer(source_lines[idx]))
-        for idx in (lineno - 1, lineno - 2)
-    )
+        return {}
+    comments: dict[int, str] = {}
+    code_lines: set[int] = set()
+    skip = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER, tokenize.COMMENT}
+    for tok in tokenize.generate_tokens(io.StringIO("\n".join(source_lines)).readline):
+        if tok.type == tokenize.COMMENT:
+            comments[tok.start[0]] = tok.string
+        elif tok.type not in skip and tok.string.strip():
+            code_lines.update(range(tok.start[0], tok.end[0] + 1))
+    ignored: dict[int, set[str]] = {}
+    for lineno, text in comments.items():
+        if rules := {m.group(1) for m in _IGNORE_RE.finditer(text)}:
+            ignored.setdefault(lineno, set()).update(rules)
+            if lineno not in code_lines:
+                ignored.setdefault(lineno + 1, set()).update(rules)
+    return ignored
 
 
 def _number_value(node: ast.expr) -> float | None:
@@ -87,8 +100,14 @@ def _patched_target(call: ast.Call, mod_aliases: dict[str, str]) -> tuple[str, s
 
 
 def _collect_patch_calls(expr: ast.expr, mod_aliases: dict[str, str]) -> set[tuple[str, str]]:
-    targets = (_patched_target(node, mod_aliases) for node in ast.walk(expr) if isinstance(node, ast.Call))
-    return {target for target in targets if target is not None}
+    if not isinstance(expr, ast.Call):
+        return set()
+    if (target := _patched_target(expr, mod_aliases)) is not None:
+        return {target}
+    fn = _dotted_name(expr.func)
+    if (fn.endswith(".enter_context") or fn.endswith(".enter")) and expr.args:
+        return _collect_patch_calls(expr.args[0], mod_aliases)
+    return set()
 
 
 def _is_tight_bound(unit: str, bound: float | None) -> bool:
@@ -260,7 +279,7 @@ def _assigned_target(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
 
 class _Scanner:
     def __init__(self, source_lines: Sequence[str] | None) -> None:
-        self.source_lines = source_lines
+        self.ignore_map = _index_ignore_comments(source_lines)
         self.findings: list[tuple[int, str, str]] = []
         self.helper_units: dict[str, tuple[str, str | None]] = {}
         self._return_units: list[tuple[str, str | None]] | None = None
@@ -390,7 +409,7 @@ class _Scanner:
                     (mod, attr) in {("time", "sleep"), ("asyncio", "sleep")}
                     and not _is_zero_sleep(node)
                     and not state.is_call_patched(mod, attr, captured, cap_patched)
-                    and not _has_ignore_comment(self.source_lines, node.lineno, "real-time-sleep")
+                    and "real-time-sleep" not in self.ignore_map.get(node.lineno, ())
                 ):
                     self.findings.append((node.lineno, f"real-time-sleep {signature(scope, node)}", "real-time-sleep"))
 
@@ -423,7 +442,7 @@ class _Scanner:
     ) -> None:
         dur = state.duration_unit(dur_expr, self.helper_units)
         if dur is not None and _is_tight_bound(dur[0], _number_value(bound_expr)):
-            if not _has_ignore_comment(self.source_lines, lineno, "tight-wall-clock"):
+            if "tight-wall-clock" not in self.ignore_map.get(lineno, ()):
                 self.findings.append((lineno, f"tight-wall-clock {signature(scope, node)}", "tight-wall-clock"))
 
 
