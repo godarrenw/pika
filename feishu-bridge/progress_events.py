@@ -363,6 +363,32 @@ def refresh_switched_card(bridge, db, parent, result):
             )
 
 
+def saved_live_meta(raw):
+    """Parse stored live_translation JSON into a dict, returning {} on invalid data."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def saved_live_kwargs(raw):
+    """Return preserved worker and queue_summary metadata kwargs for save_progress_live."""
+    meta = saved_live_meta(raw)
+    return {"worker": meta.get("_worker"), "queue_summary": meta.get("_queue_summary")}
+
+
+def display_stage(bridge, stage, saved_translation):
+    """Preserve a queued ticket's rendered queue summary when stored stage is FIRST_CARD_TEXT."""
+    base = stage or bridge.progress.FIRST_CARD_TEXT
+    if base != bridge.progress.FIRST_CARD_TEXT:
+        return base
+    summary = saved_live_meta(saved_translation).get("_queue_summary")
+    return summary.strip() if isinstance(summary, str) and summary.strip() else base
+
+
 def refresh_progress_translation(bridge, db, ticket, *, locked=False, finished_controls=None):
     """Refresh card translations when asynchronous translation settles."""
     bridge.progress_columns(db)
@@ -408,7 +434,7 @@ def refresh_progress_translation(bridge, db, ticket, *, locked=False, finished_c
                 bridge.verify_identity()
                 bridge.progress.patch_card(
                     mid,
-                    stage,
+                    stage if color else display_stage(bridge, stage, previous),
                     bridge.lark,
                     bridge.environment(),
                     ticket=ticket,
@@ -434,6 +460,7 @@ def refresh_progress_translation(bridge, db, ticket, *, locked=False, finished_c
                     actions_text=actions_text,
                     pending_translation=waiting,
                     worker=prev_obj.get("_worker") if previous else None,
+                    queue_summary=None if color else (prev_obj.get("_queue_summary") if previous else None),
                 )
             elif mark_settled:
                 db.execute("UPDATE progress_cards SET translation_pending=0 WHERE ticket=?", (ticket,))

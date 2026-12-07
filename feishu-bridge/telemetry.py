@@ -190,17 +190,20 @@ _MAX_CHILD_WORKERS = 4
 _DISPATCH_ID = re.compile(r"(?:dispatch:)?([A-Za-z0-9_-]{1,128})")
 _FOLLOW_UP_KEYS = ("latestDispatchId", "followUpDispatchId", "nextDispatchId")
 _HIDDEN = "[已隐藏]"
-_PATH_ROOT = r"(?:(?:/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$))|~/)"
+_PATH_ROOT = (
+    r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$)|~/)"
+)
 _PLAN_PATH = re.compile(
     rf"""(["'`])(?:file://)?{_PATH_ROOT}.*?\1|“(?:file://)?{_PATH_ROOT}[^”]*”"""
     rf"""|‘(?:file://)?{_PATH_ROOT}[^’]*’|(?:file://)?{_PATH_ROOT}(?:\\ |[^\s<>"'`”’)\]，。；、])*"""
 )
 _SECRET_NAME = (
-    r"(?:[-a-z0-9_]*(?:token|cookie|password|secret)|authorization|"
-    r"[-a-z0-9_]*[_-]key|api[ ]key|apikey|key)"
+    r"(?:[-a-z0-9_]*(?:token|cookie|password|passwd|passphrase|secret|credentials?)|authorization|"
+    r"[-a-z0-9_]*[_-](?:key|pwd)|api[ ]key|apikey|key)"
 )
 _PLAN_SECRET = re.compile(
-    rf"""(?ix)(?<![a-z0-9_-])(?:--{_SECRET_NAME}(?:\s*=\s*|\s+)|{_SECRET_NAME}["']?"""
+    rf"""(?ix)(?<![a-z0-9_-])(?:--{_SECRET_NAME}(?:\s*=\s*|\s+)|--?(?:passwd|passphrase|pwd)(?:\s*=\s*|\s+)"""
+    rf"""|pwd["']?\s*[:=：]\s*|{_SECRET_NAME}["']?"""
     r"""(?:\s*[:=：]\s*|\s+(?=(?:Bearer|Basic|Digest)\s|["'`]|[A-Z0-9_/+=.-]{6,})))"""
     r"""(?:Bearer\s+|Basic\s+|Digest\s+)?(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s;,，。；、)\]]+)"""
     r"""(?:,[ \t]*[\w-]+=(?:"[^"]*"|[^\s,，。；、]+))*"""
@@ -252,7 +255,8 @@ _NETWORK_ERROR_CODES = frozenset(
 _MILESTONE_UNSAFE = re.compile(
     rf"(?ix){_PATH_ROOT}|(?<![a-z0-9_-]){_SECRET_NAME}\s*[=:：]"
     rf"|(?<![a-z0-9_-]){_SECRET_NAME}[ \t]+[a-z0-9_/-]+"
-    r"|\b(?:authorization|cookie|bearer|password)\b"
+    r"|(?<![a-z0-9_-])(?:--?pwd\b|pwd\s*[=:：])"
+    r"|\b(?:authorization|cookie|bearer|password|passwd|passphrase|credentials?)\b"
 )
 _MILESTONE_PATH_FRAGMENT = re.compile(r"(?i)(?:[a-z0-9_.-]+/)+[a-z0-9_.-]+")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?")

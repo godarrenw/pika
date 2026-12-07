@@ -10,8 +10,8 @@ import shlex
 
 _HIDDEN = "[已隐藏]"
 _ABS_ROOT = (
-    r"(?:(?:/(?:Users|Volumes|private|tmp|opt|etc|var|usr|home|bin|sbin|root|mnt|proc|sys|dev"
-    r"|Library|System|Applications)(?=/|[\s`'\"”’)\]，。；、]|$))|~/)"
+    r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)/(?:Users|Volumes|private|tmp|opt|etc|var|usr|home|bin|sbin|root"
+    r"|mnt|proc|sys|dev|Library|System|Applications)(?=/|[\s`'\"”’)\]，。；、]|$)|~/)"
 )
 _ABS_PATH = re.compile(
     rf"""(["'`])(?:file://)?{_ABS_ROOT}.*?\1|“(?:file://)?{_ABS_ROOT}[^”]*”"""
@@ -269,7 +269,9 @@ def _foreground_summary(history, *, detailed, telemetry_mod):
     plan = telemetry_mod._latest_plan(items, turn_id, detailed=detailed) or ""
     for line in plan.splitlines():
         if line.startswith("- 🔄 "):
-            return line.removeprefix("- 🔄 ").strip()
+            raw_title = re.sub(r"\\([*_`~#\[\]()>\\])", r"\1", line.removeprefix("- 🔄 ").strip())
+            sanitized = sanitize_session_text(raw_title, detailed=detailed, telemetry_mod=telemetry_mod)
+            return telemetry_mod._format_display(sanitized, 48) if sanitized else "前序任务"
     return "前序任务"
 
 
@@ -315,7 +317,7 @@ def inspect_queued_ticket(history, ticket, *, detailed=False, telemetry_mod):
         for task in bg_tasks:
             plan_lines.append(f"- 🔄 前序后台命令：{task['summary']}")
     elif fg_summary:
-        plan_lines.append(f"- 🔄 前序活跃任务：{telemetry_mod._format_display(fg_summary, 48)}")
+        plan_lines.append(f"- 🔄 前序活跃任务：{fg_summary}")
     else:
         plan_lines.append("- 🔄 等待前序任务或后台命令完成")
 

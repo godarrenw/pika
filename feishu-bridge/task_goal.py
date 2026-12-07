@@ -36,14 +36,14 @@ _PURE_CONFIRM_WORDS = frozenset(
         "可以 好 好的 行 行的 嗯 嗯嗯 哦 奥 ok okay yes yep yeah sure go proceed lgtm "
         "approve approved confirm confirmed 确认 同意 没问题 可以的 没意见 就这样 就这么办 "
         "按这个来 按这个做 按此执行 按方案来 按建议来 按推荐来 按上面来 按你说的来 "
-        "照做 准了 批准 通过 都可以 都行 收到 好哒 可以呀 可以啊 好呀 好啊"
+        "照做 准了 批准 通过 都可以 都行 收到 好哒 可以呀 可以啊 好呀 好啊 好吧 行吧 嗯好 嗯呐 妥 妥的 中"
     ).split()
 ) | {"go ahead"}
 _SHORT_FOLLOW_WORDS = frozenset(
     (
-        "继续 继续吧 接着做 继续推进 继续修 开始 开始吧 动手 开干 干吧 去吧 "
-        "直接修 直接改 直接做 直接办 全部修复 全部修 全修 都修 都改 都做 "
-        "一起修 一起改 修吧 改吧 修一下 改一下 补一下 加上 加上吧 提交 提pr 合并 "
+        "继续 继续吧 接着做 继续推进 继续修 开始 开始吧 动手 开干 干吧 去吧 去修 修 改 做 办 发 查 看 跑 停 "
+        "直接修 直接改 直接做 直接办 全部修复 全部修 全修 都修 都改 都做 试试 再跑 重跑 接着 跟进 "
+        "一起修 一起改 修吧 改吧 修一下 改一下 补一下 加上 加上吧 提交 提pr 合并 查下 看下 看看 修下 改下 "
         "重试 再试一次 再试试 再看看 发吧 直接发 发出 发出去 按这个改 按这个修 修复 处理 执行"
     ).split()
 ) | {"提 pr"}
@@ -142,9 +142,6 @@ def needs_context(text):
     segments = [seg.strip(_OUTER_PUNCT) for seg in _SEGMENT_SPLIT.split(core) if seg.strip(_OUTER_PUNCT)]
     if segments and all(_is_short_segment(seg) for seg in segments):
         return True
-    compact = re.sub(r"\s+", "", core)
-    if len(compact) <= 3 and not re.search(r"[A-Za-z0-9]{2,}", compact):
-        return True
     return False
 
 
@@ -231,6 +228,40 @@ def _table_exists(db, name):
     return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
 
 
+def _scope_allowed(scope, event, is_group):
+    if not is_group:
+        return True
+    try:
+        parsed = json.loads(scope or "")
+    except ValueError:
+        return False
+    chat_id = event.get("chat_id")
+    return (
+        isinstance(parsed, list) and len(parsed) >= 2 and parsed[0] == "group" and (not chat_id or parsed[1] == chat_id)
+    )
+
+
+def _lookup_mid_context(db, target_mid, event, is_group):
+    if _table_exists(db, "history"):
+        row = db.execute("SELECT question, answer, scope FROM history WHERE mid=?", (target_mid,)).fetchone()
+        if row and _scope_allowed(row[2], event, is_group):
+            text = (_extract_content_text(row[1]) or _extract_content_text(row[0]))[:500]
+            if text:
+                return text
+    if _table_exists(db, "work") and _table_exists(db, "inbox"):
+        row = db.execute(
+            """SELECT w.question, i.state, p.task_summary, p.stage, w.scope
+            FROM work w JOIN inbox i USING(ticket) LEFT JOIN progress_cards p USING(ticket)
+            WHERE w.mid=? OR p.card=?""",
+            (target_mid, target_mid),
+        ).fetchone()
+        if row and (not is_group or (row[1] != "owner_only" and _scope_allowed(row[4], event, is_group))):
+            return (_extract_content_text(row[2]) or _extract_content_text(row[0]) or _extract_content_text(row[3]))[
+                :500
+            ]
+    return ""
+
+
 def resolve_local_context(db, ticket, event, owner_scope):
     """Gather sanitized quoted/recent context from event or local SQLite without network I/O."""
     quoted_text = ""
@@ -261,21 +292,35 @@ def resolve_local_context(db, ticket, event, owner_scope):
     mid = event.get("message_id") or ""
     reply_mid = event.get("reply_to") or event.get("parent_id") or ""
     if not quoted_text and isinstance(reply_mid, str) and reply_mid:
-        if _table_exists(db, "history"):
-            row = db.execute("SELECT question, answer, scope FROM history WHERE mid=?", (reply_mid,)).fetchone()
-            if row and (not is_group or not str(row[2] or "").startswith('["p2p"')):
-                quoted_text = (_extract_content_text(row[1]) or _extract_content_text(row[0]))[:500]
-        if not quoted_text and _table_exists(db, "work") and _table_exists(db, "inbox"):
-            row = db.execute(
-                """SELECT w.question, i.state, p.task_summary, p.stage
-                FROM work w JOIN inbox i USING(ticket) LEFT JOIN progress_cards p USING(ticket)
-                WHERE w.mid=? OR p.card=?""",
-                (reply_mid, reply_mid),
+        quoted_text = _lookup_mid_context(db, reply_mid, event, is_group)
+        if not quoted_text and _table_exists(db, "sent_messages"):
+            srow = db.execute(
+                "SELECT ticket, source_mid, destination, chat_id FROM sent_messages WHERE message_id=?",
+                (reply_mid,),
             ).fetchone()
-            if row and (not is_group or row[1] != "owner_only"):
-                quoted_text = (
-                    _extract_content_text(row[2]) or _extract_content_text(row[0]) or _extract_content_text(row[3])
-                )[:500]
+            if srow:
+                sticket, source_mid, destination, schat_id = srow
+                event_chat = event.get("chat_id")
+                allowed = not is_group or (
+                    destination != "owner-reply" and (not schat_id or not event_chat or schat_id == event_chat)
+                )
+                if allowed and source_mid:
+                    quoted_text = _lookup_mid_context(db, source_mid, event, is_group)
+                if allowed and not quoted_text and sticket and _table_exists(db, "work") and _table_exists(db, "inbox"):
+                    wrow = db.execute(
+                        """SELECT w.question, i.state, p.task_summary, p.stage, w.scope
+                        FROM work w JOIN inbox i USING(ticket) LEFT JOIN progress_cards p USING(ticket)
+                        WHERE w.ticket=?""",
+                        (sticket,),
+                    ).fetchone()
+                    if wrow and (
+                        not is_group or (wrow[1] != "owner_only" and _scope_allowed(wrow[4], event, is_group))
+                    ):
+                        quoted_text = (
+                            _extract_content_text(wrow[2])
+                            or _extract_content_text(wrow[0])
+                            or _extract_content_text(wrow[3])
+                        )[:500]
 
     if not recent_text:
         scope = None

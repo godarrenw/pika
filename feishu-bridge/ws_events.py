@@ -23,13 +23,19 @@ class _QuietUnregisteredEventHandler:
     def __init__(self, inner):
         self._inner = inner
 
-    def do_without_validation(self, payload):
+    def _dispatch(self, method_name, *args, **kwargs):
         try:
-            return self._inner.do_without_validation(payload)
+            return getattr(self._inner, method_name)(*args, **kwargs)
         except Exception as exc:
             if str(exc).startswith("processor not found, type:"):
                 return None
             raise
+
+    def do_without_validation(self, *args, **kwargs):
+        return self._dispatch("do_without_validation", *args, **kwargs)
+
+    def _do_without_validation(self, *args, **kwargs):
+        return self._dispatch("_do_without_validation", *args, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._inner, name)

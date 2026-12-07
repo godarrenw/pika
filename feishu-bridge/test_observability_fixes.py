@@ -294,20 +294,37 @@ class BridgeProgressJsonlTests(unittest.TestCase):
         def activity(_tid):
             return {"model": "Gemini 4 Hydrogen", "action": "▶ 正在运行命令"}
 
-        # 1. Transient failure -> uncertain triggered + circuit_open logged.
-        with patch.object(bridge, "post_card", side_effect=progress.RequestError("circuit_open")):
+        calls = []
+
+        def transport(argv, _env, **_kw):
+            calls.append(list(argv))
+            if len(calls) == 1:
+                raise feishu_direct.CliCircuitOpen("circuit_open")
+            if "+messages-reply" in argv:
+                return json.dumps({"ok": True, "data": {"message_id": "om_cardobs1"}}).encode("utf-8")
+            return json.dumps({"ok": True, "data": {}}).encode("utf-8")
+
+        with patch.object(bridge.feishu_direct, "cli_check_output", side_effect=transport):
+            # 1. Transient failure -> uncertain triggered + circuit_open logged.
             bridge.automatic_first_cards(self.db, activity, cycle=cycle)
-        # 2. Retry succeeds -> api recovered + card created + uncertain recovered.
-        with patch.object(bridge, "post_card", return_value=("om_cardobs1", None)):
+            self.assertEqual(
+                self.db.execute("SELECT operation FROM progress_uncertain WHERE ticket=?", (TICKET,)).fetchone(),
+                ("card",),
+            )
+            # 2. Retry succeeds -> api recovered + card created + uncertain recovered.
             cycle.failures[("first", TICKET)] = (1, 0)
             bridge.automatic_first_cards(self.db, activity, cycle=cycle)
-        # 3. Routine quiet_update (no state change, fast) does NOT spam jsonl; bg_started DOES emit.
-        with patch.object(bridge.progress, "patch_card"):
+            self.assertEqual(
+                self.db.execute("SELECT card FROM progress_cards WHERE ticket=?", (TICKET,)).fetchone(),
+                ("om_cardobs1",),
+            )
+            self.assertIsNone(self.db.execute("SELECT 1 FROM progress_uncertain WHERE ticket=?", (TICKET,)).fetchone())
+            # 3. Routine quiet_update (no state change, fast) does NOT spam jsonl; bg_started DOES emit.
             progress_events.record_quiet_update(
                 bridge,
                 None,
                 TICKET,
-                mid="om_card_obs",
+                mid="om_cardobs1",
                 stage=progress.FIRST_CARD_TEXT,
                 live={"queued": False, "background_tasks": []},
                 rebound=False,
@@ -318,20 +335,35 @@ class BridgeProgressJsonlTests(unittest.TestCase):
                 bridge,
                 None,
                 TICKET,
-                mid="om_card_obs",
+                mid="om_cardobs1",
                 stage=progress.FIRST_CARD_TEXT,
                 live={"queued": False, "background_tasks": [{"id": "bg1"}]},
                 rebound=False,
                 duration_ms=25.0,
                 recovery_stages=(),
             )
-        # 4. Stage update + finish emit structured durations.
-        progress.prepare_stage(self.db, TICKET, "阶段一已完成")
-        with patch.object(bridge.progress, "patch_card"):
+            # 4. Stage update + finish emit structured durations via transport patch boundary.
+            progress.prepare_stage(self.db, TICKET, "阶段一已完成")
             bridge.update_stage(self.db, TICKET, ev, "阶段一已完成")
             bridge.finish_progress(self.db, TICKET, "全部完成", "green")
+
         # 5. RateLimited retry emits progress.api.retry.
         cycle.failed(self.db, ("update", TICKET), progress.RateLimited("http=429"))
+
+        patch_payloads = [
+            argv[argv.index("--data") + 1]
+            for argv in calls
+            if argv[1:4] == ["im", "messages", "patch"] and "--data" in argv
+        ]
+        self.assertGreaterEqual(len(patch_payloads), 2)
+        self.assertIn("阶段一已完成", patch_payloads[0])
+        self.assertIn("全部完成", patch_payloads[-1])
+        self.assertEqual(
+            self.db.execute(
+                "SELECT stage, finish_color, finish_pending FROM progress_cards WHERE ticket=?", (TICKET,)
+            ).fetchone(),
+            ("全部完成", "green", 0),
+        )
 
         raw_log = (self.private / "bridge-progress.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("秘密正文", raw_log)

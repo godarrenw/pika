@@ -1488,7 +1488,18 @@ def progress_live_pending(bridge, detail, plan, milestone):
 
 
 def save_progress_live(
-    bridge, db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None, worker=None
+    bridge,
+    db,
+    ticket,
+    detail,
+    plan,
+    milestone,
+    displayed,
+    *,
+    actions_text=None,
+    pending_translation=None,
+    worker=None,
+    queue_summary=None,
 ):
     if bridge.windows._has_table(db, "progress_cards"):
         bridge.progress_columns(db)
@@ -1504,6 +1515,8 @@ def save_progress_live(
         payload["actions_text"] = stored_actions
     if worker:
         payload["_worker"] = worker
+    if isinstance(queue_summary, str) and queue_summary.strip():
+        payload["_queue_summary"] = queue_summary.strip()
     pending = (
         int(bridge.progress_live_pending(detail, plan, milestone))
         if pending_translation is None
@@ -1712,6 +1725,7 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                         displayed,
                         actions_text=actions_text,
                         worker=live.get("discovered_worker") or live.get("observed_worker"),
+                        queue_summary=live.get("queue_summary") if live.get("queued") else None,
                     )
                 loc = bridge.conversation.location(db, event, bridge.OWNER_SCOPE)
                 bridge.remember_progress_thread(db, event, loc, receipt)
@@ -1929,7 +1943,15 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             "UPDATE progress_cards SET ping_at=? WHERE ticket=?", (time.time() + bridge.progress.QUIET_SECONDS, ticket)
         )
         bridge.save_progress_live(
-            db, ticket, detail, plan, milestone, displayed, actions_text=actions_text, worker=worker
+            db,
+            ticket,
+            detail,
+            plan,
+            milestone,
+            displayed,
+            actions_text=actions_text,
+            worker=worker,
+            queue_summary=live.get("queue_summary") if live.get("queued") else None,
         )
         if activity:
             activity.cache[ticket] = fingerprint

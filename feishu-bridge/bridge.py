@@ -2403,20 +2403,9 @@ def progress_live_pending(detail, plan, milestone):
     return progress_monitor.progress_live_pending(sys.modules[__name__], detail, plan, milestone)
 
 
-def save_progress_live(
-    db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None, worker=None
-):
+def save_progress_live(db, ticket, detail, plan, milestone, displayed, **kwargs):
     return progress_monitor.save_progress_live(
-        sys.modules[__name__],
-        db,
-        ticket,
-        detail,
-        plan,
-        milestone,
-        displayed,
-        actions_text=actions_text,
-        pending_translation=pending_translation,
-        worker=worker,
+        sys.modules[__name__], db, ticket, detail, plan, milestone, displayed, **kwargs
     )
 
 
