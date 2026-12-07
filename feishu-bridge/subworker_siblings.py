@@ -34,14 +34,21 @@ def combine_bound_with_siblings(
         },
     }
     siblings_by_id = {child.get("dispatch_id"): child for child in siblings}
-    return [
-        entry
-        for entry in (
-            bound_record if rec.get("dispatch_id") in exclude_dispatches else siblings_by_id.get(rec.get("dispatch_id"))
-            for rec in owner_all_spawned
-        )
-        if entry is not None
-    ]
+    combined: list[dict[str, Any]] = []
+    added_bound = False
+    for rec in owner_all_spawned:
+        did = rec.get("dispatch_id")
+        if did in exclude_dispatches:
+            if not added_bound:
+                combined.append(bound_record)
+                added_bound = True
+            continue
+        sibling = siblings_by_id.get(did)
+        if sibling is not None:
+            combined.append(sibling)
+    if not added_bound:
+        combined.append(bound_record)
+    return combined
 
 
 def resolve_bound_siblings(
@@ -117,8 +124,11 @@ def resolve_owner_siblings(
     )
     if worker_terminal or not owner_subworkers:
         return owner_subworkers, sib_unknown, [], None
+    bound_result: dict[str, Any] = dict(result)
     if include_plan and subworkers:
-        result["plan"] = telemetry_mod._format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
+        bound_result["plan"] = telemetry_mod._format_subworker_plan(
+            subworkers, extra_plan=result["plan"], detailed=detailed
+        )
     combined, active_sib = resolve_bound_siblings(
         all_spawned,
         owner_subworkers,
@@ -127,7 +137,17 @@ def resolve_owner_siblings(
         bound_dispatch_id=dispatch_info.get("dispatch_id") or worker.removeprefix("dispatch:"),
         bound_title=dispatch_info.get("title") or "",
         bound_running=bound_running,
-        result=result,
+        result=bound_result,
         active_subworker_fn=telemetry_mod._active_subworker,
     )
+    if active_sib:
+        result.update(
+            worker_activity_unknown=bound_result["worker_activity_unknown"],
+            worker_active=bound_result["worker_active"],
+            session_idle_seconds=bound_result["session_idle_seconds"],
+            actions=bound_result["actions"],
+            actions_text=bound_result["actions_text"],
+            plan=bound_result["plan"],
+            milestone=bound_result["milestone"],
+        )
     return owner_subworkers, sib_unknown, combined, active_sib

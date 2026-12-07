@@ -2327,9 +2327,10 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         if include_plan and subworkers:
             result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
-    if worker_terminal and owner_subworkers:
+    if worker_terminal:
         result["worker_activity_unknown"] |= sib_unknown
-        result["worker_active"] |= any(c.get("has_work") for c in owner_subworkers)
+        if owner_subworkers:
+            result["worker_active"] |= any(c.get("has_work") for c in owner_subworkers)
         owner_active = _active_subworker([child for child in owner_subworkers if child.get("is_active")])
         discovered = _pick_discovered_worker(owner_subworkers, owner_active)
         if discovered:
