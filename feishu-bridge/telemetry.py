@@ -15,6 +15,7 @@ import time
 import orca_runtime
 from progress import QUIET_TEXT
 import session_background
+import subworker_progress
 from tools import pika_observability
 
 
@@ -186,6 +187,10 @@ _MAX_CALL_TIMING = 512
 _ORCA = "/Applications/Orca.app/Contents/Resources/bin/orca"
 _READ_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 _MAX_LOOKUP_SECONDS = 1.5
+_OPTIONS_LOOKUP_SECONDS = subworker_progress.OPTIONS_LOOKUP_SECONDS
+_MIN_HISTORY_SECONDS = subworker_progress.MIN_HISTORY_SECONDS
+_SUBWORKER_LOOKUP_SECONDS = subworker_progress.SUBWORKER_LOOKUP_SECONDS
+_MAX_TOTAL_LOOKUP_SECONDS = subworker_progress.MAX_TOTAL_LOOKUP_SECONDS
 _MAX_CHILD_WORKERS = 4
 _DISPATCH_ID = re.compile(r"(?:dispatch:)?([A-Za-z0-9_-]{1,128})")
 _FOLLOW_UP_KEYS = ("latestDispatchId", "followUpDispatchId", "nextDispatchId")
@@ -1521,7 +1526,10 @@ def _latest_milestone(items, turn_id, *, detailed=False):
 
 def _current_options(session, deadline):
     try:
-        return _read("agentSession.options", session, deadline).get("current") or {}
+        capped = subworker_progress.options_deadline(
+            deadline, now=time.monotonic(), max_seconds=_OPTIONS_LOOKUP_SECONDS
+        )
+        return _read("agentSession.options", session, capped).get("current") or {}
     except _READ_ERRORS:
         return {}
 
@@ -1833,13 +1841,48 @@ def active_background_tasks(session, *, ticket="", detailed=False, timeout=1.5):
     )
 
 
-def _active_subworker(subworkers):
-    running = [child for child in reversed(subworkers) if child["status"] == "running"]
-    return (
-        next((child for child in running if child.get("action", "").startswith("▶ ")), None)
-        or next((child for child in running if child.get("action")), None)
-        or (running[0] if running else None)
+def _phase_deadline(deadline, min_seconds, *, total_deadline=None):
+    return subworker_progress.phase_deadline(
+        deadline, min_seconds, max_lookup=_MAX_LOOKUP_SECONDS, now=time.monotonic(), total_deadline=total_deadline
     )
+
+
+def _turn_context(items, turn_id, cfg):
+    max_steps, include_plan, detailed = cfg
+    if not turn_id:
+        return [], "", "", ""
+    actions = _recent_actions(items, turn_id, limit=5, detailed=detailed) if max_steps > 0 else []
+    plan = (_latest_plan(items, turn_id, detailed=detailed) or "") if include_plan else ""
+    milestone = _latest_milestone(items, turn_id, detailed=detailed) if include_plan else ""
+    return actions, _format_actions_text(actions), plan, milestone
+
+
+def _apply_child_takeover(
+    target, subworkers, active, items, turn_id, cfg, *, parent_running=False, chain_model=False, parent=None
+):
+    actions, actions_text, plan, milestone = _turn_context(items, turn_id, cfg)
+    p_action, p_call_id = parent if parent is not None else (target["action"], target["call_id"])
+    subworker_progress.apply_active_child(
+        target,
+        subworkers,
+        active,
+        parent_running=parent_running,
+        parent_action=p_action,
+        parent_call_id=p_call_id,
+        parent_actions=target["actions"] or actions,
+        parent_actions_text=target["actions_text"] or actions_text,
+        parent_plan=target["plan"] or plan,
+        parent_milestone=milestone or target["milestone"],
+        include_plan=cfg[1],
+        detailed=cfg[2],
+        format_subworker_plan=_format_subworker_plan,
+        sanitize_title=_sanitize_subworker_title,
+        chain_model_label=_chain_model_label if chain_model else None,
+    )
+
+
+def _active_subworker(subworkers):
+    return subworker_progress.active_subworker(subworkers)
 
 
 def _inspect_subworkers(
@@ -1855,6 +1898,7 @@ def _inspect_subworkers(
     ticket="",
     parent_task=None,
     tasks_by_run=None,
+    total_deadline=None,
 ):
     seen = seen_sessions if seen_sessions is not None else set()
     if parent_session:
@@ -1863,41 +1907,39 @@ def _inspect_subworkers(
     tasks_by_run = {} if tasks_by_run is None else tasks_by_run
     children = []
     activity_unknown = False
+    cli_timed_out = False
     for record in reversed(spawned[-_MAX_CHILD_WORKERS:]):
         title = record.get("title")
         if record.get("status"):
             children.append({"title": title, "status": record["status"]})
             continue
+        child_deadline = (
+            deadline
+            if (total_deadline is None or cli_timed_out)
+            else _phase_deadline(deadline, _SUBWORKER_LOOKUP_SECONDS, total_deadline=total_deadline)
+        )
         info = {}
-        if time.monotonic() < deadline:
+        if time.monotonic() < child_deadline:
             try:
-                info = _inspect_dispatch(record["dispatch_id"], deadline)
+                info = _inspect_dispatch(record["dispatch_id"], child_deadline)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                cli_timed_out = True
             except _READ_ERRORS:
                 pass
         terminal = info.get("terminal_state")
         if ticket_ref:
-            matches = _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task)
+            matches = _worker_matches_scope(info, ticket_ref, tasks_by_run, child_deadline, parent_task)
             if not matches:
                 activity_unknown |= matches is None and not terminal
                 continue
         current = {key: record[key] for key in ("model", "effort") if record.get(key)}
         current.update(info.get("launch_options") or {})
-        child = {
-            "title": title,
-            "status": "running",
-            "model": _chain_model_label("", _model_label(current, {}, worker=True)),
-            "action": "",
-            "call_id": "",
-            "actions": [],
-            "actions_text": "",
-            "plan": "",
-            "milestone": "",
-            "dispatch_id": info.get("dispatch_id") or record.get("dispatch_id", ""),
-            "ticket_verified": bool(ticket_ref and info.get("is_active")),
-            "terminal_state": terminal or "",
-            "is_active": info.get("is_active") is True,
-            "session_cycle": False,
-        }
+        child = subworker_progress.make_child_record(
+            record,
+            info,
+            model=_chain_model_label("", _model_label(current, {}, worker=True)),
+            ticket_scoped=bool(ticket_ref),
+        )
         session = info.get("session")
         if terminal:
             child["status"] = "done" if terminal in _COMPLETE else "failed"
@@ -1906,11 +1948,18 @@ def _inspect_subworkers(
             child["session_cycle"] = True
         elif session:
             seen.add(session)
-            history = _read_history(session, deadline, 60)
+            hist_deadline = (
+                child_deadline
+                if total_deadline is None
+                else _phase_deadline(child_deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline)
+            )
+            history = _read_history(session, hist_deadline, 60)
+            child["history_unavailable"] = not isinstance(history.get("working"), bool)
+            activity_unknown |= child["history_unavailable"]
             latest = history.get("latestTurn") or {}
             turn, turn_id = latest.get("turn") or {}, latest.get("itemId")
-            if time.monotonic() < deadline:
-                current = _with_launch_options(_current_options(session, deadline), current)
+            if time.monotonic() < hist_deadline:
+                current = _with_launch_options(_current_options(session, hist_deadline), current)
             child["model"] = _chain_model_label("", _model_label(current, turn, worker=True))
             items = history.get("items", [])
             running = history.get("working") is True or not latest
@@ -1918,11 +1967,16 @@ def _inspect_subworkers(
             if depth < 2:
                 dispatch_id = info.get("dispatch_id") or record["dispatch_id"]
                 lower = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
+                nested_deadline = (
+                    child_deadline
+                    if (total_deadline is None or cli_timed_out)
+                    else _phase_deadline(child_deadline, _SUBWORKER_LOOKUP_SECONDS, total_deadline=total_deadline)
+                )
                 if not lower:
-                    lower = _discover_child_tasks(info.get("run_id"), info.get("task_id"), deadline)
+                    lower = _discover_child_tasks(info.get("run_id"), info.get("task_id"), nested_deadline)
                 nested, nested_unknown = _inspect_subworkers(
                     lower or (),
-                    deadline,
+                    nested_deadline,
                     max_steps=max_steps,
                     include_plan=include_plan,
                     parent_session=session,
@@ -1932,6 +1986,7 @@ def _inspect_subworkers(
                     ticket=ticket,
                     parent_task=(info.get("run_id"), info.get("task_id")),
                     tasks_by_run=tasks_by_run,
+                    total_deadline=total_deadline,
                 )
                 activity_unknown |= nested_unknown or lower is None
             active = _active_subworker(nested)
@@ -1941,22 +1996,20 @@ def _inspect_subworkers(
                 child["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
                 child["actions_text"] = _format_actions_text(child["actions"])
             if active:
-                child["model"] = _chain_model_label(child["model"], active["model"])
-                if not child["action"]:
-                    child["action"], child["call_id"] = active["action"], active["call_id"]
-                if not child["actions"] or not running:
-                    child["actions"] = active.get("actions", [])
-                    child["actions_text"] = active.get("actions_text", "")
-            if include_plan:
-                plan = _latest_plan(items, turn_id, detailed=detailed) if running else ""
-                if active and not running:
-                    plan = active["plan"]
-                child["plan"] = (
-                    _format_subworker_plan(nested, extra_plan=plan or "", detailed=detailed) if nested else plan or ""
+                _apply_child_takeover(
+                    child,
+                    nested,
+                    active,
+                    items,
+                    turn_id,
+                    (max_steps, include_plan, detailed),
+                    parent_running=running,
+                    chain_model=True,
                 )
-                child["milestone"] = (active["milestone"] if active and active.get("milestone") else "") or (
-                    _latest_milestone(items, turn_id, detailed=detailed) if running or not active else ""
-                )
+            elif include_plan:
+                plan = (_latest_plan(items, turn_id, detailed=detailed) or "") if running else ""
+                child["plan"] = _format_subworker_plan(nested, extra_plan=plan, detailed=detailed) if nested else plan
+                child["milestone"] = _latest_milestone(items, turn_id, detailed=detailed) if (running or nested) else ""
             if not running and not active:
                 child["status"] = "idle"
         children.append(child)
@@ -1978,22 +2031,17 @@ def _sanitize_subworker_title(raw_title, index=None):
 
 
 def _format_subworker_plan(subworkers, *, extra_plan="", detailed=False):
-    lines = ["**子任务进度**"]
-    fixed = {"done": ("✅", "已完成"), "failed": ("⚠️", "已中断"), "idle": ("⏳", "等待中")}
-    for index, child in enumerate(subworkers[-_MAX_CHILD_WORKERS:], 1):
-        title = _sanitize_subworker_title(child.get("title"), index)
-        if child["status"] == "running":
-            model, action = child["model"], child["action"]
-            model = _short_model_label(model) if _valid_model_text(model) else ""
-            if action in _ACTION_TEXTS or (detailed and _is_safe_detailed_action(action)):
-                action = action.removeprefix("▶ ").removeprefix("最近动作：")
-            else:
-                action = ""
-            icon, summary = "🔄", "，".join(filter(None, (model, action))) or "进行中"
-        else:
-            icon, summary = fixed[child["status"]]
-        lines.append(f"- {icon} {title}（{summary}）")
-    return "\n".join(lines) + ("\n\n" + extra_plan if extra_plan else "")
+    return subworker_progress.format_subworker_plan(
+        subworkers,
+        extra_plan=extra_plan,
+        detailed=detailed,
+        max_workers=_MAX_CHILD_WORKERS,
+        sanitize_title=_sanitize_subworker_title,
+        valid_model_text=_valid_model_text,
+        short_model_label=_short_model_label,
+        action_texts=_ACTION_TEXTS,
+        is_safe_detailed_action=_is_safe_detailed_action,
+    )
 
 
 def _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task):
@@ -2024,45 +2072,26 @@ def _worker_matches_scope(info, ticket_ref, tasks_by_run, deadline, parent_task)
 
 
 def _pick_discovered_worker(subworkers, active):
-    candidates = [child for child in reversed(subworkers) if child is not active]
-    if active:
-        candidates.insert(0, active)
-    for child in candidates:
-        if child.get("ticket_verified") and not child.get("session_cycle"):
-            return "dispatch:" + child["dispatch_id"]
-    return ""
+    return subworker_progress.pick_discovered_worker(subworkers, active)
 
 
 def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False):
-    deadline = time.monotonic() + _MAX_LOOKUP_SECONDS
-    result = {
-        "model": "",
-        "action": "",
-        "actions": [],
-        "actions_text": "",
-        "plan": "",
-        "milestone": "",
-        "call_id": "",
-        "discovered_worker": "",
-        "worker_activity_unknown": False,
-        "worker_active": False,
-        "worker_terminal_state": "",
-        "session_idle_seconds": None,
-        "upstream_network_error": False,
-        "silent_stall": False,
-        "recovery_reason": "",
-        "background_tasks": [],
-        "queued": False,
-        "queue_position": None,
-        "queue_total": 0,
-        "queue_summary": "",
-    }
+    started = time.monotonic()
+    deadline = started + _MAX_LOOKUP_SECONDS
+    total_deadline = started + _MAX_TOTAL_LOOKUP_SECONDS
+    cfg = (max_steps, include_plan, detailed)
+    result = subworker_progress.empty_inspect_result()
     if not worker:
         if not session:
             return result
         current = _current_options(session, deadline)
         result["model"] = _model_label(current, {}, worker=False)
-        history = _read_history(session, deadline, 100, ticket=ticket)
+        history = _read_history(
+            session,
+            _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline),
+            100,
+            ticket=ticket,
+        )
         result["owner_turn_identity"] = history_turn_identity(history)
         latest, items = history.get("latestTurn") or {}, history.get("items", [])
         turn, turn_id = latest.get("turn") or {}, latest.get("itemId")
@@ -2070,39 +2099,42 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         ticket_turns = _ticket_turn_ids(items, latest, ticket)
         latest_in_ticket = bool(turn_id and turn_id in ticket_turns)
         spawned = _extract_spawned_workers(items, turn_ids=ticket_turns) if ticket_turns else []
-        subworkers, result["worker_activity_unknown"] = _inspect_subworkers(
+        subworkers, sub_unknown = _inspect_subworkers(
             spawned,
-            deadline,
+            _phase_deadline(deadline, _SUBWORKER_LOOKUP_SECONDS, total_deadline=total_deadline),
             max_steps=max_steps,
             include_plan=include_plan,
             parent_session=session,
             depth=1,
             detailed=detailed,
             ticket=ticket,
+            total_deadline=total_deadline,
         )
         active = _active_subworker(subworkers)
         result["discovered_worker"] = _pick_discovered_worker(subworkers, active)
-        result["worker_activity_unknown"] |= not isinstance(history.get("working"), bool)
+        result["worker_activity_unknown"] = sub_unknown or not isinstance(history.get("working"), bool)
         result["worker_active"] = bool(
             active or result["discovered_worker"] or any(c.get("has_work") for c in subworkers)
         )
         if active:
-            result.update(
-                model=active["model"],
-                action=active["action"],
-                call_id=active["call_id"],
-                actions=active.get("actions", []),
-                actions_text=active.get("actions_text", ""),
-                session_idle_seconds=None,
+            owner_working = history.get("working") is True
+            owner_scope_turn = subworker_progress.latest_turn_id_in_scope(items, latest, ticket_turns)
+            owner_pair = (
+                _latest_action(items, turn_id, detailed=detailed)
+                if (owner_working and latest_in_ticket and max_steps > 0)
+                else ("", "")
             )
-            if include_plan:
-                result["plan"] = _format_subworker_plan(subworkers, extra_plan=active["plan"], detailed=detailed)
-                owner_milestone = (
-                    _latest_milestone(items, turn_id, detailed=detailed)
-                    if latest_in_ticket and history.get("working") is True
-                    else ""
-                )
-                result["milestone"] = active.get("milestone") or owner_milestone
+            _apply_child_takeover(
+                result,
+                subworkers,
+                active,
+                items,
+                owner_scope_turn,
+                cfg,
+                parent_running=owner_working and latest_in_ticket,
+                parent=owner_pair,
+            )
+            result["session_idle_seconds"] = None
             return result
         if not latest_in_ticket:
             queued = session_background.inspect_queued_ticket(
@@ -2147,6 +2179,8 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 result["actions_text"] = _format_actions_text(result["actions"])
             if include_plan:
                 result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
+                if (subworkers or bg_tasks) and not result["milestone"]:
+                    result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
         if bg_tasks:
             if max_steps > 0 and not result["action"]:
                 result["action"] = "▶ 正在运行后台任务"
@@ -2171,7 +2205,8 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     history = {}
     current = dict(dispatch_info.get("launch_options") or {})
     if child and child != session:
-        history = _read_history(child, deadline, 100, ticket=ticket)
+        worker_hist_deadline = _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline)
+        history = _read_history(child, worker_hist_deadline, 100, ticket=ticket)
         current = _with_launch_options(_current_options(child, deadline), current)
     latest, items = history.get("latestTurn") or {}, history.get("items", [])
     turn_id = latest.get("itemId")
@@ -2210,11 +2245,12 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     if not worker_terminal:
         dispatch_id = dispatch_info.get("dispatch_id") or worker.removeprefix("dispatch:")
         spawned = _extract_spawned_workers(items, exclude_dispatch=dispatch_id)
+        sub_deadline = _phase_deadline(deadline, _SUBWORKER_LOOKUP_SECONDS, total_deadline=total_deadline)
         if not spawned:
-            spawned = _discover_child_tasks(dispatch_info.get("run_id"), dispatch_info.get("task_id"), deadline)
+            spawned = _discover_child_tasks(dispatch_info.get("run_id"), dispatch_info.get("task_id"), sub_deadline)
         subworkers, descendants_unknown = _inspect_subworkers(
             spawned or (),
-            deadline,
+            sub_deadline,
             max_steps=max_steps,
             include_plan=include_plan,
             parent_session=child,
@@ -2222,37 +2258,40 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             detailed=detailed,
             ticket=ticket,
             parent_task=(dispatch_info.get("run_id"), dispatch_info.get("task_id")),
+            total_deadline=total_deadline,
         )
         result["worker_activity_unknown"] |= descendants_unknown or spawned is None
         result["worker_active"] |= any(c.get("has_work") for c in subworkers)
     active_child = _active_subworker(subworkers)
     if active_child:
         result["worker_active"] = True
-        result["model"] = _chain_model_label(result["model"], active_child["model"])
-        if not result["action"]:
-            result["action"], result["call_id"] = active_child["action"], active_child["call_id"]
-        if not result["actions"] or not worker_working:
-            result["actions"] = active_child.get("actions", [])
-            result["actions_text"] = active_child.get("actions_text", "")
         result["session_idle_seconds"] = None
-        if include_plan:
-            extra_plan = result["plan"] if worker_working else active_child["plan"]
-            result["plan"] = _format_subworker_plan(subworkers, extra_plan=extra_plan, detailed=detailed)
-            result["milestone"] = active_child.get("milestone") or result["milestone"]
+        _apply_child_takeover(
+            result, subworkers, active_child, items, turn_id, cfg, parent_running=worker_working, chain_model=True
+        )
         return result
     if (worker_working or child_bg) and (subworkers or not include_plan or worker_plan is not None):
         if include_plan and subworkers:
             result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
 
-    owner_history = _read_history(session, deadline, 100, ticket=ticket) if session else {}
+    owner_history = (
+        _read_history(
+            session,
+            _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline),
+            100,
+            ticket=ticket,
+        )
+        if session
+        else {}
+    )
     result["worker_activity_unknown"] |= bool(session) and not isinstance(owner_history.get("working"), bool)
     result["owner_turn_identity"] = history_turn_identity(owner_history)
     latest = owner_history.get("latestTurn") or {}
     items = owner_history.get("items", [])
+    owner_turns = _ticket_turn_ids(items, latest, ticket)
     if worker_terminal:
         exclude_dispatches = {worker.removeprefix("dispatch:"), dispatch_info.get("dispatch_id") or ""} - {""}
-        owner_turns = _ticket_turn_ids(items, latest, ticket)
         owner_spawned = [
             rec
             for rec in (_extract_spawned_workers(items, turn_ids=owner_turns) if owner_turns else [])
@@ -2261,13 +2300,14 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         if owner_spawned:
             owner_subworkers, replacement_unknown = _inspect_subworkers(
                 owner_spawned,
-                deadline,
+                _phase_deadline(deadline, _SUBWORKER_LOOKUP_SECONDS, total_deadline=total_deadline),
                 max_steps=max_steps,
                 include_plan=include_plan,
                 parent_session=session,
                 depth=1,
                 detailed=detailed,
                 ticket=ticket,
+                total_deadline=total_deadline,
             )
             result["worker_activity_unknown"] |= replacement_unknown
             result["worker_active"] |= any(c.get("has_work") for c in owner_subworkers)
@@ -2282,21 +2322,13 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                         if child.get("dispatch_id") == discovered.removeprefix("dispatch:")
                     )
             if owner_active:
-                result.update(
-                    worker_active=True,
-                    model=owner_active["model"],
-                    action=owner_active["action"],
-                    call_id=owner_active["call_id"],
-                    actions=owner_active.get("actions", []),
-                    actions_text=owner_active.get("actions_text", ""),
-                    session_idle_seconds=None,
+                owner_scope_turn = subworker_progress.latest_turn_id_in_scope(items, latest, owner_turns)
+                result.update(worker_active=True, session_idle_seconds=None, actions=[], actions_text="", plan="")
+                _apply_child_takeover(
+                    result, owner_subworkers, owner_active, items, owner_scope_turn, cfg, parent=("", "")
                 )
-                if include_plan:
-                    result["plan"] = _format_subworker_plan(
-                        owner_subworkers, extra_plan=owner_active["plan"], detailed=detailed
-                    )
-                    result["milestone"] = owner_active.get("milestone") or result["milestone"]
                 return result
+    owner_scope_turn = subworker_progress.latest_turn_id_in_scope(items, latest, owner_turns)
     if owner_history.get("working") and _in_ticket(items, latest.get("turn") or {}, ticket):
         result["session_idle_seconds"] = None
         turn_id = latest.get("itemId")
@@ -2319,19 +2351,31 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             and _in_ticket(items, owner_turn, ticket)
         ):
             _record_network_status(result, owner_history, session)
-        if subworkers and include_plan:
-            result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
+        if worker_working and include_plan and owner_scope_turn:
+            if not result["plan"]:
+                result["plan"] = _latest_plan(items, owner_scope_turn, detailed=detailed) or ""
+            if not result["milestone"]:
+                result["milestone"] = _latest_milestone(items, owner_scope_turn, detailed=detailed)
         if (
             not worker_working
             and not worker_terminal
             and not result["upstream_network_error"]
             and not result["silent_stall"]
         ):
-            if include_plan and not result["plan"]:
-                result["plan"] = _latest_plan(worker_items, worker_turn_id, detailed=detailed) or ""
+            worker_own_plan = (
+                (_latest_plan(worker_items, worker_turn_id, detailed=detailed) or "") if include_plan else ""
+            )
+            if subworkers and include_plan:
+                result["plan"] = _format_subworker_plan(subworkers, extra_plan=worker_own_plan, detailed=detailed)
+            elif include_plan and not result["plan"]:
+                result["plan"] = worker_own_plan
+            if include_plan and not result["milestone"]:
+                result["milestone"] = _latest_milestone(worker_items, worker_turn_id, detailed=detailed)
             if max_steps > 0 and not result["actions"]:
                 result["actions"] = _recent_actions(worker_items, worker_turn_id, limit=5, detailed=detailed)
                 result["actions_text"] = _format_actions_text(result["actions"])
+        elif subworkers and include_plan:
+            result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
         if not worker_working and result["session_idle_seconds"] is None:
             result["session_idle_seconds"] = _session_idle_seconds(owner_history)
     return result
