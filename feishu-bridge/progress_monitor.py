@@ -609,7 +609,7 @@ def _record_fallback_delivered(
         _fuse_recovery(bridge, db, ticket, event, uncertain=True, reason=reason)
 
 
-def _fallback_delivery(bridge, session, history, prompt):
+def _fallback_delivery(bridge, session, history, prompt, *, prefix_match=False):
     page = history
     deadline = time.monotonic() + 4
     unresolved = False
@@ -621,7 +621,10 @@ def _fallback_delivery(bridge, session, history, prompt):
         }
         for item in (*page.get("items", []), *queue):
             body = item.get("body") or {}
-            if body.get("role") != "user" or bridge.telemetry._visible_message_text(body) != prompt:
+            if body.get("role") != "user":
+                continue
+            text = bridge.telemetry._visible_message_text(body)
+            if not (text.startswith(prompt) if prefix_match else text == prompt):
                 continue
             state = submissions.get(item.get("itemId"))
             if state in ("pending", "unknown"):

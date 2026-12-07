@@ -66,6 +66,10 @@ def operation_id():
     return f"{time.time_ns() // 1_000_000}-{uuid.uuid4().hex}"
 
 
+class LaunchPending(RuntimeError):
+    """An existing window launch intent still needs reconciliation."""
+
+
 def call(method, params, timeout=40):
     deadline = time.monotonic() + timeout
 

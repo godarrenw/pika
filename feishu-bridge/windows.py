@@ -342,7 +342,7 @@ def _model_choice(db, room, event, rows, stamp, *, group):
     return "fallback", (fallback[0] if fallback else None)
 
 
-class WindowLaunchUncertain(RuntimeError):
+class WindowLaunchUncertain(orca_runtime.LaunchPending):
     def __init__(self, marker):
         super().__init__(f"Window launch {marker} is uncertain after its lease expired")
 
@@ -658,7 +658,7 @@ def _materialize(db, marker, *, agent=None, model=None, effort=None):
             with db:
                 db.execute("UPDATE quick_launches SET run=? WHERE marker=?", (run_id, marker))
         if not run_id:
-            raise RuntimeError("Manual window launch receipt missing; reconcile before retrying")
+            raise orca_runtime.LaunchPending("Manual window launch receipt missing; reconcile before retrying")
         runs = cli("automations", "runs", "--id", WINDOW_AUTOMATION)["runs"]
         run = next((r for r in runs if r["id"] == run_id and r.get("trigger") == "manual"), {})
         if run.get("status") in ("failed", "cancelled", "canceled"):
@@ -681,7 +681,7 @@ def _materialize(db, marker, *, agent=None, model=None, effort=None):
                     uncertain = _launch_is_uncertain(db, marker)
                 if uncertain:
                     raise WindowLaunchUncertain(marker)
-                raise RuntimeError("Waiting for the accepted manual window launch")
+                raise orca_runtime.LaunchPending("Waiting for the accepted manual window launch")
     if not quick:
         legacy_prompt = prefix + "仅回复「就绪」。"
         matches = [c["id"] for c in chats if c.get("lastAsked") in (prompt, legacy_prompt) and not c.get("closed")]
