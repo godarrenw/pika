@@ -322,8 +322,10 @@ def test_install_hooks_and_staged_snapshot_enforce_lint_mypy_and_ratchets(repo, 
     assert "Incompatible return value type" in bad_type.stdout + bad_type.stderr
 
 
-def test_staged_snapshot_catches_force_added_private_file(repo):
+def test_staged_snapshot_catches_force_added_private_file(repo, monkeypatch):
     repo_root = Path(__file__).resolve().parent.parent
+    git(repo, "config", "--local", "core.splitIndex", "true")
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
     write(repo, ".gitignore", ".cache/\ndeploy/pika.toml\n")
     write(repo, ".gitattributes", "notes.txt working-tree-encoding=UTF-16LE\n")
     (repo / "notes.txt").write_bytes("hello!\n".encode("utf-16-le"))
@@ -337,6 +339,7 @@ def test_staged_snapshot_catches_force_added_private_file(repo):
     )
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "seed privacy check")
+    assert list((repo / ".git").glob("sharedindex.*"))
     check_changed.run_staged_checks(repo)
     write(repo, "deploy/pika.toml", "secret = 'example'\n")
     git(repo, "add", "-f", "deploy/pika.toml")

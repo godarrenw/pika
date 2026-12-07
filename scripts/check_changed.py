@@ -284,21 +284,29 @@ def _materialize_index_snapshot(root, snapshot, raw_entries, env):
             dest.write_bytes(blobs[oid])
             if mode == "100755":
                 dest.chmod(0o755)
+    return entries
+
+
+def _copy_shared_indexes(src_dirs, dest_dir):
+    for src_dir in src_dirs:
+        for path in src_dir.glob("sharedindex.*"):
+            try:
+                shutil.copyfile(path, dest_dir / path.name)
+            except FileNotFoundError:
+                pass
+
+
+def _resolve_git_path(root, raw):
+    path = Path(raw)
+    return (path if path.is_absolute() else root / path).resolve()
 
 
 def _object_dirs(root, env):
-    raw_obj = env.get("GIT_OBJECT_DIRECTORY")
-    if raw_obj:
-        primary = Path(raw_obj) if Path(raw_obj).is_absolute() else root / raw_obj
-    else:
-        rel_obj = git(root, "rev-parse", "--git-path", "objects", env=env).decode().strip()
-        primary = Path(rel_obj) if Path(rel_obj).is_absolute() else root / rel_obj
-    dirs = [str(primary.resolve())]
-    for alt in env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(os.pathsep):
-        if alt:
-            alt_path = Path(alt)
-            dirs.append(str((alt_path if alt_path.is_absolute() else root / alt_path).resolve()))
-    return dirs
+    raw = env.get("GIT_OBJECT_DIRECTORY")
+    if not raw:
+        raw = git(root, "rev-parse", "--git-path", "objects", env=env).decode().strip()
+    alts = [a for a in env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(os.pathsep) if a]
+    return [str(_resolve_git_path(root, p)) for p in (raw, *alts)]
 
 
 def run_staged_checks(root):
@@ -308,27 +316,29 @@ def run_staged_checks(root):
         base_tmp = Path(tmpdir).resolve()
         snapshot = base_tmp / "tree"
         snapshot.mkdir()
-        frozen_index = None
         if index_path.is_file():
+            git_dir = _resolve_git_path(root, git(root, "rev-parse", "--git-dir").decode().strip())
+            src_dirs = list(dict.fromkeys([index_path.parent.resolve(), git_dir]))
             frozen_index = base_tmp / "frozen.index"
+            _copy_shared_indexes(src_dirs, base_tmp)
             shutil.copyfile(index_path, frozen_index)
+            _copy_shared_indexes(src_dirs, base_tmp)
             frozen_env = dict(os.environ, GIT_INDEX_FILE=str(frozen_index))
             staged = staged_files(root, env=frozen_env)
             raw_entries = git(root, "ls-files", "--stage", "-z", env=frozen_env)
-            _materialize_index_snapshot(root, snapshot, raw_entries, frozen_env)
+            entries = _materialize_index_snapshot(root, snapshot, raw_entries, frozen_env)
         else:
-            staged = []
-            frozen_env = dict(os.environ)
+            staged, entries, frozen_env = [], [], dict(os.environ)
         print(f"{len(staged)} staged paths", flush=True)
         obj_fmt = git(root, "rev-parse", "--show-object-format").decode().strip()
-        init_cmd = ["git", "-c", "init.defaultBranch=main", "init", "-q"]
-        if obj_fmt != "sha1":
-            init_cmd.append(f"--object-format={obj_fmt}")
+        init_cmd = ["git", "-c", "init.defaultBranch=main", "init", "-q", f"--object-format={obj_fmt}"]
         subprocess.run(init_cmd, cwd=snapshot, env=env, check=True, timeout=60)
-        if frozen_index is not None:
-            alternates = snapshot / ".git" / "objects" / "info" / "alternates"
-            alternates.write_text("\n".join(_object_dirs(root, frozen_env)) + "\n", encoding="utf-8")
-            shutil.copyfile(frozen_index, snapshot / ".git" / "index")
+        if entries:
+            alt_file = snapshot / ".git" / "objects" / "info" / "alternates"
+            alt_file.write_text("\n".join(_object_dirs(root, frozen_env)) + "\n", encoding="utf-8")
+            info = b"".join(f"{m} {o} 0\t".encode() + os.fsencode(p) + b"\0" for m, o, p in entries)
+            cmd = ["git", "update-index", "-z", "--index-info"]
+            subprocess.run(cmd, cwd=snapshot, env=env, input=info, check=True, timeout=60)
         if not (snapshot / "scripts/ratchets/run_all.py").is_file():
             raise FileNotFoundError("staged snapshot is missing scripts/ratchets/run_all.py")
         python_paths = [path for path in staged if path.suffix == ".py"]
