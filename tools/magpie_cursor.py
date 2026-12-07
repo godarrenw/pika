@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import time
 from typing import Any, Callable
 from urllib.parse import urlencode
 import urllib.request
@@ -21,6 +22,13 @@ CREATE TABLE IF NOT EXISTS usage_magpie_cursor (
     complete INTEGER NOT NULL DEFAULT 1
 );
 """
+
+
+def ensure_cursor_table(con: sqlite3.Connection) -> None:
+    """Create or migrate the usage_magpie_cursor table."""
+    con.execute(CURSOR_TABLE_SQL)
+    if not any(row[1] == "complete" for row in con.execute("PRAGMA table_info(usage_magpie_cursor)")):
+        con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
 
 
 def _parse_iso_utc(ts: str | None) -> datetime | None:
@@ -40,9 +48,15 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def read_magpie_cursor(db_path: Path, since_day: str, *, default_since_day: str) -> datetime | None:
-    """Read the last synced Magpie timestamp for default_since_day once historical sync is complete."""
-    if since_day != default_since_day or not db_path.exists() or db_path.stat().st_size == 0:
+def read_magpie_cursor(
+    db_path: Path,
+    since_day: str,
+    *,
+    default_since_day: str | None = None,
+    incremental: bool = True,
+) -> datetime | None:
+    """Read the last synced Magpie timestamp when incremental mode is enabled and history is complete."""
+    if not incremental or not db_path.exists() or db_path.stat().st_size == 0:
         return None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
@@ -52,30 +66,23 @@ def read_magpie_cursor(db_path: Path, since_day: str, *, default_since_day: str)
         try:
             row = con.execute(
                 "SELECT last_ts_utc, complete FROM usage_magpie_cursor "
-                "WHERE since_day <= ? AND complete = 1 ORDER BY last_ts_utc DESC LIMIT 1",
+                "WHERE since_day <= ? AND complete = 1 AND last_ts_utc != '' "
+                "ORDER BY last_ts_utc DESC LIMIT 1",
                 (since_day,),
             ).fetchone()
         except sqlite3.OperationalError:
             try:
                 row = con.execute(
                     "SELECT last_ts_utc, 1 FROM usage_magpie_cursor "
-                    "WHERE since_day <= ? ORDER BY last_ts_utc DESC LIMIT 1",
+                    "WHERE since_day <= ? AND last_ts_utc != '' ORDER BY last_ts_utc DESC LIMIT 1",
                     (since_day,),
                 ).fetchone()
             except sqlite3.Error:
                 return None
         except sqlite3.Error:
             return None
-        if not row:
-            return None
-        if (dt := _parse_iso_utc(row[0])) is not None:
+        if row and (dt := _parse_iso_utc(row[0])) is not None:
             return dt
-        try:
-            ev_row = con.execute("SELECT MAX(ts_utc) FROM usage_events WHERE source LIKE 'magpie%'").fetchone()
-            if ev_row and (dt := _parse_iso_utc(ev_row[0])) is not None:
-                return dt
-        except sqlite3.Error:
-            pass
     return None
 
 
@@ -108,6 +115,7 @@ def fetch_magpie_usage_rows(
     page_size: int = 500,
     max_pages: int = 500,
     timeout: float = 10.0,
+    max_seconds: float | None = None,
     pagination: dict[str, Any] | None = None,
     parse_ts: Callable[[str | None], datetime | None] = _parse_iso_utc,
 ) -> list[dict[str, Any]]:
@@ -117,11 +125,19 @@ def fetch_magpie_usage_rows(
     offset = 0
     reason = None
     pages = 0
+    deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
     for _ in range(max_pages):
+        req_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                reason = "time_budget"
+                break
+            req_timeout = min(timeout, max(0.5, remaining))
         query = urlencode({"period": "30d", "limit": page_size, "offset": offset})
         req = urllib.request.Request(f"{magpie_url}?{query}")
         try:
-            with opener.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=req_timeout) as resp:
                 data = json.load(resp)
         except (OSError, ValueError):
             reason = "fetch_error"
@@ -165,15 +181,20 @@ def fetch_incremental_magpie(
     since_day: str,
     since_dt: datetime,
     *,
-    default_since_day: str,
+    default_since_day: str | None = None,
+    incremental: bool = True,
     fetch_fn: Callable[..., list[dict[str, Any]]],
     magpie_url: str,
     pagination: dict[str, Any],
+    max_seconds: float | None = None,
 ) -> tuple[list[dict[str, Any]], datetime | None]:
     """Read Magpie cursor, fetch only rows since (cursor - overlap), and return (rows, prev_cursor)."""
-    cursor_dt = read_magpie_cursor(db_path, since_day, default_since_day=default_since_day)
+    cursor_dt = read_magpie_cursor(db_path, since_day, default_since_day=default_since_day, incremental=incremental)
     fetch_since = effective_magpie_since(since_dt, cursor_dt)
-    rows = fetch_fn(magpie_url=magpie_url, since_dt=fetch_since, pagination=pagination)
+    fetch_kwargs: dict[str, Any] = {"magpie_url": magpie_url, "since_dt": fetch_since, "pagination": pagination}
+    if max_seconds is not None:
+        fetch_kwargs["max_seconds"] = max_seconds
+    rows = fetch_fn(**fetch_kwargs)
     return rows, cursor_dt
 
 
@@ -186,12 +207,17 @@ def commit_magpie_cursor(
     parse_ts: Callable[[str | None], datetime | None],
     *,
     discovery_complete: bool = True,
+    cursor_ceiling: datetime | None = None,
 ) -> None:
     """Advance the persisted Magpie cursor when pagination and discovery completed without truncation."""
     if pagination.get("truncated") or not discovery_complete:
         return
-    next_cursor = max_magpie_row_dt(rows, parse_ts) or prev_cursor
-    write_magpie_cursor(con, since_day, next_cursor, complete=True)
+    row_max = max_magpie_row_dt(rows, parse_ts)
+    if row_max is not None and cursor_ceiling is not None and row_max > cursor_ceiling:
+        row_max = cursor_ceiling
+    next_cursor = row_max or prev_cursor
+    if next_cursor is not None:
+        write_magpie_cursor(con, since_day, next_cursor, complete=True)
 
 
 def write_magpie_cursor(

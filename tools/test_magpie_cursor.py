@@ -103,8 +103,9 @@ class MagpieCursorTests(unittest.TestCase):
             keys = [row[0] for row in con.execute("SELECT event_key FROM usage_events ORDER BY event_key").fetchall()]
         self.assertEqual(keys, ["magpie_ds:r1", "magpie_ds:r2", "magpie_ds:r3", "magpie_ds:r4"])
 
-    def test_warm_start_requires_persisted_complete_sync(self):
+    def test_empty_complete_cursor_does_not_warm_start_from_partial_events(self):
         with closing(ledger.open_ledger_db(self.db)) as con, con:
+            magpie_cursor.write_magpie_cursor(con, ledger.DEFAULT_SINCE_DAY, None, complete=True)
             ledger.upsert_usage_events(
                 con,
                 [
@@ -137,39 +138,151 @@ class MagpieCursorTests(unittest.TestCase):
             pagination.update(truncated=False, reason=None, pages=1)
             return []
 
-        # Without a persisted complete cursor row, default_since_day must start from DEFAULT_SINCE_DAY.
-        with patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch):
-            self._collect()
-        self.assertEqual(seen[0], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))
-
-        # After that non-truncated run persisted complete=1, warm-start uses MAX(ts_utc) for default_since_day,
-        # while explicit non-default since_day still starts from its own requested boundary.
         with patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch):
             self._collect()
             self._collect(since_day="2026-01-01")
-        self.assertEqual(seen[1], datetime(2026, 12, 7, 11, 59, tzinfo=timezone.utc))
-        self.assertEqual(seen[2], datetime(2025, 12, 31, 16, 0, tzinfo=timezone.utc))
+        self.assertEqual(seen[0], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))
+        self.assertEqual(seen[1], datetime(2025, 12, 31, 16, 0, tzinfo=timezone.utc))
 
     def test_truncated_initial_run_with_saved_events_resumes_from_default_since_day(self):
+        run1_offsets: list[int] = []
+
+        def open_run1(req, timeout=10.0):
+            offset = int(parse_qs(urlparse(req.full_url).query)["offset"][0])
+            run1_offsets.append(offset)
+            if offset == 0:
+                return BytesIO(
+                    json.dumps({"rows": [self._mp_row("2026-12-06T10:00:00Z", "r_page1")], "has_more": True}).encode()
+                )
+            raise OSError("network down")
+
+        with patch.object(magpie_cursor.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = open_run1
+            r1 = self._collect()
+        self.assertEqual(run1_offsets, [0, 1])
+        self.assertTrue(r1["magpie_pagination"]["truncated"])
+        self.assertEqual(r1["magpie_pagination"]["reason"], "fetch_error")
+        self.assertEqual(r1["inserted_events"], 1)
+        self.assertIsNone(
+            magpie_cursor.read_magpie_cursor(
+                self.db, ledger.DEFAULT_SINCE_DAY, default_since_day=ledger.DEFAULT_SINCE_DAY
+            )
+        )
+
+        run2_offsets: list[int] = []
+
+        def open_run2(req, timeout=10.0):
+            offset = int(parse_qs(urlparse(req.full_url).query)["offset"][0])
+            run2_offsets.append(offset)
+            if offset == 0:
+                return BytesIO(
+                    json.dumps({"rows": [self._mp_row("2026-12-06T10:00:00Z", "r_page1")], "has_more": True}).encode()
+                )
+            return BytesIO(
+                json.dumps({"rows": [self._mp_row("2026-12-06T08:00:00Z", "r_page2")], "has_more": False}).encode()
+            )
+
+        with patch.object(magpie_cursor.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = open_run2
+            r2 = self._collect()
+        self.assertEqual(run2_offsets, [0, 1])
+        self.assertFalse(r2["magpie_pagination"]["truncated"])
+        self.assertEqual((r2["inserted_events"], r2["total_ledger_events"]), (1, 2))
+        with closing(ledger.open_ledger_db(self.db)) as con:
+            keys = [row[0] for row in con.execute("SELECT event_key FROM usage_events ORDER BY event_key").fetchall()]
+        self.assertEqual(keys, ["magpie_ds:r_page1", "magpie_ds:r_page2"])
+        self.assertEqual(
+            magpie_cursor.read_magpie_cursor(
+                self.db, ledger.DEFAULT_SINCE_DAY, default_since_day=ledger.DEFAULT_SINCE_DAY
+            ),
+            datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc),
+        )
+
+    def test_incremental_mode_supports_patrol_today_while_explicit_since_ignores_cursor(self):
+        with closing(ledger.open_ledger_db(self.db)) as con, con:
+            magpie_cursor.write_magpie_cursor(
+                con, ledger.DEFAULT_SINCE_DAY, datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)
+            )
         seen: list[datetime | None] = []
 
-        def truncated_first_run(*, magpie_url, since_dt=None, pagination=None, **_kw):
+        def fake_fetch(*, magpie_url, since_dt=None, pagination=None, **_kw):
             seen.append(since_dt)
-            pagination.update(truncated=True, reason="fetch_error", pages=1)
-            return [self._mp_row("2026-12-06T10:00:00Z", "r_page1")]
+            pagination.update(truncated=False, reason=None, pages=1)
+            return []
 
-        def recovered_second_run(*, magpie_url, since_dt=None, pagination=None, **_kw):
-            seen.append(since_dt)
-            pagination.update(truncated=False, reason=None, pages=2)
-            return [self._mp_row("2026-12-06T10:00:00Z", "r_page1"), self._mp_row("2026-12-06T08:00:00Z", "r_page2")]
-
-        with patch.object(ledger, "fetch_magpie_usage_rows", side_effect=truncated_first_run):
-            r1 = self._collect()
-        with patch.object(ledger, "fetch_magpie_usage_rows", side_effect=recovered_second_run):
-            r2 = self._collect()
-        self.assertEqual(seen[0], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))
+        with patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch):
+            self._collect(since_day="2026-12-08", incremental=True)
+            with patch.object(ledger, "discover_pika_sessions", return_value=self.index):
+                ledger.main(["--db", str(self.db), "collect", "--since", ledger.DEFAULT_SINCE_DAY, "--no-quota"])
+                ledger.main(["--db", str(self.db), "collect", "--no-quota"])
+        self.assertEqual(seen[0], datetime(2026, 12, 8, 4, 59, tzinfo=timezone.utc))
         self.assertEqual(seen[1], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))
-        self.assertEqual((r1["inserted_events"], r2["inserted_events"], r2["total_ledger_events"]), (1, 1, 2))
+        self.assertEqual(seen[2], datetime(2026, 12, 8, 4, 59, tzinfo=timezone.utc))
+
+    def test_time_budget_stops_pagination_and_persists_partial_rows(self):
+        def open_page(req, timeout=10.0):
+            offset = int(parse_qs(urlparse(req.full_url).query)["offset"][0])
+            return BytesIO(
+                json.dumps({"rows": [self._mp_row("2026-12-06T10:00:00Z", f"r_{offset}")], "has_more": True}).encode()
+            )
+
+        with (
+            patch.object(magpie_cursor.urllib.request, "build_opener") as opener,
+            patch.object(magpie_cursor.time, "monotonic", side_effect=[0.0, 0.2, 1.5]),
+        ):
+            opener.return_value.open.side_effect = open_page
+            res = self._collect(max_magpie_seconds=1.0)
+        self.assertTrue(res["magpie_pagination"]["truncated"])
+        self.assertEqual(res["magpie_pagination"]["reason"], "time_budget")
+        self.assertEqual(res["inserted_events"], 1)
+        self.assertIsNone(magpie_cursor.read_magpie_cursor(self.db, ledger.DEFAULT_SINCE_DAY))
+
+    def test_cursor_capped_at_discovery_started_at_for_new_sessions(self):
+        t_discovery = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        new_session_row = {
+            "t": "2026-12-06T10:05:00Z",
+            "agent": "codex",
+            "session": "new_thread",
+            "model": "gpt-6.2-sol",
+            "response_id": "codex_new",
+            "in": 100,
+            "cache_read": 0,
+            "out": 20,
+            "cost": 0.001,
+            "priced": True,
+        }
+
+        def fake_fetch(*, magpie_url, since_dt=None, pagination=None, **_kw):
+            pagination.update(truncated=False, reason=None, pages=1)
+            return [new_session_row]
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return t_discovery if tz is timezone.utc else super().now(tz)
+
+        with (
+            patch.object(ledger, "datetime", FixedDatetime),
+            patch.object(ledger, "discover_pika_sessions", return_value=self.index),
+            patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch),
+        ):
+            r1 = ledger.collect_all(db_path=self.db, include_quota=False, direct_usage_log=self.direct_log)
+        self.assertEqual(r1["inserted_events"], 0)
+        self.assertEqual(magpie_cursor.read_magpie_cursor(self.db, ledger.DEFAULT_SINCE_DAY), t_discovery)
+
+        updated_index = ledger.AttributionIndex(
+            orca_sessions={"orca_new": "pika_worker"},
+            native_to_orca={"new_thread": "orca_new"},
+            native_role={"new_thread": "pika_worker"},
+            agy_conversations={},
+            complete=True,
+        )
+        with (
+            patch.object(ledger, "discover_pika_sessions", return_value=updated_index),
+            patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch),
+        ):
+            r2 = ledger.collect_all(db_path=self.db, include_quota=False, direct_usage_log=self.direct_log)
+        self.assertEqual(r2["inserted_events"], 1)
 
     def test_explicit_non_default_since_day_ignores_existing_cursor(self):
         with closing(ledger.open_ledger_db(self.db)) as con, con:

@@ -327,7 +327,7 @@ def inbox_signals(db_path=None):
 
 def usage_ledger_signals():
     today_bj = datetime.now(pika_usage_ledger.BEIJING).strftime("%Y-%m-%d")
-    collected = pika_usage_ledger.collect_all(since_day=today_bj, include_quota=True)
+    collected = pika_usage_ledger.collect_all(since_day=today_bj, include_quota=True, incremental=True)
     snap = pika_usage_ledger.ledger_status_snapshot()
     return {
         "status": "ok",

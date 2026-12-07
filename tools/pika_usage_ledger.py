@@ -222,13 +222,9 @@ def open_ledger_db(path: Path = DEFAULT_LEDGER_DB) -> sqlite3.Connection:
         CREATE TRIGGER IF NOT EXISTS skip_archived_usage BEFORE INSERT ON usage_events
         WHEN EXISTS (SELECT 1 FROM usage_events_archive WHERE event_key = NEW.event_key)
         BEGIN SELECT RAISE(IGNORE); END;
-        CREATE TABLE IF NOT EXISTS usage_magpie_cursor (
-            since_day TEXT PRIMARY KEY, last_ts_utc TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 1
-        );
         """
     )
-    if not any(row[1] == "complete" for row in con.execute("PRAGMA table_info(usage_magpie_cursor)")):
-        con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
+    magpie_cursor.ensure_cursor_table(con)
     # Install both summaries and backfill existing ledgers once, under the same writer lock.
     with con:
         con.execute("BEGIN IMMEDIATE")
@@ -603,25 +599,9 @@ def collect_antigravity_transcripts(
     return events
 
 
-def fetch_magpie_usage_rows(
-    *,
-    magpie_url: str = DEFAULT_MAGPIE_URL,
-    since_dt: datetime | None = None,
-    page_size: int = 500,
-    max_pages: int = 500,
-    timeout: float = 10.0,
-    pagination: dict | None = None,
-) -> list[dict[str, Any]]:
+def fetch_magpie_usage_rows(*, magpie_url: str = DEFAULT_MAGPIE_URL, **kwargs: Any) -> list[dict[str, Any]]:
     """Fetch recent usage rows from local Magpie API with --noproxy semantics and early stop."""
-    return magpie_cursor.fetch_magpie_usage_rows(
-        magpie_url=magpie_url,
-        since_dt=since_dt,
-        page_size=page_size,
-        max_pages=max_pages,
-        timeout=timeout,
-        pagination=pagination,
-        parse_ts=parse_timestamp,
-    )
+    return magpie_cursor.fetch_magpie_usage_rows(magpie_url=magpie_url, parse_ts=parse_timestamp, **kwargs)
 
 
 def collect_magpie_events(
@@ -888,8 +868,12 @@ def collect_all(
     work_payload: dict[str, Any] | None = None,
     magpie_rows: list[dict[str, Any]] | None = None,
     quota_payload: dict[str, Any] | None = None,
+    incremental: bool | None = None,
+    max_magpie_seconds: float | None = None,
 ) -> dict[str, Any]:
     since_dt = datetime.fromisoformat(f"{since_day}T00:00:00+08:00").astimezone(timezone.utc)
+    use_cursor = (since_day == DEFAULT_SINCE_DAY) if incremental is None else incremental
+    discovery_started_at = datetime.now(timezone.utc)
     index = discover_pika_sessions(
         orca_bin=orca_bin,
         orca_db_dir=orca_db_dir,
@@ -906,9 +890,11 @@ def collect_all(
             since_day,
             since_dt,
             default_since_day=DEFAULT_SINCE_DAY,
+            incremental=use_cursor,
             fetch_fn=fetch_magpie_usage_rows,
             magpie_url=magpie_url,
             pagination=pagination,
+            max_seconds=max_magpie_seconds,
         )
     mp_events = collect_magpie_events(index, rows, since_dt=since_dt)
     snapshots = capture_agy_quota_snapshot(agy_bin=agy_bin, payload=quota_payload) if include_quota else []
@@ -923,7 +909,14 @@ def collect_all(
         snaps_inserted = insert_quota_snapshots(con, snapshots)
         if magpie_rows is None:
             magpie_cursor.commit_magpie_cursor(
-                con, since_day, rows, cursor_dt, pagination, parse_timestamp, discovery_complete=index.complete
+                con,
+                since_day,
+                rows,
+                cursor_dt,
+                pagination,
+                parse_timestamp,
+                discovery_complete=index.complete,
+                cursor_ceiling=discovery_started_at,
             )
         total_events = con.execute("SELECT COALESCE(SUM(calls), 0) FROM usage_rollup_day").fetchone()[0]
 
@@ -1111,7 +1104,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_collect = sub.add_parser("collect", help="Collect incremental or backfill usage + quota snapshot")
-    p_collect.add_argument("--since", default=DEFAULT_SINCE_DAY, help="Start Beijing date YYYY-MM-DD")
+    p_collect.add_argument("--since", default=None, help=f"Backfill start Beijing date (default: {DEFAULT_SINCE_DAY})")
+    p_collect.add_argument("--max-magpie-seconds", type=float, default=None, help="Magpie pagination time budget")
     p_collect.add_argument("--no-quota", action="store_true", help="Skip agy usage --json snapshot")
     p_collect.add_argument("--json", action="store_true", dest="as_json")
 
@@ -1133,7 +1127,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"archived_events": count}))
         return 0
     if args.cmd == "collect":
-        result = collect_all(db_path=args.db, since_day=args.since, include_quota=not args.no_quota)
+        result = collect_all(
+            db_path=args.db,
+            since_day=args.since or DEFAULT_SINCE_DAY,
+            include_quota=not args.no_quota,
+            incremental=args.since is None,
+            max_magpie_seconds=args.max_magpie_seconds,
+        )
         if args.as_json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:

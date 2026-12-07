@@ -2952,13 +2952,9 @@ def _maintenance(name, run, **kwargs):
 
 
 def _collect_usage_ledger():
-    process = subprocess.run(
-        [sys.executable, "-B", str(HOME / "tools/pika_usage_ledger.py"), "collect", "--json"],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=USAGE_LEDGER_TIMEOUT,
-    )
+    cmd = [sys.executable, "-B", str(HOME / "tools/pika_usage_ledger.py"), "collect"]
+    cmd.extend(["--max-magpie-seconds", str(max(10, int(USAGE_LEDGER_TIMEOUT) - 30)), "--json"])
+    process = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=USAGE_LEDGER_TIMEOUT)
     report = json.loads(process.stdout)
     _diagnostic("maintenance.usage_ledger", level="INFO", outcome="ok", count=report["inserted_events"])
     pagination = report["magpie_pagination"]
