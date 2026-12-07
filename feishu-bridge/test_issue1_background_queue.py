@@ -411,6 +411,74 @@ class Issue1BackgroundAndQueueTests(unittest.TestCase):
         self.assertNotIn("include", group_card)
         self.assertIn("include", dm_card)
 
+    def test_curl_user_credentials_redacted_without_affecting_plain_dash_u(self):
+        for raw in (
+            "curl -u alice:s3cr3tPass",
+            "curl --user alice:s3cr3tPass",
+            "curl --user=alice:s3cr3tPass",
+            'curl -u "alice:s3cr3t pass"',
+            "curl --proxy-user bob:s3cr3tPass",
+            "curl -u :s3cr3tPass",
+        ):
+            for detailed in (False, True):
+                cleaned = session_background.sanitize_session_text(raw, detailed=detailed, telemetry_mod=telemetry)
+                self.assertIn("curl", cleaned)
+                self.assertIn("[已隐藏]", cleaned)
+                for secret in ("s3cr3t", "alice", "bob"):
+                    self.assertNotIn(secret, cleaned)
+
+        for safe in ("python -u script.py", "git push -u origin main"):
+            for detailed in (False, True):
+                self.assertEqual(
+                    session_background.sanitize_session_text(safe, detailed=detailed, telemetry_mod=telemetry),
+                    safe,
+                )
+
+        bg = {
+            "tasks": [
+                {"id": "bg_curl", "kind": "command", "description": "curl --user alice:s3cr3tPass", "state": "working"}
+            ]
+        }
+        for detailed in (False, True):
+            with patch(
+                "telemetry.orca_runtime.call",
+                side_effect=[{"current": {"model": "gemini-4-hydrogen"}}, _history_page(background_tasks=bg)],
+            ):
+                live = telemetry.inspect_live(SESSION, TICKET, detailed=detailed)
+            self.assertIn("curl", live["plan"])
+            self.assertIn("[已隐藏]", live["plan"])
+            self.assertNotIn("s3cr3tPass", live["plan"])
+            self.assertNotIn("alice", live["plan"])
+
+        _seed_ticket(
+            self.db,
+            TICKET_Q1,
+            _event(mid="om_curldm1", chat_type="p2p", chat_id=bridge.OWNER_DM_CHAT, content="接口探测"),
+            created=1700000000000,
+        )
+        sent = []
+
+        def fake_cli(argv, _env, **_kw):
+            if "--content" in argv:
+                sent.append(argv[argv.index("--content") + 1])
+            return json.dumps({"ok": True, "data": {"message_id": "om_curlcard1"}}).encode()
+
+        with (
+            patch(
+                "telemetry.orca_runtime.call",
+                side_effect=[
+                    {"current": {"model": "gemini-4-hydrogen"}},
+                    _history_page(ticket=TICKET_Q1, background_tasks=bg),
+                ],
+            ),
+            patch.object(bridge.feishu_direct, "cli_check_output", side_effect=fake_cli),
+        ):
+            bridge.automatic_first_cards(self.db, lambda tid: telemetry.inspect_live(SESSION, tid, detailed=True))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("curl", sent[0])
+        self.assertNotIn("s3cr3tPass", sent[0])
+        self.assertNotIn("alice", sent[0])
+
 
 if __name__ == "__main__":
     unittest.main()

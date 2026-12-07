@@ -54,6 +54,10 @@ _SHELL_TOKEN = re.compile(
     r"""|<"""
 )
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_CURL_USERINFO = re.compile(
+    r"""(?i)(?<![a-z0-9_-])(?:-u|--(?:proxy-)?user)(?:\s+|=)"""
+    r"""(?:"[^"\n:]*:[^"\n]*"|'[^'\n:]*:[^'\n]*'|(?=[^\s;,，。；、)\]]*:)[^\s;,，。；、)\]]+)"""
+)
 
 
 def command_parts(value):
@@ -144,6 +148,7 @@ def sanitize_session_text(raw, *, detailed, telemetry_mod, max_len=48):
     text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text)
     text = text.replace(" · ", " - ")
     marker = "\x00"
+    text = _CURL_USERINFO.sub(marker, text)
     text = telemetry_mod._PLAN_SECRET.sub(marker, text)
     text = telemetry_mod._PLAN_OPAQUE.sub(marker, text)
 
