@@ -58,6 +58,7 @@ class JevTriageTimeoutTests(unittest.TestCase):
             "groups": [{"kind": "messages", "chat_id": "oc_lab", "chat_name": "实验群", "items": rows}],
         }
         clock = [100.0]
+        entered_open = threading.Event()
         allow_fallback = threading.Event()
         self.addCleanup(allow_fallback.set)
         real_condition = threading.Condition
@@ -80,7 +81,13 @@ class JevTriageTimeoutTests(unittest.TestCase):
             def wait(self, timeout=None):
                 if not self._hook:
                     return self._cond.wait(timeout=timeout)
-                # Worker returns fallback only after the call deadline has elapsed.
+                if not entered_open.is_set():
+                    self._cond.release()
+                    try:
+                        entered_open.wait(2.0)
+                    finally:
+                        self._cond.acquire()
+                # Worker has entered opener.open (expires is set); advance past call deadline.
                 call_elapsed = nerve.JEV_CALL_TIMEOUT + 0.01
                 if timeout is not None and timeout <= call_elapsed:
                     clock[0] += timeout
@@ -90,6 +97,7 @@ class JevTriageTimeoutTests(unittest.TestCase):
                 return self._cond.wait(timeout=2.0)
 
         def open_grace_timeout(req, *, timeout):
+            entered_open.set()
             allow_fallback.wait(2.0)
             raise TimeoutError("timed out")
 
