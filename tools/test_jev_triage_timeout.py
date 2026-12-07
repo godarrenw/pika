@@ -58,10 +58,39 @@ class JevTriageTimeoutTests(unittest.TestCase):
             "groups": [{"kind": "messages", "chat_id": "oc_lab", "chat_name": "实验群", "items": rows}],
         }
         clock = [100.0]
+        allow_fallback = threading.Event()
+        self.addCleanup(allow_fallback.set)
+        real_condition = threading.Condition
+
+        class FakeClockCondition:
+            def __init__(self, lock=None):
+                self._cond = real_condition(lock)
+                self._hook = lock is None
+
+            def __enter__(self):
+                self._cond.acquire()
+                return self
+
+            def __exit__(self, *args):
+                self._cond.release()
+
+            def __getattr__(self, name):
+                return getattr(self._cond, name)
+
+            def wait(self, timeout=None):
+                if not self._hook:
+                    return self._cond.wait(timeout=timeout)
+                # Worker returns fallback only after the call deadline has elapsed.
+                call_elapsed = nerve.JEV_CALL_TIMEOUT + 0.01
+                if timeout is not None and timeout <= call_elapsed:
+                    clock[0] += timeout
+                    return False
+                clock[0] += call_elapsed
+                allow_fallback.set()
+                return self._cond.wait(timeout=2.0)
 
         def open_grace_timeout(req, *, timeout):
-            # Advance fake clock past JEV_CALL_TIMEOUT while staying inside JEV_TIMEOUT_GRACE.
-            clock[0] += timeout + 0.01
+            allow_fallback.wait(2.0)
             raise TimeoutError("timed out")
 
         with (
@@ -69,6 +98,7 @@ class JevTriageTimeoutTests(unittest.TestCase):
             patch.object(nerve, "_catch_up", return_value=payload),
             patch.object(nerve, "_message_pages", return_value=([], None)),
             patch.object(nerve.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(nerve.threading, "Condition", FakeClockCondition),
             patch.object(nerve, "JEV_TRIAGE_BUDGET", 2.0),
             patch.object(nerve, "JEV_CALL_TIMEOUT", 0.05),
             patch.object(nerve, "JEV_TIMEOUT_GRACE", 0.5),
