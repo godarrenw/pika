@@ -132,7 +132,9 @@ _callbacks = ThreadPoolExecutor(max_workers=4, thread_name_prefix="card")
 _media_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="media")
 _media_slots = threading.BoundedSemaphore(2)
 _MEDIA_LEASE_SECONDS = 300
-_FRAME_DEADLINE = 0.045
+# Allow enough time for SQLite WAL synchronous=FULL commits and background progress_monitor writes
+# while staying well within Feishu's WebSocket callback safety window.
+_FRAME_DEADLINE = 0.35
 _NATIVE_START_TIMEOUT = 45
 _FRAME_BACKLOG = 128
 _AUX_MAX_ATTEMPTS = 9
@@ -5840,7 +5842,7 @@ def receive_native_card_frame(event, start, wake, after_response):
         return receive_card_frame(event, start, wake, after_response, native_intake=True)
     # SQLite cannot interrupt a filesystem sync already in progress. Keep that wait
     # off the WebSocket thread and let a late commit retain its durable receipt.
-    deadline = time.monotonic() + _FRAME_DEADLINE
+    deadline = time.monotonic() + card_callbacks._ACK_SECONDS
     gates = []
     future = runtime.card_intake.submit(
         receive_card_frame, event, start, wake, gates.append, native_intake=True, deadline=deadline

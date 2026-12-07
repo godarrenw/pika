@@ -96,6 +96,7 @@ CATCH_UP_TIMEOUT = 90
 BRAIN_SCAN_BUDGET = 120
 JEV_TRIAGE_BUDGET = 8.0
 JEV_CALL_TIMEOUT = 2.0
+JEV_TIMEOUT_GRACE = 0.25
 JEV_CONCURRENCY = 4
 _JEV_SLOTS = threading.BoundedSemaphore(JEV_CONCURRENCY)
 JEV_CACHE_TTL = 7 * 3600
@@ -1056,7 +1057,7 @@ def _triage_page(records, triage, deadline):
                 except Exception:
                     answer = None
                 with condition:
-                    if not closed and time.monotonic() <= expires and isinstance(answer, dict):
+                    if not closed and time.monotonic() <= deadline and isinstance(answer, dict):
                         key = record["cache_key"]
                         decisions[key] = answer
                         _triage_cache_put(key, answer)
@@ -1078,9 +1079,8 @@ def _triage_page(records, triage, deadline):
                 _JEV_SLOTS.release()
                 raise
         while active:
-            # Workers pass their remaining timeout to the client. If all of them
-            # are stuck, return the outstanding candidates to durable storage.
-            remaining = min(deadline, max(active.values())) - time.monotonic()
+            # Allow a short grace after timeout so fail-open fallback decisions are not discarded.
+            remaining = min(deadline, max(active.values()) + JEV_TIMEOUT_GRACE) - time.monotonic()
             if remaining <= 0:
                 break
             condition.wait(timeout=remaining)
