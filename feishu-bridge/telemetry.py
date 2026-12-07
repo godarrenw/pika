@@ -186,6 +186,8 @@ _MAX_CALL_TIMING = 512
 _ORCA = "/Applications/Orca.app/Contents/Resources/bin/orca"
 _READ_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 _MAX_LOOKUP_SECONDS = 1.5
+_OPTIONS_LOOKUP_SECONDS = 0.5
+_MIN_HISTORY_SECONDS = 0.75
 _MAX_CHILD_WORKERS = 4
 _DISPATCH_ID = re.compile(r"(?:dispatch:)?([A-Za-z0-9_-]{1,128})")
 _FOLLOW_UP_KEYS = ("latestDispatchId", "followUpDispatchId", "nextDispatchId")
@@ -1806,6 +1808,7 @@ def _read_history(session, deadline, limit, *, ticket=None):
             level="WARNING",
             outcome="unavailable",
             ticket=ticket,
+            trace_id=pika_observability.lookup_ticket_trace(ticket) if ticket else None,
             inputs={"error_type": type(exc).__name__},
             duration_ms=(time.monotonic() - started) * 1000,
         )
@@ -2060,9 +2063,11 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     if not worker:
         if not session:
             return result
-        current = _current_options(session, deadline)
+        options_deadline = min(deadline, time.monotonic() + _OPTIONS_LOOKUP_SECONDS)
+        current = _current_options(session, options_deadline)
         result["model"] = _model_label(current, {}, worker=False)
-        history = _read_history(session, deadline, 100, ticket=ticket)
+        history_deadline = max(deadline, time.monotonic() + _MIN_HISTORY_SECONDS)
+        history = _read_history(session, history_deadline, 100, ticket=ticket)
         result["owner_turn_identity"] = history_turn_identity(history)
         latest, items = history.get("latestTurn") or {}, history.get("items", [])
         turn, turn_id = latest.get("turn") or {}, latest.get("itemId")

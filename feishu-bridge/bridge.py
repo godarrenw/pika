@@ -740,6 +740,7 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
     if not isinstance(event, dict) or event.get("sender_type") != "user":
         return False
     event = {key: value for key, value in event.items() if not key.startswith("_")}
+    pika_observability.bind_context(message_id=event.get("message_id"))
     if not isinstance(event.get("message_type"), str) or event["message_type"] not in media.SUPPORTED_TYPES:
         return False
     if event["message_type"] != "text" and not isinstance(event.get("content"), str):
@@ -795,6 +796,9 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
         saved["reply_to"] = event["parent_id"]
     if saved["chat_id"] == inbox_cards.INBOX_CHAT_ID and not saved.get("root_id") and saved.get("reply_to"):
         saved["root_id"] = saved["reply_to"]
+    trace_id = pika_observability.current_trace_id() or frame_identity(event) or event.get("message_id")
+    if isinstance(trace_id, str) and trace_id:
+        saved["_trace_id"] = trace_id
     with db:
         ticket = secrets.token_hex(24)
         added = db.execute(
@@ -802,6 +806,7 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
             (ticket, event["message_id"], json.dumps(saved), "intake" if staging else "queued"),
         )
         if added.rowcount:
+            pika_observability.bind_context(message_id=event.get("message_id"), ticket=ticket)
             conversation.register(db, ticket, saved, OWNER_SCOPE)
             if can_activate_topic(event):
                 conversation.activate(db, saved)
@@ -5307,14 +5312,18 @@ def run_aux_action(db, kind, payload, execute):
 
 def receive_message_frame(event, start, wake):
     check_intake()
-    with runtime_span("message", trace_id=frame_identity(event) or event.get("message_id")):
+    event_id = frame_identity(event) if isinstance(event, dict) else None
+    message_id = event.get("message_id") if isinstance(event, dict) else None
+    with runtime_span("message", trace_id=event_id or message_id, event_id=event_id, message_id=message_id):
         with resident_bridge(deadline=time.monotonic() + _FRAME_DEADLINE) as conn:
             accept_message(conn, event, start, wake)
 
 
 def accept_aux_frame(kind, payload):
     check_intake()
-    with runtime_span("aux_intake", trace_id=frame_identity(payload)):
+    event_id = frame_identity(payload) if isinstance(payload, dict) else None
+    message_id = payload.get("message_id") if isinstance(payload, dict) else None
+    with runtime_span("aux_intake", trace_id=event_id or message_id, event_id=event_id, message_id=message_id):
         with resident_bridge(deadline=time.monotonic() + _FRAME_DEADLINE) as conn:
             persist_frame(conn, kind, payload)
     _aux_wake.set()

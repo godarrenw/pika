@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 
+import delivery_retry
 import progress_events
 from tools import pika_observability, state_files
 
@@ -1649,6 +1650,7 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                 if not row:
                     continue
                 event = json.loads(row[0])
+                progress_events.remember_event_trace(ticket, event)
                 cfg = bridge.config()
                 if not bridge.accepts(event, cfg.get("group"), cfg.get("owner_dm"), event.get("_active_topic") is True):
                     continue
@@ -1885,6 +1887,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             return
         raw, card = row
         event = json.loads(raw)
+        progress_events.remember_event_trace(ticket, event)
         cfg = bridge.config()
         if not bridge.accepts(event, cfg.get("group"), cfg.get("owner_dm"), event.get("_active_topic") is True):
             return
@@ -2253,6 +2256,7 @@ def flush_finish(bridge, db, ticket):
         row
     )
     origin_event = json.loads(origin or raw or "{}")
+    progress_events.remember_event_trace(ticket, origin_event)
     title, summary = bridge.summarize_task_goal(db, ticket, origin_event)
     waiting = not replacement and bool(bridge.progress_live_pending(detail, plan, milestone))
     displayed = bridge.progress_live_display(detail, plan, milestone, translated, actions_text=actions_text)
@@ -2266,44 +2270,19 @@ def flush_finish(bridge, db, ticket):
             include_released=True,
         )
     )
-    started = time.monotonic()
-    try:
-        bridge.progress.patch_card(
-            mid,
-            text,
-            bridge.lark,
-            bridge.environment(),
-            finished=True,
-            ticket=ticket,
-            title=title,
-            header_template=color,
-            task_summary=summary,
-            totem_label=totem_label,
-            controls=bridge.progress_scope(origin_event) if _finished_controls(bridge, state, text) else None,
-            **displayed,
-        )
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        progress_events.emit_card_state(
-            bridge,
-            ticket=ticket,
-            outcome="finish_failed",
-            mid=mid,
-            phase="finish",
-            color=color,
-            error_type=type(exc).__name__,
-            duration_ms=(time.monotonic() - started) * 1000,
-            level="WARNING",
-        )
-        return False
-    progress_events.emit_card_state(
+    if not delivery_retry.patch_finish_card(
         bridge,
-        ticket=ticket,
-        outcome="finished",
-        mid=mid,
-        phase="finish",
-        color=color,
-        duration_ms=(time.monotonic() - started) * 1000,
-    )
+        ticket,
+        mid,
+        text,
+        color,
+        title=title,
+        task_summary=summary,
+        totem_label=totem_label,
+        controls=bridge.progress_scope(origin_event) if _finished_controls(bridge, state, text) else None,
+        **displayed,
+    ):
+        return False
     with db:
         updated = db.execute(
             """UPDATE progress_cards SET finish_pending=0,card=COALESCE(finish_replacement,card),

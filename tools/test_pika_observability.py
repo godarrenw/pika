@@ -253,6 +253,46 @@ class ObservabilityTests(unittest.TestCase):
                 restore()
         self.assertEqual([item[0] for item in seen], [target, target, "another warning", "another warning"])
 
+    def test_span_records_error_type_and_bound_context_without_leaking_body(self):
+        logger = self.logger()
+
+        class AnnotatedError(RuntimeError):
+            def __init__(self, msg):
+                super().__init__(msg)
+                self.diagnostic = "http_502"
+                self.status_code = 502
+
+        with self.assertRaises(AnnotatedError):
+            with logger.span("message", trace_id="trace-err-1"):
+                obs.bind_context(message_id="om_123", ticket="t_abc")
+                raise AnnotatedError("secret user text sk-fake0123456789abcdefghijkl")
+
+        record = self.records(logger.path)[0]
+        self.assertEqual(record["level"], "ERROR")
+        self.assertEqual(record["outcome"], "error")
+        self.assertEqual(record["trace_id"], "trace-err-1")
+        self.assertEqual(record["message_id"], "om_123")
+        self.assertEqual(record["ticket"], "t_abc")
+        self.assertEqual(
+            record["summary"],
+            {"status_code": 502, "error_type": "AnnotatedError", "diagnostic": "http_502"},
+        )
+        raw = logger.path.read_text()
+        self.assertNotIn("secret user text", raw)
+        self.assertNotIn("sk-fake", raw)
+        self.assertIsNone(obs.current_trace_id())
+
+    def test_ticket_trace_cache_propagates_across_threads(self):
+        logger = self.logger("bridge-progress")
+        obs.remember_ticket_trace("t_cross_thread", "trace-cross-99")
+
+        def worker():
+            return logger.emit("progress.card.state", ticket="t_cross_thread", outcome="finished")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            record = pool.submit(worker).result(timeout=2)
+        self.assertEqual(record["trace_id"], "trace-cross-99")
+
 
 if __name__ == "__main__":
     unittest.main()

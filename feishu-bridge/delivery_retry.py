@@ -6,6 +6,7 @@ import sys
 import time
 
 import orca_runtime
+import progress_events
 
 DELIVERY_FAILURE_NOTICE = "delivery_failure_notice"
 DELIVERY_PENDING_NOTICE = "delivery_pending_notice"
@@ -99,3 +100,76 @@ def send_notice(bridge, event, *, pending):
         ),
         bridge.environment(),
     )
+
+
+def is_retryable_finish_error(bridge, exc):
+    """Return True when a finish card patch failed due to a transient transport error."""
+    if hasattr(bridge, "feishu_direct") and isinstance(
+        exc, (bridge.feishu_direct.CliCircuitOpen, bridge.feishu_direct.CircuitOpen)
+    ):
+        return False
+    if hasattr(bridge, "progress") and isinstance(exc, (bridge.progress.Rejected, bridge.progress.RateLimited)):
+        return False
+    return hasattr(bridge, "progress") and isinstance(exc, bridge.progress.RequestError)
+
+
+def patch_finish_card(bridge, ticket, mid, text, color, **patch_kwargs):
+    """Patch a progress card into its finished state with bounded retry on transient errors."""
+    started = time.monotonic()
+    max_attempts = 3
+    last_exc = None
+    succeeded_attempt = 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            bridge.progress.patch_card(
+                mid,
+                text,
+                bridge.lark,
+                bridge.environment(),
+                finished=True,
+                ticket=ticket,
+                header_template=color,
+                **patch_kwargs,
+            )
+            last_exc = None
+            succeeded_attempt = attempt
+            break
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            last_exc = exc
+            if attempt >= max_attempts or not is_retryable_finish_error(bridge, exc):
+                break
+            progress_events.emit_api_failure(
+                bridge,
+                ticket=ticket,
+                phase="finish",
+                attempt=attempt,
+                exc=exc,
+                diagnostic=getattr(exc, "diagnostic", None),
+            )
+            time.sleep(0.2 * attempt)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if last_exc is not None:
+        progress_events.emit_card_state(
+            bridge,
+            ticket=ticket,
+            outcome="finish_failed",
+            mid=mid,
+            phase="finish",
+            color=color,
+            error_type=type(last_exc).__name__,
+            duration_ms=elapsed_ms,
+            level="WARNING",
+        )
+        return False
+    if succeeded_attempt > 1:
+        progress_events.emit_api_recovered(bridge, ticket=ticket, phase="finish", attempt=succeeded_attempt)
+    progress_events.emit_card_state(
+        bridge,
+        ticket=ticket,
+        outcome="finished",
+        mid=mid,
+        phase="finish",
+        color=color,
+        duration_ms=elapsed_ms,
+    )
+    return True
