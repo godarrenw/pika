@@ -47,6 +47,7 @@ import media
 import progress
 import progress_monitor
 import progress_translation
+import session_background
 import telemetry
 import triage
 import model_switch
@@ -6405,14 +6406,21 @@ def send_text_parts(answer, ticket, target, event, destination, force_split=Fals
 def active_ticket_worker(db, ticket):
     if not windows._has_table(db, "work"):
         return None
-    row = db.execute("SELECT worker FROM work WHERE ticket=?", (ticket,)).fetchone()
-    worker = row[0] if row else None
-    if not worker:
+    row = db.execute("SELECT worker, owner_chat FROM work WHERE ticket=?", (ticket,)).fetchone()
+    if not row:
         return None
-    active = telemetry.is_worker_active(worker)
-    if active is None:
-        raise ValueError("暂无法核对绑定 worker 的状态，请稍后重试。")
-    return worker if active else None
+    worker, owner_chat = row
+    if worker:
+        active = telemetry.is_worker_active(worker)
+        if active is None:
+            raise ValueError("暂无法核对绑定 worker 的状态，请稍后重试。")
+        if active:
+            return worker
+    if owner_chat:
+        bg_tasks = telemetry.active_background_tasks(owner_chat, ticket=ticket, detailed=True)
+        if bg_tasks:
+            return "background:" + (bg_tasks[0].get("id") or "working")
+    return None
 
 
 def act(
@@ -6621,20 +6629,8 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
                     raise ValueError("回复不能为空")
                 destination = "update"
                 downgraded_from_reply = True
-                print(
-                    json.dumps(
-                        {
-                            "ok": True,
-                            "downgraded_to": "update",
-                            "reason": "active_worker",
-                            "worker": active_worker,
-                            "hint": "绑定 worker 仍在执行，已自动降级为进度更新保持卡片进行中；确需强制结单请使用 --final",
-                        },
-                        ensure_ascii=False,
-                    ),
-                    file=sys.stderr,
-                    flush=True,
-                )
+                payload = session_background.reply_downgrade_payload(active_worker)
+                print(json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
         if destination == "update":
             stage = sanitize_for_feishu_card(body)
             if downgraded_from_reply:

@@ -62,7 +62,7 @@ _SAFE_COUNTS = frozenset(
         "truncated",
     }
 )
-_SAFE_LABELS = frozenset({"error_type", "database"})
+_SAFE_LABELS = frozenset({"error_type", "database", "phase", "operation", "reason", "diagnostic", "color"})
 _INPUT_KINDS = {
     "message_type": frozenset(
         {"text", "post", "image", "file", "audio", "media", "interactive", "sticker", "share_chat", "share_user"}
@@ -100,7 +100,7 @@ def safe_summary(inputs):
             result[key] = value
     for key in _SAFE_LABELS:
         if value := safe_label(inputs.get(key)):
-            if key != "database" or ("/" not in value and value.endswith(".sqlite")):
+            if "/" not in value and (key != "database" or value.endswith(".sqlite")):
                 result[key] = value
     for key, choices in _INPUT_KINDS.items():
         value = inputs.get(key)
