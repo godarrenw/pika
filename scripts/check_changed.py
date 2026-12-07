@@ -4,14 +4,17 @@ import argparse
 import ast
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 CACHE = Path(".cache/check_changed.json")
@@ -41,6 +44,55 @@ def changed_files(root, base):
     tracked = git(root, "diff", "--name-only", "--no-renames", "-z", base, "--")
     untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
     return sorted({Path(os.fsdecode(name)) for name in (tracked + untracked).split(b"\0") if name})
+
+
+def staged_files(root):
+    tracked = git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "--no-renames", "-z", "--")
+    return sorted({Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name})
+
+
+def has_mypy_config(root):
+    pyproject = root / "pyproject.toml"
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    return isinstance(data.get("tool", {}).get("mypy"), dict)
+
+
+def resolve_ruff():
+    sibling = Path(sys.executable).with_name("ruff")
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("ruff") or "ruff"
+
+
+def resolve_mypy():
+    if importlib.util.find_spec("mypy") is not None:
+        return [sys.executable, "-m", "mypy"]
+    if shutil.which("mypy") is not None:
+        return ["mypy"]
+    raise FileNotFoundError("mypy is not installed; run: python -m pip install mypy==1.15.0")
+
+
+def ruff_commands(python_files):
+    if not python_files:
+        return []
+    ruff = resolve_ruff()
+    return [
+        [ruff, "check", "--config", "pyproject.toml", "--", *python_files],
+        [ruff, "format", "--check", "--config", "pyproject.toml", "--", *python_files],
+    ]
+
+
+def mypy_commands(root, changed, python_files):
+    if not has_mypy_config(root):
+        return []
+    if python_files:
+        return [[*resolve_mypy(), "--config-file", "pyproject.toml", "--", *python_files]]
+    if Path("pyproject.toml") in changed:
+        return [[*resolve_mypy(), "--config-file", "pyproject.toml"]]
+    return []
 
 
 def module_names(path):
@@ -142,9 +194,37 @@ def pytest_commands(tests, use_xdist):
         yield [*command, "--", *map(str, tests)]
 
 
+def run_staged_checks(root):
+    staged = staged_files(root)
+    python_files = [str(path) for path in staged if path.suffix == ".py" and (root / path).is_file()]
+    print(f"{len(staged)} staged paths", flush=True)
+    commands = ruff_commands(python_files)
+    commands.extend(mypy_commands(root, staged, python_files))
+    commands.append([sys.executable, "scripts/ratchets/run_all.py"])
+    for command in commands:
+        print(f"$ {shlex.join(command)}", flush=True)
+        subprocess.run(command, cwd=root, check=True, timeout=600)
+    print("Staged pre-commit checks passed.")
+
+
+def install_hooks(root):
+    hook = root / ".githooks" / "pre-commit"
+    if not hook.is_file():
+        raise FileNotFoundError(f"missing hook script: {hook}")
+    mode = hook.stat().st_mode
+    if not mode & 0o111:
+        hook.chmod(mode | 0o755)
+    git(root, "config", "--local", "core.hooksPath", ".githooks")
+    print(
+        "Installed repo-local git hooks (core.hooksPath=.githooks). "
+        "Disable with: git config --local --unset core.hooksPath"
+    )
+
+
 def run_checks(root, base, force=False):
     changed = changed_files(root, base)
     python_files = [str(path) for path in changed if path.suffix == ".py" and (root / path).is_file()]
+    mypy_cmds = mypy_commands(root, changed, python_files)
     xdist = installed_version("pytest-xdist")
     autoload_disabled = os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
     runtime = [
@@ -158,7 +238,9 @@ def run_checks(root, base, force=False):
         os.environ.get("PYTEST_ADDOPTS"),
     ]
     if python_files:
-        runtime.append(subprocess.check_output(["ruff", "--version"], cwd=root, text=True, timeout=30).strip())
+        runtime.append(subprocess.check_output([resolve_ruff(), "--version"], cwd=root, text=True, timeout=30).strip())
+    if mypy_cmds:
+        runtime.append(subprocess.check_output([*resolve_mypy(), "--version"], cwd=root, text=True, timeout=30).strip())
     key = pass_hash(root, base, changed, runtime)
     print(f"{len(changed)} changed paths against {base[:12]}", flush=True)
     if not force and read_pass(root) == key:
@@ -168,14 +250,8 @@ def run_checks(root, base, force=False):
         print("Cached pass. Use --force to rerun.")
         return
 
-    commands = []
-    if python_files:
-        commands.extend(
-            [
-                ["ruff", "check", "--config", "pyproject.toml", "--", *python_files],
-                ["ruff", "format", "--check", "--config", "pyproject.toml", "--", *python_files],
-            ]
-        )
+    commands = ruff_commands(python_files)
+    commands.extend(mypy_cmds)
     commands.append([sys.executable, "scripts/ratchets/run_all.py"])
     tests = select_tests(root, changed)
     commands.extend(pytest_commands(tests, xdist and not autoload_disabled))
@@ -194,11 +270,23 @@ def main():
         "--base", help="compare with the merge base of this ref and HEAD (default: origin/main or HEAD)"
     )
     parser.add_argument("--force", action="store_true", help="ignore a cached pass")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--staged", action="store_true", help="run fast checks on staged files only (for pre-commit)")
+    mode.add_argument(
+        "--install-hooks",
+        action="store_true",
+        help="configure repo-local core.hooksPath to .githooks without touching global git config",
+    )
     args = parser.parse_args()
     try:
         root = Path(os.fsdecode(git(Path.cwd(), "rev-parse", "--show-toplevel")).rstrip("\n"))
-        run_checks(root, merge_base(root, args.base), args.force)
-    except (OSError, SyntaxError, subprocess.SubprocessError) as error:
+        if args.install_hooks:
+            install_hooks(root)
+        elif args.staged:
+            run_staged_checks(root)
+        else:
+            run_checks(root, merge_base(root, args.base), args.force)
+    except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
         sys.exit(f"Preflight failed: {error}")
 
 

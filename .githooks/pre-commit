@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+
+if [ -n "${PIKA_PYTHON:-}" ]; then
+  py="$PIKA_PYTHON"
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+  py="$VIRTUAL_ENV/bin/python"
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+  py="$(command -v python3)"
+elif command -v python3.13 >/dev/null 2>&1; then
+  py="$(command -v python3.13)"
+else
+  py="python3"
+fi
+
+exec "$py" "$repo_root/scripts/check_changed.py" --staged

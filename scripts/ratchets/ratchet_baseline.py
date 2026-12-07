@@ -66,7 +66,7 @@ def run_check(name, check, *, prune=None):
             path.write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
         errors = [str(error)]
-    for error in errors:
-        print(error, file=sys.stderr)
+    for message in errors:
+        print(message, file=sys.stderr)
     print(f"{'FAIL' if errors else 'PASS'} {name}", flush=True)
     return int(bool(errors))

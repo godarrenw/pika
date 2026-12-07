@@ -3,6 +3,7 @@
 import ast
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -208,7 +209,7 @@ def test_occurrences_follow_code_and_reject_new_or_duplicate_violations(repo, mo
 
 
 def test_filename_check_and_runner_cover_untracked_files(repo):
-    for name in ["bare-except", "subprocess-timeout", "max-lines"]:
+    for name in ["bare-except", "subprocess-timeout", "max-lines", "flaky-test"]:
         baseline(repo, name, {})
     baseline(repo, "vague-filenames", ["legacy/utils.py"])
     write(repo, "legacy/utils.py", "")
@@ -251,3 +252,66 @@ def test_privacy_rejects_force_added_private_files(repo):
         git(repo, "add", "-f", name)
     result = invoke(check_privacy_ratchet, repo)
     assert result.returncode == 1 and result.stderr.count("private file is tracked") == 3
+
+
+def _seed_hook_and_mypy_repo(repo):
+    repo_root = Path(__file__).resolve().parent.parent
+    write(repo, ".githooks/pre-commit", (repo_root / ".githooks/pre-commit").read_text(encoding="utf-8"))
+    write(repo, "scripts/check_changed.py", (repo_root / "scripts/check_changed.py").read_text(encoding="utf-8"))
+    write(
+        repo,
+        "scripts/ratchets/run_all.py",
+        'from pathlib import Path\n\nwith Path(".cache/staged_ratchets").open("a") as stream:\n    stream.write("r")\n',
+    )
+    write(
+        repo,
+        "pyproject.toml",
+        '[tool.ruff]\ntarget-version = "py313"\n\n'
+        '[tool.mypy]\npython_version = "3.13"\nfiles = ["typed.py"]\ncache_dir = ".cache/mypy"\n',
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "seed hooks and config")
+
+
+def test_install_hooks_and_staged_pre_commit_enforce_lint_mypy_and_ratchets(repo):
+    _seed_hook_and_mypy_repo(repo)
+    check_changed.install_hooks(repo)
+    assert git(repo, "config", "--local", "--get", "core.hooksPath") == ".githooks"
+    assert (repo / ".githooks/pre-commit").stat().st_mode & 0o111
+
+    write(repo, "typed.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
+    git(repo, "add", "typed.py")
+    env = dict(os.environ, PIKA_PYTHON=sys.executable)
+    clean = subprocess.run(
+        [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert clean.returncode == 0, clean.stderr + clean.stdout
+    assert not (repo / check_changed.CACHE).exists()
+    assert (repo / ".cache/staged_ratchets").read_text() == "r"
+
+    write(repo, "typed.py", "def add(x:int,y:int)->int:\n  return x+y\n")
+    git(repo, "add", "typed.py")
+    bad_fmt = subprocess.run(
+        [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert bad_fmt.returncode != 0
+
+    write(repo, "typed.py", "def add(x: int, y: int) -> str:\n    return x + y\n")
+    git(repo, "add", "typed.py")
+    bad_type = subprocess.run(
+        [str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert bad_type.returncode != 0
+    assert "Incompatible return value type" in bad_type.stdout + bad_type.stderr
+
+
+def test_run_checks_executes_mypy_when_configured(repo):
+    _seed_hook_and_mypy_repo(repo)
+    base = git(repo, "rev-parse", "HEAD")
+    write(repo, "typed.py", "def ok(x: int) -> int:\n    return x\n")
+    check_changed.run_checks(repo, base)
+    assert (repo / check_changed.CACHE).is_file()
+
+    write(repo, "typed.py", "def ok(x: int) -> str:\n    return x\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        check_changed.run_checks(repo, base)
