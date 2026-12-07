@@ -1,5 +1,6 @@
 """Regression tests for frame intake deadline under SQLite write-lock contention."""
 
+from concurrent.futures import TimeoutError as FutureTimeout
 import contextlib
 import json
 from pathlib import Path
@@ -40,17 +41,18 @@ class FrameDeadlineContentionTest(unittest.TestCase):
     def test_frame_deadline_tolerates_transient_write_lock_contention(self):
         self.assertGreaterEqual(bridge._FRAME_DEADLINE, 0.25)
         self.assertLessEqual(bridge._FRAME_DEADLINE, 0.5)
+        now = [100.0]
+        self.enter(patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]))
+        self.enter(patch.object(bridge.bridge_store.time, "monotonic", side_effect=lambda: now[0]))
+
         with contextlib.closing(bridge.open_bridge()) as db:
+            # Warm the main thread's resident connection before introducing lock contention.
+            with bridge.resident_bridge():
+                pass
             self.enter(patch.object(bridge, "_acks", Mock()))
             wake = threading.Event()
             start = int(self.event["create_time"]) - 1000
-
-            def hold_write_lock(locked_event, release_event):
-                with contextlib.closing(bridge.open_bridge()) as writer:
-                    writer.execute("BEGIN IMMEDIATE")
-                    locked_event.set()
-                    release_event.wait(2)
-                    writer.rollback()
+            orig_execute = bridge.bridge_store.Connection.execute
 
             for label, fn in (
                 ("message", lambda: bridge.receive_message_frame(self.event, start, wake)),
@@ -68,22 +70,66 @@ class FrameDeadlineContentionTest(unittest.TestCase):
             ):
                 with self.subTest(frame=label):
                     locked = threading.Event()
-                    release = threading.Event()
-                    holder = threading.Thread(target=hold_write_lock, args=(locked, release), daemon=True)
+                    contending = threading.Event()
+                    recorded = {}
+                    start_mono = now[0]
+
+                    def hold_write_lock():
+                        with contextlib.closing(bridge.open_bridge()) as writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            locked.set()
+                            try:
+                                contending.wait(2)
+                            finally:
+                                writer.rollback()
+
+                    def spy_execute(conn, *args, **kwargs):
+                        sql = args[0].lstrip().upper() if args and isinstance(args[0], str) else ""
+                        if (
+                            threading.current_thread() is threading.main_thread()
+                            and sql.startswith(("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE"))
+                            and not contending.is_set()
+                        ):
+                            recorded["deadline"] = conn.deadline
+                            recorded["initial_ms"] = bridge.bridge_store.remaining_ms(conn.deadline)
+                            now[0] += 0.08
+                            recorded["after_wait_ms"] = bridge.bridge_store.remaining_ms(conn.deadline)
+                            contending.set()
+                        return orig_execute(conn, *args, **kwargs)
+
+                    holder = threading.Thread(target=hold_write_lock, daemon=True)
                     holder.start()
-                    self.assertTrue(locked.wait(2))
-                    timer = threading.Timer(0.08, release.set)
-                    timer.start()
                     try:
-                        fn()
+                        self.assertTrue(locked.wait(2))
+                        with patch.object(bridge.bridge_store.Connection, "execute", spy_execute):
+                            fn()
                     finally:
-                        release.set()
-                        timer.cancel()
+                        contending.set()
                         holder.join(timeout=2)
                     self.assertFalse(holder.is_alive())
+                    self.assertAlmostEqual(recorded["deadline"], start_mono + bridge._FRAME_DEADLINE)
+                    self.assertAlmostEqual(recorded["initial_ms"], round(bridge._FRAME_DEADLINE * 1000), delta=1)
+                    self.assertAlmostEqual(
+                        recorded["after_wait_ms"], round((bridge._FRAME_DEADLINE - 0.08) * 1000), delta=1
+                    )
 
             self.assertEqual(db.execute("SELECT mid,state FROM inbox").fetchall(), [("om_first", "intake")])
             self.assertEqual(
                 db.execute("SELECT kind,id,state FROM intake_frames WHERE id=?", ("evt_reaction_1",)).fetchall(),
                 [(bridge.feishu_direct.REACTION_EVENT, "evt_reaction_1", "pending")],
             )
+
+    def test_receive_native_card_frame_keeps_ack_deadline(self):
+        now = [200.0]
+        self.enter(patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]))
+        future = Mock()
+        future.result.side_effect = FutureTimeout()
+        future.cancel.return_value = True
+        with (
+            bridge.listener_lifecycle() as runtime,
+            patch.object(runtime.card_intake, "submit", return_value=future) as submit,
+        ):
+            with self.assertRaises(bridge.IntakeBusy):
+                bridge.receive_native_card_frame({}, 0, threading.Event(), Mock())
+        self.assertAlmostEqual(submit.call_args.kwargs["deadline"], now[0] + bridge.card_callbacks._ACK_SECONDS)
+        self.assertAlmostEqual(future.result.call_args.kwargs["timeout"], bridge.card_callbacks._ACK_SECONDS)
