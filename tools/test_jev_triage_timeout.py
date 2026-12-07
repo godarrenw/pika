@@ -28,18 +28,19 @@ class JevTriageTimeoutTests(unittest.TestCase):
         }
         clock = [100.0]
 
-        def decide_timeout(state, questions, *, timeout):
+        def open_timeout(req, *, timeout):
             clock[0] += timeout + 0.01
-            return None
+            raise TimeoutError("timed out")
 
         with (
             patch.object(patrol, "_brain_request", return_value={"messages": stamp + 1}),
             patch.object(nerve, "_catch_up", return_value=payload),
             patch.object(nerve, "_message_pages", return_value=([], None)),
             patch.object(nerve.time, "monotonic", side_effect=lambda: clock[0]),
-            patch.object(nerve.jev_client, "decide", side_effect=decide_timeout) as decide,
+            patch.object(nerve.jev_client.urllib.request, "build_opener") as build,
             patch.dict(nerve.os.environ, {"PIKA_JEV_TRIAGE": "1"}),
         ):
+            build.return_value.open.side_effect = open_timeout
             cursor, items, error = nerve._brain({"messages": stamp}, stamp + 3, False)
             self.assertEqual((cursor["messages"], error), (stamp + 1, None))
             self.assertNotIn("_triage_pending", cursor)
@@ -47,7 +48,7 @@ class JevTriageTimeoutTests(unittest.TestCase):
             self.assertEqual(items[0]["triage_category"], "fallback")
             _, _, error = nerve._brain(cursor, stamp + 63, False)
             self.assertIsNone(error)
-            self.assertEqual(decide.call_count, 1)
+            self.assertEqual(build.return_value.open.call_count, 1)
 
     def test_timeout_grace_keeps_page_open_for_fallback_return(self):
         stamp = 1_700_000_000
@@ -56,29 +57,32 @@ class JevTriageTimeoutTests(unittest.TestCase):
             "needs_attention": [],
             "groups": [{"kind": "messages", "chat_id": "oc_lab", "chat_name": "实验群", "items": rows}],
         }
-        gate = threading.Event()
-        self.addCleanup(gate.set)
+        clock = [100.0]
 
-        def slow_fallback(**kwargs):
-            gate.wait(0.08)
-            return {"actionable": True, "category": "fallback", "source": "fallback"}
+        def open_grace_timeout(req, *, timeout):
+            # Advance fake clock past JEV_CALL_TIMEOUT while staying inside JEV_TIMEOUT_GRACE.
+            clock[0] += timeout + 0.01
+            raise TimeoutError("timed out")
 
         with (
             patch.object(patrol, "_brain_request", return_value={"messages": stamp + 1}),
             patch.object(nerve, "_catch_up", return_value=payload),
             patch.object(nerve, "_message_pages", return_value=([], None)),
+            patch.object(nerve.time, "monotonic", side_effect=lambda: clock[0]),
             patch.object(nerve, "JEV_TRIAGE_BUDGET", 2.0),
             patch.object(nerve, "JEV_CALL_TIMEOUT", 0.05),
             patch.object(nerve, "JEV_TIMEOUT_GRACE", 0.5),
             patch.object(nerve, "JEV_CONCURRENCY", 1),
-            patch.object(nerve.jev_client, "triage_inbox_message", side_effect=slow_fallback),
+            patch.object(nerve.jev_client.urllib.request, "build_opener") as build,
             patch.dict(nerve.os.environ, {"PIKA_JEV_TRIAGE": "1"}),
         ):
+            build.return_value.open.side_effect = open_grace_timeout
             cursor, items, error = nerve._brain({"messages": stamp}, stamp + 3, False)
         self.assertEqual((cursor["messages"], error), (stamp + 1, None))
         self.assertNotIn("_triage_pending", cursor)
         self.assertEqual([item["message_id"] for item in items], ["om_grace"])
         self.assertEqual(items[0]["triage_category"], "fallback")
+        self.assertEqual(build.return_value.open.call_count, 1)
 
     def test_unresponsive_jev_client_trips_budget_without_hanging_until_deadline(self):
         stamp = 1_700_000_000
@@ -90,9 +94,9 @@ class JevTriageTimeoutTests(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
 
-        def stuck_triage(**kwargs):
+        def stuck_open(req, *, timeout):
             release.wait(2.0)
-            return {"actionable": True, "category": "fallback", "source": "fallback"}
+            raise TimeoutError("timed out")
 
         with (
             patch.object(patrol, "_brain_request", return_value={"messages": stamp + 1}),
@@ -102,9 +106,10 @@ class JevTriageTimeoutTests(unittest.TestCase):
             patch.object(nerve, "JEV_CALL_TIMEOUT", 0.05),
             patch.object(nerve, "JEV_TIMEOUT_GRACE", 0.05),
             patch.object(nerve, "JEV_CONCURRENCY", 1),
-            patch.object(nerve.jev_client, "triage_inbox_message", side_effect=stuck_triage),
+            patch.object(nerve.jev_client.urllib.request, "build_opener") as build,
             patch.dict(nerve.os.environ, {"PIKA_JEV_TRIAGE": "1"}),
         ):
+            build.return_value.open.side_effect = stuck_open
             started = time.monotonic()
             cursor, items, error = nerve._brain({"messages": stamp}, stamp + 3, False)
             elapsed = time.monotonic() - started
@@ -112,6 +117,7 @@ class JevTriageTimeoutTests(unittest.TestCase):
         self.assertEqual(items, [])
         self.assertEqual(len(cursor["_triage_pending"]), 1)
         self.assertLess(elapsed, 1.0)
+        self.assertEqual(build.return_value.open.call_count, 1)
 
 
 if __name__ == "__main__":
