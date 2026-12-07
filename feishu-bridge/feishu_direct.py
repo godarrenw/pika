@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 from uuid import uuid4
 import warnings
 from bridge_settings import PRIVATE as DEFAULT_CONFIG_DIR
+import ws_events
 
 DEFAULT_DOMAIN = "https://open.feishu.cn"
 LARK_DOMAIN = "https://open.larksuite.com"
@@ -1475,17 +1476,16 @@ class NativeFeishuWSRunner:
         pass
 
     def _build_handler(self) -> Any:
-        builder = self._lark.EventDispatcherHandler.builder("", "")
-        builder = builder.register_p2_im_message_receive_v1(self._handle_message)
-        builder = builder.register_p2_im_message_recalled_v1(self._handle_recalled)
-        builder = builder.register_p2_card_action_trigger(self._handle_card_action)
-        builder = builder.register_p2_im_message_reaction_created_v1(self._handle_reaction)
-        builder = builder.register_p2_application_bot_menu_v6(self._handle_menu)
-        builder = builder.register_p2_customized_event(DOC_COMMENT_EVENT, self._handle_doc_comment)
-        builder = builder.register_p2_im_chat_access_event_bot_p2p_chat_entered_v1(self._ignore_event)
-        builder = builder.register_p2_im_message_message_read_v1(self._ignore_event)
-        builder = builder.register_p2_im_message_reaction_deleted_v1(self._ignore_event)
-        return builder.build()
+        return ws_events.build_event_handler(
+            self._lark,
+            on_message=self._handle_message,
+            on_recalled=self._handle_recalled,
+            on_card_action=self._handle_card_action,
+            on_reaction=self._handle_reaction,
+            on_menu=self._handle_menu,
+            doc_comment_event=DOC_COMMENT_EVENT,
+            on_doc_comment=self._handle_doc_comment,
+        )
 
     def _client_class(self, sdk):
         completions_var = self._frame_completions

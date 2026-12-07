@@ -787,12 +787,8 @@ def _apply_progress(bridge, db, event, value, version):
     else:
         if action != "refresh":
             detail = bridge.fastpath.handle_instant_action(db, dict(event, action_value=value)) or detail
-        saved_actions = None
-        if action != "refresh" and translated:
-            try:
-                saved_actions = json.loads(translated).get("actions_text")
-            except (TypeError, ValueError):
-                saved_actions = None
+        live_events = bridge.progress_monitor.progress_events
+        saved_actions = None if action == "refresh" else live_events.saved_live_meta(translated).get("actions_text")
         displayed = bridge.progress_live_display(
             detail,
             plan,
@@ -807,7 +803,7 @@ def _apply_progress(bridge, db, event, value, version):
         try:
             bridge.progress.patch_card(
                 mid,
-                stage or bridge.progress.FIRST_CARD_TEXT,
+                live_events.display_stage(bridge, stage, translated),
                 bridge.lark,
                 bridge.environment(),
                 ticket=ticket,
@@ -821,7 +817,8 @@ def _apply_progress(bridge, db, event, value, version):
                 db.execute("BEGIN IMMEDIATE")
                 if _operation_current(db, ticket, version) and bridge.progress_target(db, event, value) == target:
                     if patched and action == "refresh":
-                        bridge.save_progress_live(db, ticket, detail, plan, milestone, displayed)
+                        live_kw = live_events.saved_live_kwargs(translated)
+                        bridge.save_progress_live(db, ticket, detail, plan, milestone, displayed, **live_kw)
                 # A stale PATCH can arrive after a concurrent final update, even on a lost receipt.
                 elif db.execute(
                     """UPDATE progress_cards SET finish_pending=1,version=version+1

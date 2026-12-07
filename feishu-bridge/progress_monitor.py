@@ -1,7 +1,6 @@
 """Refresh Feishu progress cards and track ticket execution."""
 
 import contextlib
-import gc
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ import sys
 import time
 import uuid
 
+import progress_events
 from tools import pika_observability, state_files
 
 
@@ -1321,7 +1321,7 @@ def summarize_task_goal(bridge, db, ticket, event):
         event = json.loads(original[0] or "{}") if original else {}
     question = bridge.routing_event(event, "")["content"] if event.get("message_type") not in (None, "text") else None
     text = bridge.task_goal.clean(question or (row[1] if row else None) or event.get("content", ""))
-    fallback = bridge.task_goal.fallback(text)
+    prompt_text, fallback = bridge.task_goal.prepare_goal(db, ticket, event, text, bridge.OWNER_SCOPE)
     with db:
         reserved = db.execute(
             """INSERT INTO progress_cards(ticket,mode,task_title,task_summary)
@@ -1335,7 +1335,7 @@ def summarize_task_goal(bridge, db, ticket, event):
     if not reserved:
         locked = db.execute(query, (ticket,)).fetchone()
         return (locked[0] or "", (locked[1] or "").strip()) if locked else fallback
-    title, summary = bridge.task_goal.ask_magpie(text, fallback)
+    title, summary = bridge.task_goal.ask_magpie(prompt_text, fallback)
     if (title, summary) != fallback:
         with db:
             updated = db.execute(
@@ -1488,7 +1488,18 @@ def progress_live_pending(bridge, detail, plan, milestone):
 
 
 def save_progress_live(
-    bridge, db, ticket, detail, plan, milestone, displayed, *, actions_text=None, pending_translation=None, worker=None
+    bridge,
+    db,
+    ticket,
+    detail,
+    plan,
+    milestone,
+    displayed,
+    *,
+    actions_text=None,
+    pending_translation=None,
+    worker=None,
+    queue_summary=None,
 ):
     if bridge.windows._has_table(db, "progress_cards"):
         bridge.progress_columns(db)
@@ -1504,6 +1515,8 @@ def save_progress_live(
         payload["actions_text"] = stored_actions
     if worker:
         payload["_worker"] = worker
+    if isinstance(queue_summary, str) and queue_summary.strip():
+        payload["_queue_summary"] = queue_summary.strip()
     pending = (
         int(bridge.progress_live_pending(detail, plan, milestone))
         if pending_translation is None
@@ -1516,42 +1529,7 @@ def save_progress_live(
 
 
 def refresh_switched_card(bridge, db, parent, result):
-    if not parent or result["status"] not in ("handed_off", "switched"):
-        return
-    with bridge.ticket_guard(db, parent), db:
-        bridge.progress_columns(db)
-        card = db.execute(
-            """SELECT card,event,state,live_detail,plan_text,milestone,live_translation,actions_text
-            FROM progress_cards JOIN inbox USING(ticket) LEFT JOIN progress_live USING(ticket)
-            WHERE ticket=? AND mode='card' AND state IN ('claimed','await_choice') AND NOT EXISTS
-            (SELECT 1 FROM final_intents WHERE ticket=?)""",
-            (parent, parent),
-        ).fetchone()
-        if not card:
-            return
-        mid, raw, state, *live, actions_text = card
-        waiting = state == "await_choice"
-        stage = "请确认下方选项。" if waiting else f"已切换至 {result['label']}，正在继续处理。"
-        db.execute("UPDATE progress_cards SET stage=? WHERE ticket=?", (stage, parent))
-        db.commit()
-        try:
-            bridge.progress.patch_card(
-                mid,
-                stage,
-                bridge.lark,
-                bridge.environment(),
-                ticket=parent,
-                state="needs_confirm" if waiting else None,
-                **bridge.progress_live_display(*live, actions_text=actions_text),
-                **bridge.progress_context(db, parent, json.loads(raw)),
-            )
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            db.execute("UPDATE progress_cards SET ping_at=0 WHERE ticket=?", (parent,))
-        else:
-            db.execute(
-                "UPDATE progress_cards SET ping_at=? WHERE ticket=?",
-                (time.time() + bridge.progress.QUIET_SECONDS, parent),
-            )
+    return progress_events.refresh_switched_card(bridge, db, parent, result)
 
 
 def remember_progress_thread(bridge, db, event, loc, receipt):
@@ -1600,7 +1578,9 @@ class ProgressPass:
                     entered = True
                     yield acquired
             if acquired:
-                self.failures.pop(key, None)
+                prev_failure = self.failures.pop(key, None)
+                if prev_failure is not None:
+                    progress_events.emit_api_recovered(self.bridge, ticket=ticket, phase=phase, attempt=prev_failure[0])
         except Exception as exc:
             self.failed(db, key, exc)
             if not entered:
@@ -1619,6 +1599,9 @@ class ProgressPass:
             else exc.diagnostic
             if isinstance(exc, self.bridge.progress.RequestError)
             else type(exc).__name__
+        )
+        progress_events.emit_api_failure(
+            self.bridge, ticket=key[1], phase=key[0], attempt=attempts, exc=exc, diagnostic=diagnostic
         )
         print(f"Feishu {key[0]} card retry:", diagnostic, file=sys.stderr, flush=True)
 
@@ -1666,6 +1649,8 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                 receipt = db.execute(receipt_query, ticket_params).fetchone()
                 if receipt is None:
                     continue
+                created_started = time.monotonic()
+                posted_now = not receipt[0]
                 if live:
                     detail = bridge.telemetry.format_live_detail(
                         live.get("model", ""),
@@ -1680,9 +1665,12 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                     actions_text = live.get("actions_text") or ""
                     displayed = bridge.progress_live_display(detail, plan, milestone, actions_text=actions_text)
                     if not receipt[0]:
-                        payload = bridge.progress.card(
-                            bridge.progress.FIRST_CARD_TEXT, ticket=ticket, **displayed, **context
+                        stage_body = (
+                            live["queue_summary"]
+                            if live.get("queued") and live.get("queue_summary")
+                            else bridge.progress.FIRST_CARD_TEXT
                         )
+                        payload = bridge.progress.card(stage_body, ticket=ticket, **displayed, **context)
                         receipt = bridge.post_card(event, payload, bridge.progress.digest(ticket + ":card"))
                 elif not receipt[0]:
                     # progress.post only starts a write transaction once it has a receipt.
@@ -1707,10 +1695,14 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                             ON CONFLICT(ticket) DO UPDATE SET mode='text'""",
                             (ticket,),
                         )
+                progress_events.emit_card_state(
+                    bridge, ticket=ticket, outcome="text_fallback", phase="first", reason="rejected", level="WARNING"
+                )
                 continue
-            except Exception:
+            except Exception as exc:
                 with db:
                     db.execute("INSERT OR IGNORE INTO progress_uncertain VALUES (?,'card')", (ticket,))
+                progress_events.emit_uncertain_triggered(bridge, ticket=ticket, operation="card", exc=exc)
                 raise
             with db:
                 db.execute(
@@ -1720,6 +1712,7 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                     """UPDATE progress_cards SET mode='card',card=?,stage=?,ping_at=? WHERE ticket=?""",
                     (receipt[0], bridge.progress.FIRST_CARD_TEXT, time.time() + bridge.progress.QUIET_SECONDS, ticket),
                 )
+                progress_events.clear_uncertain(bridge, db, ticket, "card", mid=receipt[0])
                 if bridge.windows._has_table(db, "upstream_recoveries"):
                     _restore_recovery_card_stage(bridge, db, ticket, event)
                 if live:
@@ -1732,85 +1725,26 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                         displayed,
                         actions_text=actions_text,
                         worker=live.get("discovered_worker") or live.get("observed_worker"),
+                        queue_summary=live.get("queue_summary") if live.get("queued") else None,
                     )
                 loc = bridge.conversation.location(db, event, bridge.OWNER_SCOPE)
                 bridge.remember_progress_thread(db, event, loc, receipt)
+            if posted_now:
+                progress_events.emit_card_created(
+                    bridge,
+                    ticket=ticket,
+                    mid=receipt[0],
+                    phase="first",
+                    duration_ms=(time.monotonic() - created_started) * 1000,
+                    worker=(live or {}).get("discovered_worker") or (live or {}).get("observed_worker"),
+                )
     return bool(candidates)
 
 
 def refresh_progress_translation(bridge, db, ticket, *, locked=False):
-    bridge.progress_columns(db)
-    query = """SELECT card,stage,event,live_detail,plan_text,milestone,live_translation,
-                finish_color,finish_pending,task_origin,state,actions_text,translation_pending
-            FROM progress_cards JOIN inbox USING(ticket) JOIN progress_live USING(ticket)
-            WHERE ticket=? AND mode='card' AND (finish_color IS NOT NULL OR
-            (state IN ('claimed','await_choice') AND
-            NOT EXISTS(SELECT 1 FROM final_intents WHERE ticket=?)))"""
-    params = (ticket, ticket)
-    row = db.execute(query, params).fetchone()
-    if not row:
-        return
-    (mid, stage, raw, detail, plan, milestone, previous, color, pending, origin, state, actions_text, pending_trans) = (
-        row
+    return progress_events.refresh_progress_translation(
+        bridge, db, ticket, locked=locked, finished_controls=_finished_controls
     )
-    if pending:
-        return
-    original = dict(live_detail=detail, plan_text=plan, milestone=milestone)
-    waiting = bool(color and bridge.progress_live_pending(detail, plan, milestone))
-    displayed = bridge.progress_live_display(detail, plan, milestone, previous, actions_text=actions_text)
-    if previous:
-        prev_obj = json.loads(previous)
-        prev_display = {key: prev_obj.get(key) for key in original}
-        if "actions_text" in displayed or prev_obj.get("actions_text"):
-            prev_display["actions_text"] = prev_obj.get("actions_text")
-    else:
-        prev_display = dict(original)
-        if actions_text:
-            prev_display["actions_text"] = actions_text
-    changed = displayed != prev_display
-    mark_settled = bool(color and not waiting and (pending_trans or previous is None))
-    if not changed and not mark_settled:
-        return
-    with contextlib.nullcontext() if locked else bridge.ticket_guard(db, ticket):
-        if db.execute(query, params).fetchone() != row:
-            return
-        if changed:
-            try:
-                context = bridge.progress_context(db, ticket, json.loads(origin or raw or "{}"), finished=bool(color))
-                if color and not _finished_controls(bridge, state, stage):
-                    context["controls"] = None
-                bridge.verify_identity()
-                bridge.progress.patch_card(
-                    mid,
-                    stage,
-                    bridge.lark,
-                    bridge.environment(),
-                    ticket=ticket,
-                    finished=bool(color),
-                    header_template=color,
-                    state="needs_confirm" if state == "await_choice" else None,
-                    **displayed,
-                    **context,
-                )
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                if locked:
-                    raise
-                return
-        with db:
-            if changed:
-                bridge.save_progress_live(
-                    db,
-                    ticket,
-                    detail,
-                    plan,
-                    milestone,
-                    displayed,
-                    actions_text=actions_text,
-                    pending_translation=waiting,
-                    worker=prev_obj.get("_worker") if previous else None,
-                )
-            elif mark_settled:
-                db.execute("UPDATE progress_cards SET translation_pending=0 WHERE ticket=?", (ticket,))
 
 
 def quiet_updates(bridge, db, activity=None, *, cycle=None):
@@ -1905,6 +1839,8 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         previous = db.execute("SELECT live_translation FROM progress_cards WHERE ticket=?", (ticket,)).fetchone()
         preserve_snapshot = bool(previous and previous[0] and json.loads(previous[0]).get("_worker") == worker)
     fp_fields = [stage, model, tool, plan, milestone, call_id]
+    if live.get("queued") and live.get("queue_summary"):
+        fp_fields.append(live["queue_summary"])
     if actions_text:
         fp_fields.append(actions_text)
     fingerprint = bridge.progress.digest(json.dumps(fp_fields))
@@ -1948,6 +1884,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             recovering
             or live.get("worker_activity_unknown")
             or live.get("worker_active")
+            or bool(live.get("queued"))
             or stage in (UPSTREAM_RETRY_WAITING, SILENT_STALL_RETRY_WAITING)
         )
         if not suspended and (
@@ -1974,60 +1911,54 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             detail = None
         displayed = bridge.progress_live_display(detail, plan, milestone, actions_text=actions_text)
         bridge.verify_identity()
+        display_stage = (
+            live["queue_summary"]
+            if live.get("queued") and stage == bridge.progress.FIRST_CARD_TEXT and live.get("queue_summary")
+            else stage
+        )
         if (
             stage in UPSTREAM_BLUE_STAGES
             or not activity
             or activity.cache.get(ticket) == fingerprint
-            or not bridge.float_progress(db, ticket, event, stage, **displayed)
+            or not bridge.float_progress(db, ticket, event, display_stage, **displayed)
         ):
             context = bridge.progress_context(db, ticket, event)
             db.commit()
+            patch_started = time.monotonic()
             bridge.progress.patch_card(
-                card, stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
+                card, display_stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
+            )
+            progress_events.record_quiet_update(
+                bridge,
+                activity,
+                ticket,
+                mid=card,
+                stage=stage,
+                live=live,
+                rebound=rebound,
+                duration_ms=(time.monotonic() - patch_started) * 1000,
+                recovery_stages=UPSTREAM_BLUE_STAGES,
             )
         db.execute(
             "UPDATE progress_cards SET ping_at=? WHERE ticket=?", (time.time() + bridge.progress.QUIET_SECONDS, ticket)
         )
         bridge.save_progress_live(
-            db, ticket, detail, plan, milestone, displayed, actions_text=actions_text, worker=worker
+            db,
+            ticket,
+            detail,
+            plan,
+            milestone,
+            displayed,
+            actions_text=actions_text,
+            worker=worker,
+            queue_summary=live.get("queue_summary") if live.get("queued") else None,
         )
         if activity:
             activity.cache[ticket] = fingerprint
 
 
 def maintain_bridge(bridge, db, activity_cache, now):
-    log = pika_observability.Observability("bridge-progress", private_dir=bridge.PRIVATE)
-    started = time.monotonic()
-    path = db.execute("PRAGMA database_list").fetchone()[2]
-    database = Path(path).name if path else None
-    try:
-        busy, frames, backfilled = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-        wal_bytes = 0
-        if path:
-            with contextlib.suppress(FileNotFoundError):
-                wal_bytes = Path(path + "-wal").stat().st_size
-        log.emit(
-            "sqlite.wal_checkpoint",
-            outcome="busy" if busy or backfilled < frames else "ok",
-            inputs=dict(database=database, busy=busy, mx_frame=frames, backfilled=backfilled, wal_bytes=wal_bytes),
-            duration_ms=(time.monotonic() - started) * 1000,
-        )
-    except (OSError, sqlite3.Error) as exc:
-        log.emit(
-            "sqlite.wal_checkpoint",
-            level="WARNING",
-            outcome="error",
-            inputs=dict(database=database, error_type=type(exc).__name__),
-        )
-    with bridge._identity_lock:
-        for key in tuple(bridge._identity_verified_until)[
-            : max(0, len(bridge._identity_verified_until) - bridge._MEMORY_CACHE_LIMIT)
-        ]:
-            del bridge._identity_verified_until[key]
-            bridge._identity_grace_until.pop(key, None)
-    for ticket in tuple(activity_cache)[: max(0, len(activity_cache) - bridge._MEMORY_CACHE_LIMIT)]:
-        del activity_cache[ticket]
-    gc.collect()
+    return progress_events.maintain_bridge(bridge, db, activity_cache, now)
 
 
 def maybe_replenish_hotpool(bridge, db):
@@ -2185,6 +2116,7 @@ def float_progress(bridge, db, ticket, event, stage, live_detail, plan_text, mil
         actions_text=actions_text,
         **context,
     )
+    started = time.monotonic()
     new, thread = bridge.post_card(event, payload, bridge.progress.digest(f"{ticket}:float:{version}"))
     bridge.progress.patch_card(
         old,
@@ -2208,6 +2140,14 @@ def float_progress(bridge, db, ticket, event, stage, live_detail, plan_text, mil
             (new, ticket, version, old),
         )
         db.execute("UPDATE progress_posts SET mid=?,thread=? WHERE ticket=? AND kind='card'", (new, thread, ticket))
+    progress_events.emit_card_state(
+        bridge,
+        ticket=ticket,
+        outcome="floated",
+        mid=new,
+        phase="float",
+        duration_ms=(time.monotonic() - started) * 1000,
+    )
     return True
 
 
@@ -2243,6 +2183,9 @@ def _flush_recovery_text(bridge, db, ticket):
     if time.time() - reserved >= bridge.progress.RETRY_WINDOW:
         with db:
             db.execute("INSERT OR IGNORE INTO progress_uncertain VALUES (?,'upstream-finish')", (ticket,))
+        progress_events.emit_uncertain_triggered(
+            bridge, ticket=ticket, operation="upstream-finish", reason="retry_window_expired"
+        )
         return
     bridge.verify_identity()
     with db:
@@ -2307,6 +2250,7 @@ def flush_finish(bridge, db, ticket):
             include_released=True,
         )
     )
+    started = time.monotonic()
     try:
         bridge.progress.patch_card(
             mid,
@@ -2322,8 +2266,28 @@ def flush_finish(bridge, db, ticket):
             controls=bridge.progress_scope(origin_event) if _finished_controls(bridge, state, text) else None,
             **displayed,
         )
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        progress_events.emit_card_state(
+            bridge,
+            ticket=ticket,
+            outcome="finish_failed",
+            mid=mid,
+            phase="finish",
+            color=color,
+            error_type=type(exc).__name__,
+            duration_ms=(time.monotonic() - started) * 1000,
+            level="WARNING",
+        )
         return False
+    progress_events.emit_card_state(
+        bridge,
+        ticket=ticket,
+        outcome="finished",
+        mid=mid,
+        phase="finish",
+        color=color,
+        duration_ms=(time.monotonic() - started) * 1000,
+    )
     with db:
         updated = db.execute(
             """UPDATE progress_cards SET finish_pending=0,card=COALESCE(finish_replacement,card),
@@ -2358,10 +2322,15 @@ def update_stage(bridge, db, ticket, event, stage):
     receipt = None
     try:
         if mode == "new":
+            started = time.monotonic()
             receipt = bridge.progress.post(db, ticket, event, "card", bridge.lark, bridge.environment(), **context)
             mid = receipt[0]
             with db:
                 db.execute("UPDATE progress_cards SET mode='card',card=? WHERE ticket=?", (mid, ticket))
+                progress_events.clear_uncertain(bridge, db, ticket, "card", mid=mid)
+            progress_events.emit_card_created(
+                bridge, ticket=ticket, mid=mid, phase="stage", duration_ms=(time.monotonic() - started) * 1000
+            )
             initial = db.execute("SELECT body FROM progress_posts WHERE ticket=? AND kind='card'", (ticket,)).fetchone()
             mode = "card" if initial != (stage,) else "posted"
             operation = token
@@ -2373,10 +2342,20 @@ def update_stage(bridge, db, ticket, event, stage):
             ).fetchone()
             detail, plan, milestone, translated, actions_text = live or (None, None, None, None, None)
             displayed = bridge.progress_live_display(detail, plan, milestone, translated, actions_text=actions_text)
+            started = time.monotonic()
             if not bridge.float_progress(db, ticket, event, stage, **displayed):
                 bridge.progress.patch_card(
                     mid, stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
                 )
+                progress_events.emit_card_state(
+                    bridge,
+                    ticket=ticket,
+                    outcome="stage_updated",
+                    mid=mid,
+                    phase="stage",
+                    duration_ms=(time.monotonic() - started) * 1000,
+                )
+            progress_events.clear_uncertain(bridge, db, ticket, token, mid=mid)
     except bridge.progress.Rejected:
         if db.execute(
             "SELECT 1 FROM progress_uncertain WHERE ticket=? AND operation=?", (ticket, operation)
@@ -2385,11 +2364,15 @@ def update_stage(bridge, db, ticket, event, stage):
         mode = "text"
         with db:
             db.execute("UPDATE progress_cards SET mode='text' WHERE ticket=?", (ticket,))
+        progress_events.emit_card_state(
+            bridge, ticket=ticket, outcome="text_fallback", mid=mid, phase="stage", reason="rejected", level="WARNING"
+        )
     except bridge.progress.RateLimited:
         raise
-    except (RuntimeError, OSError, subprocess.SubprocessError):
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         with db:
             db.execute("INSERT OR IGNORE INTO progress_uncertain VALUES (?,?)", (ticket, operation))
+        progress_events.emit_uncertain_triggered(bridge, ticket=ticket, operation=operation, exc=exc)
         raise
     if mode == "text":
         with db:

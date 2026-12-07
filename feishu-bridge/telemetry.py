@@ -8,11 +8,13 @@ from pathlib import PurePath
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 
 import orca_runtime
 from progress import QUIET_TEXT
+import session_background
 from tools import pika_observability
 
 
@@ -188,17 +190,19 @@ _MAX_CHILD_WORKERS = 4
 _DISPATCH_ID = re.compile(r"(?:dispatch:)?([A-Za-z0-9_-]{1,128})")
 _FOLLOW_UP_KEYS = ("latestDispatchId", "followUpDispatchId", "nextDispatchId")
 _HIDDEN = "[已隐藏]"
-_PATH_ROOT = r"(?:(?:/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$))|~/)"
+_PATH_PREFIX = r"(?:(?<![A-Za-z0-9_.-])(?<![A-Za-z0-9_.-]/)|(?<![A-Za-z0-9_./-])--?[A-Za-z][A-Za-z0-9_-]{0,15})"
+_PATH_ROOT = rf"(?:{_PATH_PREFIX}/(?:Users|Volumes|private|tmp|opt)(?=/|[\s`'\"”’)\]，。；、]|$)|{_PATH_PREFIX}~/)"
 _PLAN_PATH = re.compile(
     rf"""(["'`])(?:file://)?{_PATH_ROOT}.*?\1|“(?:file://)?{_PATH_ROOT}[^”]*”"""
     rf"""|‘(?:file://)?{_PATH_ROOT}[^’]*’|(?:file://)?{_PATH_ROOT}(?:\\ |[^\s<>"'`”’)\]，。；、])*"""
 )
 _SECRET_NAME = (
-    r"(?:[-a-z0-9_]*(?:token|cookie|password|secret)|authorization|"
-    r"[-a-z0-9_]*[_-]key|api[ ]key|apikey|key)"
+    r"(?:[-a-z0-9_]*(?:token|cookie|password|passwd|passphrase|secret|credentials?)|authorization|"
+    r"[-a-z0-9_]*[_-](?:key|pwd)|api[ ]key|apikey|key)"
 )
 _PLAN_SECRET = re.compile(
-    rf"""(?ix)(?<![a-z0-9_-])(?:--{_SECRET_NAME}(?:\s*=\s*|\s+)|{_SECRET_NAME}["']?"""
+    rf"""(?ix)(?<![a-z0-9_-])(?:--{_SECRET_NAME}(?:\s*=\s*|\s+)|--?(?:passwd|passphrase|pwd)(?:\s*=\s*|\s+)"""
+    rf"""|pwd["']?\s*[:=：]\s*|{_SECRET_NAME}["']?"""
     r"""(?:\s*[:=：]\s*|\s+(?=(?:Bearer|Basic|Digest)\s|["'`]|[A-Z0-9_/+=.-]{6,})))"""
     r"""(?:Bearer\s+|Basic\s+|Digest\s+)?(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s;,，。；、)\]]+)"""
     r"""(?:,[ \t]*[\w-]+=(?:"[^"]*"|[^\s,，。；、]+))*"""
@@ -250,7 +254,8 @@ _NETWORK_ERROR_CODES = frozenset(
 _MILESTONE_UNSAFE = re.compile(
     rf"(?ix){_PATH_ROOT}|(?<![a-z0-9_-]){_SECRET_NAME}\s*[=:：]"
     rf"|(?<![a-z0-9_-]){_SECRET_NAME}[ \t]+[a-z0-9_/-]+"
-    r"|\b(?:authorization|cookie|bearer|password)\b"
+    r"|(?<![a-z0-9_-])(?:--?pwd\b|pwd\s*[=:：])"
+    r"|\b(?:authorization|cookie|bearer|password|passwd|passphrase|credentials?)\b"
 )
 _MILESTONE_PATH_FRAGMENT = re.compile(r"(?i)(?:[a-z0-9_.-]+/)+[a-z0-9_.-]+")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?")
@@ -261,12 +266,14 @@ _MODEL_TEXTS.update(f"{name} ({effort})" for name in tuple(_MODEL_TEXTS) for eff
 _ACTION_LABELS = (
     set(TOOL_LABELS.values())
     | set(_COMMAND_LABELS.values())
-    | {"运行 python 脚本"}
+    | {"运行 python 脚本", "运行后台任务"}
     | {label for types in _FILE_LABELS.values() for label in types.values()}
 )
 _ACTION_TEXTS = {
     prefix + label for label in _ACTION_LABELS for prefix in ("正在", "▶ 正在", "最近动作：已", "✓ 已", "✗ 未完成")
 }
+_QUEUED_ACTION = re.compile(r"^排队第 [1-9]\d* 位 · 等待前序(?:任务|后台命令|后台任务|任务或后台命令)完成$")
+_QUEUED_PART = re.compile(r"^(?:排队第 [1-9]\d* 位|等待前序(?:任务|后台命令|后台任务|任务或后台命令)完成)$")
 _STEP_SEPARATOR = re.compile(r"\n| · ")
 _QUIET_TEXTS = {QUIET_TEXT, "暂时没有新的工具动态。", "暂无进展", "等待中"}
 EXEC_MODEL_PREFIX = "执行模型："
@@ -484,6 +491,8 @@ def mask_sensitive(text, *, detailed=False):
             _valid_model_text(part)
             or part in _ACTION_TEXTS
             or (detailed and _is_safe_detailed_action(part))
+            or _QUEUED_ACTION.fullmatch(part)
+            or _QUEUED_PART.fullmatch(part)
             or part in _QUIET_TEXTS
             or _TIME.fullmatch(part.removeprefix("最近更新 "))
         ):
@@ -497,11 +506,14 @@ def format_live_detail(model_text, steps, *, checked_str, quiet_text, detailed=F
     """Render the check time, model and newest action or quiet message."""
     candidates = (steps,) if isinstance(steps, str) else steps or ()
     latest = next((step for step in reversed(candidates) if step and step.strip()), "")
-    latest = next((part.strip() for part in reversed(_STEP_SEPARATOR.split(latest)) if part.strip()), "")
-    if latest in _ACTION_TEXTS or (detailed and _is_safe_detailed_action(latest)):
-        action = latest
+    if _QUEUED_ACTION.fullmatch(latest.strip()):
+        action = latest.strip()
     else:
-        action = _HIDDEN if latest else ""
+        latest = next((part.strip() for part in reversed(_STEP_SEPARATOR.split(latest)) if part.strip()), "")
+        if latest in _ACTION_TEXTS or (detailed and _is_safe_detailed_action(latest)) or _QUEUED_PART.fullmatch(latest):
+            action = latest
+        else:
+            action = _HIDDEN if latest else ""
     model = model_text or ""
     if model and not _valid_model_text(model):
         model = _HIDDEN
@@ -882,35 +894,7 @@ def _command_label(command, *, detailed=False):
 
 
 def _detailed_command_label(command):
-    commands = list(_ordered_commands(command))
-    if not commands:
-        return _command_label(command, detailed=False)
-    selected = None
-    for index, parts in enumerate(commands):
-        prog = PurePath(parts[0]).name
-        if prog in _SETUP_COMMANDS or (prog == "echo" and index + 1 < len(commands)):
-            continue
-        selected = parts
-        break
-    if not selected:
-        selected = commands[-1]
-    program = PurePath(selected[0]).name
-    args = selected[1:]
-    if _PYTHON.fullmatch(program):
-        args = iter(args)
-        flag = next((arg for arg in args if arg not in ("-B", "-I", "-O", "-OO", "-u", "-E", "-s", "-S", "-q")), "")
-        if flag == "-m":
-            module = next(args, "")
-            if module in ("pytest", "unittest"):
-                return f"运行 {module}"
-        return "运行 python 脚本"
-    if program in ("pytest", "py.test"):
-        return "运行 pytest"
-    if program == "git" and args and args[0] in ("status", "diff", "log", "show", "add", "commit"):
-        return f"运行 git {args[0]}"
-    if program in _SAFE_DETAILED_CLI or program in ("curl", "wget"):
-        return f"运行 {program}"
-    return _command_label(selected, detailed=False)
+    return session_background.detailed_command_label(command, telemetry_mod=sys.modules[__name__])
 
 
 def _tool_name(body):
@@ -929,7 +913,22 @@ _FILE_ACTION_VERBS = {
 _PATCH_FILE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE)
 
 
+def _parse_tool_inputs(body):
+    inputs = body.get("input")
+    if isinstance(inputs, str):
+        try:
+            return json.loads(inputs)
+        except ValueError:
+            return {"command": inputs}
+    return inputs if isinstance(inputs, dict) else None
+
+
 def _action_label(body, *, detailed=False):
+    inputs = _parse_tool_inputs(body) if detailed else None
+    if detailed:
+        summary = session_background.sanitize_tool_summary(body, inputs, telemetry_mod=sys.modules[__name__])
+        if summary:
+            return summary
     label = TOOL_LABELS.get(_tool_name(body), "调用工具")
     if (
         label != "运行命令"
@@ -937,12 +936,8 @@ def _action_label(body, *, detailed=False):
         and not (detailed and label in ("读取图片", "修改代码", "检索资料"))
     ):
         return label
-    inputs = body.get("input")
-    if isinstance(inputs, str):
-        try:
-            inputs = json.loads(inputs)
-        except ValueError:
-            inputs = {"command": inputs}
+    if not detailed:
+        inputs = _parse_tool_inputs(body)
     if not isinstance(inputs, dict):
         return label
     if label == "运行命令":
@@ -1019,12 +1014,18 @@ def _latest_action(items, turn_id, *, detailed=False):
             seen.add(identity)
         state = body.get("state")
         if state in _RUNNING:
-            return "▶ 正在" + _action_label(body, detailed=detailed), identity
+            label = _action_label(body, detailed=detailed)
+            sep = " " if label[:1].isascii() and label[:1].isalnum() else ""
+            return "▶ 正在" + sep + label, identity
         if not latest[0]:
             if state in _COMPLETE:
-                latest = "最近动作：已" + _action_label(body, detailed=detailed), identity
+                label = _action_label(body, detailed=detailed)
+                sep = " " if label[:1].isascii() and label[:1].isalnum() else ""
+                latest = "最近动作：已" + sep + label, identity
             elif state in _FAILED:
-                latest = "✗ 未完成" + _action_label(body, detailed=detailed), identity
+                label = _action_label(body, detailed=detailed)
+                sep = " " if label[:1].isascii() and label[:1].isalnum() else ""
+                latest = "✗ 未完成" + sep + label, identity
     return latest
 
 
@@ -1172,23 +1173,7 @@ def _recent_actions(items, turn_id, *, limit=5, detailed=False):
 
 
 def _format_actions_text(actions):
-    if not actions:
-        return ""
-    lines = ["**最近动作**"]
-    for entry in actions:
-        label = entry.get("label") or "调用工具"
-        state = entry.get("state")
-        dur = entry.get("duration") or ""
-        if state == "running":
-            suffix = f"（{dur}）" if dur else ""
-            lines.append(f"- 🔄 {label}{suffix}")
-        elif state == "failed":
-            suffix = f"（失败 · {dur}）" if dur else "（失败）"
-            lines.append(f"- ⚠️ {label}{suffix}")
-        else:
-            suffix = f"（{dur}）" if dur else ""
-            lines.append(f"- ✅ {label}{suffix}")
-    return "\n".join(lines)
+    return session_background.format_actions_text(actions)
 
 
 def _redact_display(text):
@@ -1223,33 +1208,7 @@ def _format_display(text, limit):
 
 
 def _select_plan_lines(lines, max_lines=12):
-    if len(lines) <= max_lines:
-        return lines
-    active_idx = next((i for i, line in enumerate(lines) if line.startswith("- 🔄 ")), None)
-    if active_idx is None:
-        active_idx = next((i for i, line in enumerate(lines) if line.startswith(("- ⬜ ", "- ⚠️ "))), len(lines) - 1)
-    head = 2
-    tail = 1
-    if active_idx <= max_lines - tail - 2:
-        prefix = lines[: max_lines - tail - 1]
-        omitted = len(lines) - tail - len(prefix)
-        return [*prefix, f"- …（已略过 {omitted} 步）", *lines[-tail:]]
-    suffix_start = len(lines) - (max_lines - head - 1)
-    if active_idx >= suffix_start:
-        omitted = suffix_start - head
-        return [*lines[:head], f"- …（已略过 {omitted} 步）", *lines[suffix_start:]]
-    mid_budget = max(1, max_lines - head - tail - 2)
-    win_start = max(head, active_idx - mid_budget // 2)
-    win_end = min(len(lines) - tail, win_start + mid_budget)
-    win_start = max(head, win_end - mid_budget)
-    result = list(lines[:head])
-    if win_start > head:
-        result.append(f"- …（已略过 {win_start - head} 步）")
-    result.extend(lines[win_start:win_end])
-    if win_end < len(lines) - tail:
-        result.append(f"- …（已略过 {len(lines) - tail - win_end} 步）")
-    result.extend(lines[-tail:])
-    return result
+    return session_background.select_plan_lines(lines, max_lines=max_lines)
 
 
 def _latest_plan(items, turn_id, *, detailed=False):
@@ -1567,15 +1526,6 @@ def _current_options(session, deadline):
         return {}
 
 
-_COMMAND_KEYS = ("command", "cmd", "CommandLine", "command_line")
-_SHELL_TOKEN = re.compile(
-    r"""[ \t\r]+|\#[^\n]*"""
-    r"""|(?P<heredoc><<(?!<)(?P<heredoc_strip>-?)[ \t]*(?P<heredoc_delim>'[^'\n]+'|\"[^\"\n]+\"|\\?[A-Za-z0-9_.-]+))"""
-    r"""|(?P<separator>[;&|\n]+)"""
-    r"""|(?P<word>(?:'[^']*'|"(?:(?:\\[\s\S])|[^"\\])*"|\\[\s\S]|[^'"\\;&|\s<])+)"""
-    r"""|<"""
-)
-_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SPAWN_FLAGS = ("task-title", "display-name", "name", "spec", "model", "effort", "agent", "retry-of")
 _SPAWN_RECEIPT_ID = re.compile(
     r'(?i)\bdispatchId\s*["\']?\s*[:=]\s*["\']?(ctx_[A-Za-z0-9_-]+)'
@@ -1595,88 +1545,20 @@ _NON_SPAWN_RECEIPT_KEYS = frozenset(
 )
 _ABSOLUTE_TITLE_PATH = re.compile(
     r"(?<![A-Za-z0-9\u4e00-\u9fff])/[^\s，。；、！？：\]\)'\"”’]+"
-    r"|(?<![A-Za-z0-9_./-])/(?:(?:etc|var|usr|home|bin|sbin|root|mnt|proc|sys|dev|Library|System|Applications)(?:/[^\s]*|\b)|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9_-]+\.[a-z]{2,}\d*|(?:[^\s/，。；、！？：\]\)'\"”’]+/)+[^\s/，。；、！？：\]\)'\"”’]+)"
+    r"|(?<![A-Za-z0-9_./-])(?:--?[A-Za-z][A-Za-z0-9_-]{0,15})?/"
+    r"(?:(?:Users|Volumes|private|tmp|opt|etc|var|usr|home|bin|sbin|root|mnt|proc|sys|dev|Library|System|Applications)(?:/[^\s]*|\b)"
+    r"|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9_-]+\.[a-z]{2,}\d*"
+    r"|(?:[^\s/，。；、！？：\]\)'\"”’]+/)+[^\s/，。；、！？：\]\)'\"”’]+)"
 )
 _TITLE_URI = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s<>\"'`]+")
 
 
 def _command_parts(value):
-    if isinstance(value, dict):
-        value = next((value[key] for key in _COMMAND_KEYS if value.get(key)), None)
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except ValueError:
-            decoded = None
-        if isinstance(decoded, (dict, list)):
-            yield from _command_parts(decoded)
-            return
-        if isinstance(decoded, str):
-            value = decoded
-        parts, pos, pending_heredocs = [], 0, []
-        while pos < len(value):
-            match = _SHELL_TOKEN.match(value, pos)
-            if not match:
-                return
-            pos = match.end()
-            if match["heredoc"]:
-                strip_tabs = bool(match["heredoc_strip"])
-                raw_delim = match["heredoc_delim"]
-                try:
-                    delim = shlex.split(raw_delim)[0]
-                except ValueError:
-                    delim = raw_delim.strip("'\"\\")
-                pending_heredocs.append((strip_tabs, delim))
-            elif match["separator"]:
-                if parts:
-                    yield parts
-                    parts = []
-                if "\n" in match["separator"] and pending_heredocs:
-                    for strip_tabs, delim in pending_heredocs:
-                        while pos < len(value):
-                            nl = value.find("\n", pos)
-                            end = len(value) if nl == -1 else nl + 1
-                            line = value[pos : nl if nl != -1 else len(value)].rstrip("\r")
-                            pos = end
-                            if strip_tabs:
-                                line = line.lstrip("\t")
-                            if line == delim:
-                                break
-                    pending_heredocs.clear()
-            elif match["word"]:
-                try:
-                    parts.extend(shlex.split(match["word"]))
-                except ValueError:
-                    return
-        if parts:
-            yield parts
-        return
-    if not isinstance(value, (list, tuple)) or not all(isinstance(part, str) for part in value):
-        return
-    start = 0
-    for index, token in enumerate(value):
-        if token and all(char in ";&|\n" for char in token):
-            if index > start:
-                yield value[start:index]
-            start = index + 1
-    if start < len(value):
-        yield value[start:]
+    return session_background.command_parts(value)
 
 
 def _ordered_commands(value):
-    for parts in _command_parts(value):
-        if PurePath(parts[0]).name == "env":
-            parts = parts[1:]
-        start = next((i for i, part in enumerate(parts) if not _SHELL_ASSIGNMENT.match(part)), len(parts))
-        parts = parts[start:]
-        if not parts:
-            continue
-        program = PurePath(parts[0]).name
-        if program in ("sh", "bash", "zsh") and len(parts) >= 3 and parts[1] in ("-c", "-lc"):
-            # The final argument is shell source, while the outer argv was already tokenized.
-            yield from _ordered_commands(parts[2])
-            continue
-        yield parts
+    return session_background.ordered_commands(value)
 
 
 _ORCA_PROGRAMS = frozenset({"orca", "${ORCA_CLI_COMMAND:-orca}", "$ORCA_CLI_COMMAND"})
@@ -1937,6 +1819,17 @@ def _history_has_work(history):
         or history.get("queuedMessages")
         or history.get("actionablePromptIds")
         or turn.get("state") == "running"
+        or session_background.has_active_background_tasks(history)
+    )
+
+
+def active_background_tasks(session, *, ticket="", detailed=False, timeout=1.5):
+    """Return active working backgroundTasks entries for a session (fail-open)."""
+    if not isinstance(session, str) or not session:
+        return []
+    history = _read_history(session, time.monotonic() + timeout, 60, ticket=ticket or None)
+    return session_background.extract_active_background_tasks(
+        history, detailed=detailed, telemetry_mod=sys.modules[__name__]
     )
 
 
@@ -2158,6 +2051,11 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
         "upstream_network_error": False,
         "silent_stall": False,
         "recovery_reason": "",
+        "background_tasks": [],
+        "queued": False,
+        "queue_position": None,
+        "queue_total": 0,
+        "queue_summary": "",
     }
     if not worker:
         if not session:
@@ -2207,9 +2105,32 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 result["milestone"] = active.get("milestone") or owner_milestone
             return result
         if not latest_in_ticket:
-            if include_plan and subworkers:
+            queued = session_background.inspect_queued_ticket(
+                history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
+            )
+            if queued:
+                result.update(
+                    queued=True,
+                    queue_position=queued["queue_position"],
+                    queue_total=queued["queue_total"],
+                    queue_summary=queued["queue_summary"],
+                    action=queued["action"],
+                    background_tasks=queued["background_tasks"],
+                    session_idle_seconds=None,
+                )
+                if include_plan:
+                    sub_plan = _format_subworker_plan(subworkers, detailed=detailed) if subworkers else ""
+                    result["plan"] = f"{queued['plan']}\n\n{sub_plan}" if sub_plan else queued["plan"]
+            elif include_plan and subworkers:
                 result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
             return result
+        bg_tasks = session_background.extract_active_background_tasks(
+            history, detailed=detailed, telemetry_mod=sys.modules[__name__]
+        )
+        if bg_tasks:
+            result["background_tasks"] = bg_tasks
+            result["worker_active"] = True
+            result["session_idle_seconds"] = None
         _record_network_status(result, history, session)
         if history.get("working") is True:
             result["model"] = _model_label(current, turn, worker=False) or result["model"]
@@ -2226,6 +2147,11 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 result["actions_text"] = _format_actions_text(result["actions"])
             if include_plan:
                 result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
+        if bg_tasks:
+            if max_steps > 0 and not result["action"]:
+                result["action"] = "▶ 正在运行后台任务"
+            if include_plan:
+                result["plan"] = session_background.format_background_tasks_plan(bg_tasks, extra_plan=result["plan"])
         if include_plan and subworkers:
             result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
@@ -2258,15 +2184,27 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     )
     result["session_idle_seconds"] = _session_idle_seconds(history)
     worker_plan = None
-    if worker_working:
-        if max_steps > 0:
+    child_bg = session_background.extract_active_background_tasks(
+        history, detailed=detailed, telemetry_mod=sys.modules[__name__]
+    )
+    if child_bg:
+        result["background_tasks"] = child_bg
+        result["worker_active"] = True
+        result["session_idle_seconds"] = None
+    if worker_working or child_bg:
+        if max_steps > 0 and worker_working:
             result["action"], result["call_id"] = _latest_action(items, turn_id, detailed=detailed)
             result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
             result["actions_text"] = _format_actions_text(result["actions"])
+        if max_steps > 0 and child_bg and not result["action"]:
+            result["action"] = "▶ 正在运行后台任务"
         if include_plan:
-            worker_plan = _latest_plan(items, turn_id, detailed=detailed)
+            worker_plan = _latest_plan(items, turn_id, detailed=detailed) if worker_working else ""
+            if child_bg:
+                worker_plan = session_background.format_background_tasks_plan(child_bg, extra_plan=worker_plan or "")
             result["plan"] = worker_plan or ""
-            result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
+            if worker_working:
+                result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
 
     subworkers = []
     if not worker_terminal:
@@ -2302,7 +2240,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             result["plan"] = _format_subworker_plan(subworkers, extra_plan=extra_plan, detailed=detailed)
             result["milestone"] = active_child.get("milestone") or result["milestone"]
         return result
-    if worker_working and (subworkers or not include_plan or worker_plan is not None):
+    if (worker_working or child_bg) and (subworkers or not include_plan or worker_plan is not None):
         if include_plan and subworkers:
             result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
