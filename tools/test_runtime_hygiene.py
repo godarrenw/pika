@@ -407,6 +407,37 @@ class RuntimeHygieneTests(unittest.TestCase):
         finally:
             os.close(cur)
 
+        def cleanup_deep_chain():
+            fds = []
+            try:
+                fd = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                return
+            fds.append(fd)
+            try:
+                for _ in range(depth):
+                    try:
+                        nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1])
+                    except FileNotFoundError:
+                        break
+                    fds.append(nxt)
+                if len(fds) > 1:
+                    try:
+                        os.unlink("leaf.json", dir_fd=fds[-1])
+                    except FileNotFoundError:
+                        pass
+                while len(fds) > 1:
+                    os.close(fds.pop())
+                    os.rmdir("d", dir_fd=fds[-1])
+            finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        self.addCleanup(cleanup_deep_chain)
+
         report = self.cycle()
         self.assertEqual(report["errors"], {})
         leaf_rel = "/".join(["d"] * depth) + "/leaf.json"

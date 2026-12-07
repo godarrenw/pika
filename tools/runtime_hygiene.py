@@ -282,53 +282,77 @@ def _tighten_private_permissions(private, dry_run, errors=None):
         if errors is not None:
             errors[f"permissions:{rel}"] = type(exc).__name__
 
-    pending = [(root_fd, "")]
+    def _scan_dir(dir_fd, prefix):
+        with os.scandir(dir_fd) as it:
+            entries = sorted(it, key=lambda entry: entry.name)
+        child_names = []
+        for entry in entries:
+            rel = entry.name if not prefix else f"{prefix}/{entry.name}"
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    child_names.append(entry.name)
+                elif entry.is_file(follow_symlinks=False):
+                    if state_files.tighten_mode(entry.name, 0o600, is_dir=False, dry_run=dry_run, dir_fd=dir_fd):
+                        tightened.append(rel)
+            except OSError as exc:
+                _record_error(rel, exc)
+        return child_names
+
+    stack = []
     try:
         try:
             if state_files.tighten_fd(root_fd, 0o700, is_dir=True, dry_run=dry_run):
                 tightened.append(".")
         except OSError as exc:
             _record_error(".", exc)
-        while pending:
-            dir_fd, prefix = pending.pop()
+        try:
+            root_children = _scan_dir(root_fd, "")
+        except OSError as exc:
+            _record_error(".", exc)
+            root_children = []
+        stack.append([root_fd, "", root_children, 0])
+        root_fd = None
+
+        while stack:
+            frame = stack[-1]
+            dir_fd, prefix, child_names, idx = frame
+            if idx >= len(child_names):
+                stack.pop()
+                os.close(dir_fd)
+                continue
+            name = child_names[idx]
+            frame[3] = idx + 1
+            rel = name if not prefix else f"{prefix}/{name}"
+            try:
+                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    _record_error(rel, exc)
+                continue
             try:
                 try:
-                    with os.scandir(dir_fd) as it:
-                        entries = sorted(it, key=lambda entry: entry.name)
+                    if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
+                        tightened.append(rel)
                 except OSError as exc:
-                    _record_error(prefix or ".", exc)
+                    _record_error(rel, exc)
+                try:
+                    sub_children = _scan_dir(child_fd, rel)
+                except OSError as exc:
+                    _record_error(rel, exc)
+                    os.close(child_fd)
                     continue
-                children = []
-                for entry in entries:
-                    rel = entry.name if not prefix else f"{prefix}/{entry.name}"
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            try:
-                                child_fd = os.open(entry.name, dir_flags, dir_fd=dir_fd)
-                            except OSError as exc:
-                                if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                                    continue
-                                _record_error(rel, exc)
-                                continue
-                            try:
-                                if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
-                                    tightened.append(rel)
-                            except OSError as exc:
-                                _record_error(rel, exc)
-                            children.append((child_fd, rel))
-                        elif entry.is_file(follow_symlinks=False):
-                            if state_files.tighten_mode(
-                                entry.name, 0o600, is_dir=False, dry_run=dry_run, dir_fd=dir_fd
-                            ):
-                                tightened.append(rel)
-                    except OSError as exc:
-                        _record_error(rel, exc)
-                pending.extend(reversed(children))
-            finally:
-                os.close(dir_fd)
+                stack.append([child_fd, rel, sub_children, 0])
+            except BaseException:
+                os.close(child_fd)
+                raise
     finally:
-        while pending:
-            fd, _ = pending.pop()
+        if root_fd is not None:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+        while stack:
+            fd, _, _, _ = stack.pop()
             try:
                 os.close(fd)
             except OSError:
