@@ -23,6 +23,7 @@ import deepseek_client
 import orca_runtime
 import hotpool
 from bridge_settings import HOME, WINDOW_AUTOMATION, ORCA_BOT_ID as PIKA_ID
+from tools import state_files
 
 ORCA = "/Applications/Orca.app/Contents/Resources/bin/orca"
 BEIJING = timezone(timedelta(hours=8))
@@ -548,10 +549,9 @@ def _launch_lock(db, marker):
         with _memory_launch_lock:
             yield
         return
-    directory = Path(path).parent / ".window-locks"
-    directory.mkdir(mode=0o700, exist_ok=True)
+    (d := Path(path).parent / ".window-locks").mkdir(mode=0o700, exist_ok=True)
     key = hashlib.sha256(os.fsencode(path) + b"\0" + marker.encode()).hexdigest()
-    with (directory / key).open("a") as lock:
+    with state_files.open_private_append(d / key) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

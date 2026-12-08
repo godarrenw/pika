@@ -338,7 +338,7 @@ def _bridge_progress_sample(private, health, uptime, now, ws_state):
             )
             if sample != previous:
                 try:
-                    atomic_write_json(path, sample)
+                    atomic_write_json(path, sample, mode=0o600)
                 except (OSError, ValueError):
                     pass
             return advances, reconnect_since

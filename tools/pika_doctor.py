@@ -126,9 +126,9 @@ def check_disk(deployment):
     return rows
 
 
-def private_files(directory):
-    """Return regular files and mode violations without following symlinks."""
-    files, errors = [], []
+def _scan_private(directory):
+    """Return regular files, mode violations, and blocked paths without following symlinks."""
+    files, errors, blocked = [], [], set()
     pending = [directory]
     while pending:
         path = pending.pop()
@@ -142,10 +142,31 @@ def private_files(directory):
             files.append(path)
         else:
             errors.append(f"{path}: unexpected file type")
+            blocked.add(path)
             continue
         if mode != expected:
             errors.append(f"{path}: {mode:04o}, expected {expected:04o}")
+            blocked.add(path)
+    return files, errors, blocked
+
+
+def private_files(directory):
+    """Return regular files and mode violations without following symlinks."""
+    files, errors, _ = _scan_private(directory)
     return files, errors
+
+
+def _database_blocked(path, private_root, blocked):
+    candidates = [path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-journal", "-shm"))]
+    if any(candidate in blocked for candidate in candidates):
+        return True
+    current = path.parent
+    while True:
+        if current in blocked:
+            return True
+        if current == private_root or current == current.parent:
+            return False
+        current = current.parent
 
 
 def headers(paths):
@@ -202,7 +223,7 @@ def check_private(deployment, *, require_private=False):
                 f"{deployment.private} has not been created",
             )
             return
-        files, errors = private_files(deployment.private)
+        files, errors, blocked = _scan_private(deployment.private)
     except OSError as exc:
         yield check("private_permissions", "fail", str(exc))
         return
@@ -211,14 +232,18 @@ def check_private(deployment, *, require_private=False):
         "fail" if errors else "ok",
         "\n".join(errors) if errors else "Directories 0700, files 0600",
     )
-    if errors:
-        yield check("sqlite_quick_check", "skip", "Fix private directory permissions first")
-        return
     databases = [path for path in files if path.suffix in (".sqlite", ".sqlite3", ".db")]
     if not databases:
-        yield check("sqlite_quick_check", "skip", "No SQLite databases yet")
+        if errors:
+            yield check("sqlite_quick_check", "skip", "Fix private directory permissions first")
+        else:
+            yield check("sqlite_quick_check", "skip", "No SQLite databases yet")
+        return
     for path in databases:
         name = str(path.relative_to(deployment.private))
+        if _database_blocked(path, deployment.private, blocked):
+            yield check("sqlite_quick_check", "skip", f"{name}: Fix private directory permissions first")
+            continue
         try:
             result = quick_check(path)
             ok = result == [("ok",)]

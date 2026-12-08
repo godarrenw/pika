@@ -288,6 +288,201 @@ class RuntimeHygieneTests(unittest.TestCase):
         self.assertTrue(expired.exists())
         self.assertTrue(link.is_symlink())
 
+    def test_hygiene_tightens_private_modes_without_following_symlinks(self):
+        import stat
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o755)
+        cache_dir = self.private / "cache"
+        cache_dir.mkdir(mode=0o755)
+        cache_dir.chmod(0o755)
+        meta = cache_dir / "remote_meta.meta.json"
+        meta.write_text("{}")
+        meta.chmod(0o644)
+        update_state = self.private / "update-state.json"
+        update_state.write_text("{}")
+        update_state.chmod(0o644)
+
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: outside.rmdir() if outside.exists() else None)
+        target = outside / "outside.txt"
+        target.write_text("keep")
+        target.chmod(0o644)
+        self.addCleanup(lambda: target.unlink(missing_ok=True))
+        (self.private / "external-link").symlink_to(target)
+
+        dry = self.cycle(dry_run=True)
+        self.assertEqual(
+            dry["tightened_permissions"], [".", "cache", "cache/remote_meta.meta.json", "update-state.json"]
+        )
+        self.assertEqual(stat.S_IMODE(meta.stat().st_mode), 0o644)
+
+        report = self.cycle()
+        self.assertEqual(
+            report["tightened_permissions"], [".", "cache", "cache/remote_meta.meta.json", "update-state.json"]
+        )
+        self.assertEqual(stat.S_IMODE(self.private.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(meta.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(update_state.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+
+    def test_hygiene_isolates_permission_errors_per_path(self):
+        import stat
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o700)
+        a_json = self.private / "a.json"
+        b_json = self.private / "b.json"
+        z_json = self.private / "z.json"
+        for path, mode in ((a_json, 0o644), (b_json, 0o000), (z_json, 0o644)):
+            path.write_text("{}")
+            path.chmod(mode)
+        self.addCleanup(lambda: b_json.chmod(0o600) if b_json.exists() else None)
+
+        report = self.cycle()
+        self.assertEqual(stat.S_IMODE(a_json.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(z_json.stat().st_mode), 0o600)
+        self.assertIn("a.json", report["tightened_permissions"])
+        self.assertIn("z.json", report["tightened_permissions"])
+        self.assertEqual(report["errors"].get("permissions:b.json"), "PermissionError")
+
+    def test_hygiene_permission_walk_pins_dir_fd_against_symlink_swap(self):
+        import stat
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o700)
+        outside = Path(tempfile.mkdtemp())
+        outside_file = outside / "secret.txt"
+        outside_file.write_text("keep")
+        outside_file.chmod(0o644)
+        self.addCleanup(lambda: outside.rmdir() if outside.exists() else None)
+        self.addCleanup(lambda: outside_file.unlink(missing_ok=True))
+
+        sub = self.private / "sub"
+        sub.mkdir(mode=0o755)
+        sub.chmod(0o755)
+        sub_file = sub / "inner.json"
+        sub_file.write_text("{}")
+        sub_file.chmod(0o644)
+
+        orig_tighten_fd = hygiene.state_files.tighten_fd
+
+        def swap_after_open(fd, expected_mode, *, is_dir=False, dry_run=False):
+            changed = orig_tighten_fd(fd, expected_mode, is_dir=is_dir, dry_run=dry_run)
+            if is_dir and os.fstat(fd).st_ino == sub_ino:
+                sub.rename(self.private / "sub.moved")
+                sub.symlink_to(outside, target_is_directory=True)
+            return changed
+
+        sub_ino = sub.stat().st_ino
+        with patch.object(hygiene.state_files, "tighten_fd", side_effect=swap_after_open):
+            report = self.cycle()
+
+        self.assertIn("sub", report["tightened_permissions"])
+        self.assertIn("sub/inner.json", report["tightened_permissions"])
+        self.assertEqual(stat.S_IMODE((self.private / "sub.moved" / "inner.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
+
+    def test_hygiene_tightens_deep_directory_chain_without_recursion_error(self):
+        import resource
+        import stat
+        import sys
+
+        self.bridge.chmod(0o600)
+        self.private.chmod(0o700)
+        depth = sys.getrecursionlimit() + 50
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        cur = os.open(self.private, dir_flags)
+        try:
+            for _ in range(depth):
+                os.mkdir("d", mode=0o755, dir_fd=cur)
+                nxt = os.open("d", dir_flags, dir_fd=cur)
+                os.fchmod(nxt, 0o755)
+                os.close(cur)
+                cur = nxt
+            leaf_fd = os.open("leaf.json", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o644, dir_fd=cur)
+            try:
+                os.fchmod(leaf_fd, 0o644)
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(cur)
+
+        def cleanup_deep_chain():
+            try:
+                cur_fd = os.open(self.private, dir_flags)
+            except FileNotFoundError:
+                return
+            actual_depth = 0
+            try:
+                for _ in range(depth):
+                    try:
+                        nxt_fd = os.open("d", dir_flags, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        break
+                    os.close(cur_fd)
+                    cur_fd = nxt_fd
+                    actual_depth += 1
+                if actual_depth > 0:
+                    try:
+                        os.unlink("leaf.json", dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                os.close(cur_fd)
+
+            for level in range(actual_depth - 1, -1, -1):
+                try:
+                    parent_fd = os.open(self.private, dir_flags)
+                except FileNotFoundError:
+                    return
+                try:
+                    for _ in range(level):
+                        nxt_fd = os.open("d", dir_flags, dir_fd=parent_fd)
+                        os.close(parent_fd)
+                        parent_fd = nxt_fd
+                    os.rmdir("d", dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(parent_fd)
+
+        self.addCleanup(cleanup_deep_chain)
+
+        old_soft, old_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_soft = min(old_soft, 256)
+        lowered = False
+        if target_soft < old_soft:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, old_hard))
+                lowered = True
+            except (OSError, ValueError):
+                lowered = False
+        try:
+            report = self.cycle()
+        finally:
+            if lowered:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (old_soft, old_hard))
+
+        self.assertEqual(report["errors"], {})
+        leaf_rel = "/".join(["d"] * depth) + "/leaf.json"
+        self.assertIn(leaf_rel, report["tightened_permissions"])
+        cur = os.open(self.private, dir_flags)
+        try:
+            for _ in range(depth):
+                nxt = os.open("d", dir_flags, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            self.assertEqual(stat.S_IMODE(os.fstat(cur).st_mode), 0o700)
+            leaf_fd = os.open("leaf.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur)
+            try:
+                self.assertEqual(stat.S_IMODE(os.fstat(leaf_fd).st_mode), 0o600)
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(cur)
+
 
 if __name__ == "__main__":
     unittest.main()

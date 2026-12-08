@@ -7,11 +7,17 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 import urllib.request
 
 from bridge_settings import PRIVATE
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from tools import state_files
 
 MAGPIE_URL = "http://127.0.0.1:3425/v1/chat/completions"
 MAGPIE_MODEL = "deepseek/deepseek-flash"
@@ -133,14 +139,14 @@ def record_direct_usage(
     }
     target = usage_log_path or _default_usage_log_path()
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("a", encoding="utf-8") as fh:
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with state_files.open_private_append(target, encoding="utf-8") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
             # Closing releases the inode lock, including on a failed flush.
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 

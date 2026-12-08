@@ -1,6 +1,7 @@
 """Bounded local maintenance for Pika's live databases, logs and media."""
 
 from contextlib import closing, ExitStack
+import errno
 import fcntl
 import gc
 import json
@@ -15,12 +16,13 @@ import uuid
 
 if __package__:
     from . import private_config
-    from . import orca_reaper, pika_observability as observability
+    from . import orca_reaper, pika_observability as observability, state_files
     from .sqlite_utils import connect
 else:
     import private_config
     import orca_reaper
     import pika_observability as observability
+    import state_files
     from sqlite_utils import connect
 
 
@@ -265,6 +267,144 @@ def _maintain_logs(private, limit, dry_run, report):
     )
 
 
+def _tighten_private_permissions(private, dry_run, errors=None):
+    """Tighten private directories to 0700 and regular files to 0600 without following symlinks."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_fd = os.open(private, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+            return []
+        raise
+    tightened = []
+
+    def _record_error(rel, exc):
+        if errors is not None:
+            errors[f"permissions:{rel}"] = type(exc).__name__
+
+    def _scan_dir(dir_fd, prefix):
+        with os.scandir(dir_fd) as it:
+            entries = sorted(it, key=lambda entry: entry.name)
+        child_names = []
+        for entry in entries:
+            rel = entry.name if not prefix else f"{prefix}/{entry.name}"
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    child_names.append(entry.name)
+                elif entry.is_file(follow_symlinks=False):
+                    if state_files.tighten_mode(entry.name, 0o600, is_dir=False, dry_run=dry_run, dir_fd=dir_fd):
+                        tightened.append(rel)
+            except OSError as exc:
+                _record_error(rel, exc)
+        return child_names
+
+    max_open_stack_fds = 16
+    stack = []
+
+    def _open_frame_fd(frame_idx):
+        anchor = frame_idx
+        while anchor >= 0 and stack[anchor][0] is None:
+            anchor -= 1
+        if anchor < 0:
+            raise OSError(errno.EBADF, "missing anchor directory descriptor")
+        if anchor == frame_idx:
+            return stack[anchor][0], False
+        cur = stack[anchor][0]
+        opened = False
+        try:
+            for pos in range(anchor + 1, frame_idx + 1):
+                nxt = os.open(stack[pos][4], dir_flags, dir_fd=cur)
+                if opened:
+                    os.close(cur)
+                cur = nxt
+                opened = True
+            return cur, True
+        except BaseException:
+            if opened:
+                os.close(cur)
+            raise
+
+    try:
+        try:
+            if state_files.tighten_fd(root_fd, 0o700, is_dir=True, dry_run=dry_run):
+                tightened.append(".")
+        except OSError as exc:
+            _record_error(".", exc)
+        try:
+            root_children = _scan_dir(root_fd, "")
+        except OSError as exc:
+            _record_error(".", exc)
+            root_children = []
+        stack.append([root_fd, "", root_children, 0, ""])
+        root_fd = None
+
+        while stack:
+            frame = stack[-1]
+            dir_fd, prefix, child_names, idx, _ = frame
+            if idx >= len(child_names):
+                stack.pop()
+                if dir_fd is not None:
+                    os.close(dir_fd)
+                continue
+            name = child_names[idx]
+            frame[3] = idx + 1
+            rel = name if not prefix else f"{prefix}/{name}"
+            parent_idx = len(stack) - 1
+            try:
+                parent_fd, close_parent_fd = _open_frame_fd(parent_idx)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    _record_error(prefix or ".", exc)
+                stack.pop()
+                if frame[0] is not None:
+                    os.close(frame[0])
+                continue
+            try:
+                try:
+                    child_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                        _record_error(rel, exc)
+                    continue
+            finally:
+                if close_parent_fd:
+                    os.close(parent_fd)
+            try:
+                try:
+                    if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
+                        tightened.append(rel)
+                except OSError as exc:
+                    _record_error(rel, exc)
+                try:
+                    sub_children = _scan_dir(child_fd, rel)
+                except OSError as exc:
+                    _record_error(rel, exc)
+                    os.close(child_fd)
+                    continue
+                if len(stack) >= max_open_stack_fds and frame[0] is not None:
+                    # Keep open ancestor descriptors bounded to a constant; stack[0] stays open as root anchor.
+                    os.close(frame[0])
+                    frame[0] = None
+                stack.append([child_fd, rel, sub_children, 0, name])
+            except BaseException:
+                os.close(child_fd)
+                raise
+    finally:
+        if root_fd is not None:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+        while stack:
+            fd, _, _, _, _ = stack.pop()
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return sorted(tightened)
+
+
 def run_hygiene_cycle(
     *,
     private_dir=PRIVATE,
@@ -282,12 +422,18 @@ def run_hygiene_cycle(
         "checkpoints": {},
         "rotated_logs": {},
         "pruned_logs": {},
+        "tightened_permissions": [],
         "media_files": 0,
         "media_bytes": 0,
         "gc_collected": 0,
         "errors": {},
         "dry_run": bool(dry_run),
     }
+    try:
+        if private.is_dir():
+            report["tightened_permissions"] = _tighten_private_permissions(private, dry_run, report["errors"])
+    except OSError as exc:
+        report["errors"]["permissions"] = type(exc).__name__
     try:
         if dry_run:
             _maintain_logs(private, max_log_bytes, True, report)

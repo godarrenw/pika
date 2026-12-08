@@ -36,7 +36,7 @@ def write_bridge_health(bridge, *, ready=None, warning=None, **fields):
         last_path, last_write, last_stable = getattr(bridge, "_health_persisted", (None, 0, None))
         if last_path == path and stable == last_stable and now - last_write < _HEALTH_INTERVAL:
             return
-        state_files.atomic_write_json(path, health)
+        state_files.atomic_write_json(path, health, mode=0o600)
         bridge._health_persisted = (path, now, stable)
 
 
