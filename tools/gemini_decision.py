@@ -418,7 +418,7 @@ def _is_safe_decision_url(url: str) -> bool:
     except ValueError:
         return False
     scheme, host = parsed.scheme.lower(), (parsed.hostname or "").rstrip(".").lower()
-    if not host:
+    if not host or "%" in host:
         return False
     if scheme == "https":
         return True
@@ -427,7 +427,7 @@ def _is_safe_decision_url(url: str) -> bool:
     if host == "localhost" or host.endswith(".localhost"):
         return True
     try:
-        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
 

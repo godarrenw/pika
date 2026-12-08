@@ -38,7 +38,7 @@ _DIRECT_ACTION_CUES = (
 _DELIVERY_REQUEST_CUES = (
     r"截止|最后期限|deadline|due\s+(?:by|on)|请|麻烦|辛苦了?让|帮我|发我|"
     r"发给我|给我(?:发|看|传|回|开|建|配|弄|整|来个|一个|一份|一下|个)|"
-    r"确认(?:一下|下)|安排|跟进|处理|提交|完成|整理|回复|待办|交办"
+    r"确认(?:一下|下)|(?<!已)(?:安排|跟进|处理|提交|完成(?!了)|整理|回复)|待办|交办"
 )
 _BLOCKING_CUE_RE = re.compile(r"[?？]|" + _ACTION_CUES, re.I)
 _DIRECT_ACTION_CUE_RE = re.compile(_DIRECT_ACTION_CUES, re.I)

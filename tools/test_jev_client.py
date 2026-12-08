@@ -481,7 +481,7 @@ class JevClientTests(unittest.TestCase):
             )
             self.assertTrue(res["actionable"])
 
-        for fulfilled_text in ("https://example.com/release", "已确认，没问题"):
+        for fulfilled_text in ("https://example.com/release", "已确认，没问题", "已完成，结果在附件"):
             fulfilled = self.triage(
                 fulfilled_text,
                 chat_type="p2p",

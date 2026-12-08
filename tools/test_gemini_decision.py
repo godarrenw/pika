@@ -358,7 +358,12 @@ class GeminiDecisionTests(unittest.TestCase):
         questions = {"needs_owner_action": {"type": "noul", "instructions": "act?"}}
 
         # Reject non-HTTPS non-loopback and non-HTTP schemes without calling build_opener
-        for bad_url in ("http://example.com/v1beta/decisions", "ftp://example.com/decisions", "file:///etc/passwd"):
+        for bad_url in (
+            "http://example.com/v1beta/decisions",
+            "http://127.0.0.1%2eexample.com/decisions",
+            "ftp://example.com/decisions",
+            "file:///etc/passwd",
+        ):
             with patch.object(gemini_decision.urllib.request, "build_opener") as build_opener:
                 self.assertIsNone(
                     gemini_decision.decide_gemini({"text": "hi"}, questions, url=bad_url, api_key="secret")
