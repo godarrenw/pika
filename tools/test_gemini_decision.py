@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import os
@@ -26,6 +27,15 @@ class GeminiDecisionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        env_patcher = patch.dict(
+            os.environ,
+            {
+                "PIKA_GEMINI_DECISION_URL": "",
+                "PIKA_GEMINI_DECISION_MODEL": "",
+            },
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
     def _providers_file(self, payload: dict) -> Path:
         path = self.root / "providers.json"
@@ -242,23 +252,44 @@ class GeminiDecisionTests(unittest.TestCase):
             },
         }
 
-        # 1. auto mode uses Gemini when key present
+        # 1. auto mode uses Gemini when key present and forwards media_parts + model at the network boundary
+        img_part = {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"png").decode("ascii")}
+        sent_auto: list[tuple[str, dict]] = []
+
+        def fake_auto_open(req, *, timeout):
+            sent_auto.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            if req.full_url == gemini_decision.GEMINI_DECISION_URL:
+                return io.BytesIO(json.dumps(gemini_resp).encode("utf-8"))
+            raise AssertionError(f"unexpected url: {req.full_url}")
+
         with (
             patch.dict(os.environ, {"PIKA_DECISION_BACKEND": "auto", "GEMINI_API_KEY": "fake-key"}),
-            patch.object(gemini_decision, "decide_gemini", return_value=gemini_resp) as g_mock,
-            patch.object(jev_client, "_decide_jev", return_value=jev_resp) as j_mock,
+            patch.object(urllib.request, "build_opener") as build_opener,
         ):
-            out = jev_client.decide({"text": "ok"}, questions, timeout=2.0)
+            build_opener.return_value.open.side_effect = fake_auto_open
+            out = jev_client.decide(
+                {"text": "ok"},
+                questions,
+                timeout=2.0,
+                model="gemini-decision-custom",
+                media_parts=[img_part],
+            )
             self.assertEqual(out["backend"], "gemini")
-            g_mock.assert_called_once()
-            j_mock.assert_not_called()
+            self.assertEqual(len(sent_auto), 1)
+            sent_url, sent_payload = sent_auto[0]
+            self.assertEqual(sent_url, gemini_decision.GEMINI_DECISION_URL)
+            self.assertEqual(sent_payload["model"], "gemini-decision-custom")
+            self.assertIsInstance(sent_payload["input"], list)
+            self.assertEqual(sent_payload["input"][1]["type"], "image")
 
         # 2. auto mode falls back cleanly to Jev on Gemini failure without leaking or breaking _diagnostic
         stderr_buf = io.StringIO()
         seen_urls: list[str] = []
+        seen_bodies: list[dict] = []
 
         def fake_open(req, *, timeout):
             seen_urls.append(req.full_url)
+            seen_bodies.append(json.loads(req.data.decode("utf-8")))
             if req.full_url == gemini_decision.GEMINI_DECISION_URL:
                 raise urllib.error.HTTPError(
                     gemini_decision.GEMINI_DECISION_URL, 503, "unavailable", {}, io.BytesIO(b"err")
@@ -274,9 +305,19 @@ class GeminiDecisionTests(unittest.TestCase):
             patch("sys.stderr", stderr_buf),
         ):
             build_opener.return_value.open.side_effect = fake_open
-            out = jev_client.decide({"text": "ok"}, questions, timeout=2.0)
+            out = jev_client.decide(
+                {"text": "ok"},
+                questions,
+                timeout=2.0,
+                model="gemini-decision-custom",
+                media_parts=[img_part],
+            )
             self.assertEqual(out, jev_resp)
             self.assertEqual(seen_urls, [gemini_decision.GEMINI_DECISION_URL, jev_client.SYSTEMONE_URL])
+            self.assertEqual(seen_bodies[0]["model"], "gemini-decision-custom")
+            self.assertIsInstance(seen_bodies[0]["input"], list)
+            self.assertEqual(seen_bodies[0]["input"][1]["type"], "image")
+            self.assertEqual(seen_bodies[1]["model"], jev_client.JEV_MODEL)
 
         # 3. auto mode goes straight to Jev when no key exists
         missing = self.root / "none.json"
@@ -312,6 +353,93 @@ class GeminiDecisionTests(unittest.TestCase):
             self.assertEqual(jev_client.decide({"text": "ok"}, questions), jev_resp)
             g_mock.assert_not_called()
             j_mock.assert_called_once()
+
+    def test_url_validation_redirect_guard_incomplete_read_and_short_timeout(self):
+        questions = {"needs_owner_action": {"type": "noul", "instructions": "act?"}}
+
+        # Reject non-HTTPS non-loopback and non-HTTP schemes without calling build_opener
+        for bad_url in ("http://example.com/v1beta/decisions", "ftp://example.com/decisions", "file:///etc/passwd"):
+            with patch.object(gemini_decision.urllib.request, "build_opener") as build_opener:
+                self.assertIsNone(
+                    gemini_decision.decide_gemini({"text": "hi"}, questions, url=bad_url, api_key="secret")
+                )
+                build_opener.assert_not_called()
+
+        # Allow loopback HTTP
+        for good_url in (
+            "http://127.0.0.1:8080/decisions",
+            "http://localhost:8080/decisions",
+            "http://[::1]:8080/decisions",
+        ):
+            with patch.object(gemini_decision.urllib.request, "build_opener") as build_opener:
+                build_opener.return_value.open.return_value = io.BytesIO(
+                    json.dumps({"answers": {"needs_owner_action": {"noul": 0.1}}}).encode("utf-8")
+                )
+                res = gemini_decision.decide_gemini({"text": "hi"}, questions, url=good_url, api_key="secret")
+                self.assertEqual(res["backend"], "gemini")
+
+        # Redirect handler blocks HTTPS -> HTTP downgrade and unsafe targets
+        handler = gemini_decision._SafeRedirectHandler()
+        https_req = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/decisions", method="POST")
+        for redirect_url in ("http://example.com/leak", "http://127.0.0.1:8080/downgrade", "file:///etc/passwd"):
+            fp = io.BytesIO(b"")
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(https_req, fp, 307, "Temporary Redirect", {}, redirect_url)
+            self.assertTrue(fp.closed)
+
+        # IncompleteRead on resp.read() returns None so auto can fall back to Jev
+        class BrokenResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                raise http.client.IncompleteRead(b"partial")
+
+        diags: list[tuple[str, dict]] = []
+        with patch.object(gemini_decision.urllib.request, "build_opener") as build_opener:
+            build_opener.return_value.open.return_value = BrokenResp()
+            self.assertIsNone(
+                gemini_decision.decide_gemini(
+                    {"text": "hi"},
+                    questions,
+                    api_key="secret",
+                    diagnostic_fn=lambda ev, **kw: diags.append((ev, kw)),
+                )
+            )
+        self.assertEqual(diags, [("gemini.error", {"error_type": "IncompleteRead"})])
+
+        # Sub-1s timeout in auto mode reserves fallback budget for Jev
+        clock = [100.0]
+        timeouts: list[tuple[str, float]] = []
+
+        def fake_gemini(state, q, *, timeout, **kwargs):
+            timeouts.append(("gemini", timeout))
+            clock[0] += timeout
+            return None
+
+        def fake_jev(state, q, *, timeout, **kwargs):
+            timeouts.append(("jev", timeout))
+            return {
+                "answers": {
+                    "needs_owner_action": {"noul": 0.1},
+                    "category": {"choice": "casual_ack", "confidence": 0.9},
+                }
+            }
+
+        with (
+            patch.dict(os.environ, {"PIKA_DECISION_BACKEND": "auto", "GEMINI_API_KEY": "fake-key"}),
+            patch.object(jev_client.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(gemini_decision, "decide_gemini", side_effect=fake_gemini),
+            patch.object(jev_client, "_decide_jev", side_effect=fake_jev),
+        ):
+            out = jev_client.decide({"text": "ok"}, questions, timeout=0.5)
+            self.assertIsNotNone(out)
+            self.assertEqual(len(timeouts), 2)
+            self.assertLess(timeouts[0][1], 0.5)
+            self.assertGreater(timeouts[1][1], 0.0)
 
 
 if __name__ == "__main__":

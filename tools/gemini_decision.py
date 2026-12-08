@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping, Sequence
+import http.client
+import ipaddress
 import json
 import mimetypes
 import os
 from pathlib import Path
 from typing import Any, Literal
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -409,6 +412,39 @@ def build_decision_input(
     return [{"type": "text", "text": text_input}, *normalized]
 
 
+def _is_safe_decision_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    scheme, host = parsed.scheme.lower(), (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        return False
+    if scheme == "https":
+        return True
+    if scheme != "http":
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block redirects to non-HTTPS targets or plaintext HTTP downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_decision_url(resolved) or (
+            req.type == "https" and urllib.parse.urlsplit(resolved).scheme.lower() != "https"
+        ):
+            fp.close()
+            raise urllib.error.URLError("Unsafe redirect target blocked")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def decide_gemini(
     state: Any,
     questions: Mapping[str, Any],
@@ -430,14 +466,13 @@ def decide_gemini(
         return None
     decision_input = build_decision_input(state, media_parts, diagnostic_fn=diagnostic_fn)
     target_url = url or os.environ.get("PIKA_GEMINI_DECISION_URL") or GEMINI_DECISION_URL
+    if not _is_safe_decision_url(target_url):
+        _emit_diag(diagnostic_fn, "gemini.error", error_type="InvalidURL")
+        return None
     target_model = model or os.environ.get("PIKA_GEMINI_DECISION_MODEL") or GEMINI_DECISION_MODEL
-    if proxy is _UNSET:
-        effective_proxy = resolve_google_proxy()
-    elif isinstance(proxy, str):
-        effective_proxy = proxy.strip() or None
-    else:
-        effective_proxy = None
-
+    effective_proxy = (
+        resolve_google_proxy() if proxy is _UNSET else (proxy.strip() or None if isinstance(proxy, str) else None)
+    )
     payload = json.dumps(
         {"model": target_model, "input": decision_input, "questions": clean_questions},
         ensure_ascii=False,
@@ -449,18 +484,17 @@ def decide_gemini(
         method="POST",
     )
     proxy_map = {"http": effective_proxy, "https": effective_proxy} if effective_proxy else {}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy_map))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy_map), _SafeRedirectHandler())
     try:
         with opener.open(req, timeout=max(0.1, float(timeout))) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("answers"), dict):
-            return None
-        return {**parsed, "backend": "gemini"}
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("answers"), dict):
+            return {**parsed, "backend": "gemini"}
+        return None
     except urllib.error.HTTPError as exc:
         exc.close()
         _emit_diag(diagnostic_fn, "gemini.http", http_status=exc.code)
         return None
-    except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+    except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException) as exc:
         _emit_diag(diagnostic_fn, "gemini.error", error_type=type(exc).__name__)
         return None

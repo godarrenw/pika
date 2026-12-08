@@ -98,7 +98,7 @@ class SentinelTests(unittest.TestCase):
 
     def test_brain_reuses_same_chat_context_and_resolves_older_reply(self):
         stamp = 1_700_000_000
-        limit = nerve.RECENT_CONTEXT_LIMIT
+        limit = max(2, nerve.RECENT_CONTEXT_LIMIT)
         rows = [
             {"message_id": "parent", "text": "设备由我联系"},
             *({"message_id": str(i), "sender": "同事", "text": f"背景{i}"} for i in range(limit)),
@@ -122,7 +122,7 @@ class SentinelTests(unittest.TestCase):
             ],
         }
         decide = Mock(return_value={"actionable": True, "category": "maybe_relevant"})
-        with patch.object(patrol, "_brain_request") as request:
+        with patch.object(nerve, "RECENT_CONTEXT_LIMIT", limit), patch.object(patrol, "_brain_request") as request:
             for _ in range(2):
                 (item,) = nerve._brain_events(payload, {"messages": stamp}, triage_fn=decide)
                 self.assertEqual(item["triage_category"], "maybe_relevant")

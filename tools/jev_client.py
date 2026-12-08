@@ -35,8 +35,14 @@ _DIRECT_ACTION_CUES = (
     r"发给我|给我(?:发|看|传|回|开|建|配|弄|整|来个|一个|一份|一下|个)|"
     r"确认|安排|跟进|处理|提交|完成|整理|回复|待办|交办"
 )
+_DELIVERY_REQUEST_CUES = (
+    r"截止|最后期限|deadline|due\s+(?:by|on)|请|麻烦|辛苦了?让|帮我|发我|"
+    r"发给我|给我(?:发|看|传|回|开|建|配|弄|整|来个|一个|一份|一下|个)|"
+    r"确认(?:一下|下)|安排|跟进|处理|提交|完成|整理|回复|待办|交办"
+)
 _BLOCKING_CUE_RE = re.compile(r"[?？]|" + _ACTION_CUES, re.I)
 _DIRECT_ACTION_CUE_RE = re.compile(_DIRECT_ACTION_CUES, re.I)
+_DELIVERY_REQUEST_CUE_RE = re.compile(_DELIVERY_REQUEST_CUES, re.I)
 _REPORTED_OR_RHETORICAL_RE = re.compile(
     r"(?:(?:我|他|她|别人|有人)问(?:他|她|它|我|过)|这不就是.+?[吗嘛][?？]?$|难道.+?[?？]?$)"
 )
@@ -199,6 +205,10 @@ def _blocks_casual_ack(text):
     return bool(_DIRECT_ACTION_CUE_RE.search(text) or _has_open_question(text))
 
 
+def _blocks_resolved_delivery(text: str) -> bool:
+    return bool(_DELIVERY_REQUEST_CUE_RE.search(text) or _has_open_question(text))
+
+
 def _diagnostic(event, **fields):
     if diagnostic_hook is not None:
         diagnostic_hook(event, **fields)
@@ -272,7 +282,7 @@ def decide(
     if url is None and (api_key := gemini_decision.resolve_google_api_key()):
         total = max(0.1, float(timeout))
         deadline = time.monotonic() + total
-        g_timeout = max(0.1, total * 0.8) if total >= 1.0 else total
+        g_timeout = max(0.1, total * 0.8) if total >= 1.0 else max(0.1, total * 0.6)
         res = gemini_decision.decide_gemini(
             state,
             questions,
@@ -415,10 +425,10 @@ def triage_inbox_message(
         effective_conf = max(conf, min(1.0, combined))
 
     unmentioned_group = is_group and not owner_mentioned
-    open_question = _has_open_question(text or "")
+    blocks_delivery = _blocks_resolved_delivery(text or "")
     drop = False
     if choice == "resolved_delivery":
-        if not open_question:
+        if not blocks_delivery:
             drop = (resolved_noul is not None and noul < 0.30 and resolved_noul >= 0.55 and effective_conf >= 0.55) or (
                 noul < 0.25 and effective_conf >= 0.70
             )
@@ -442,7 +452,7 @@ def triage_inbox_message(
             choice = "casual_ack"
             drop = True
 
-    if not drop and choice != "actionable" and not open_question and resolved_noul is not None:
+    if not drop and choice != "actionable" and not blocks_delivery and resolved_noul is not None:
         if resolved_noul >= 0.85 and noul < 0.20:
             choice = "resolved_delivery"
             drop = True

@@ -24,6 +24,7 @@ class EventWatcherContextTests(unittest.TestCase):
         for patcher in (
             patch.object(nerve, "BRIDGE_DB", self.root / "missing-bridge.sqlite"),
             patch.object(worker_delivery, "BRIDGE_DB", self.root / "missing-bridge.sqlite"),
+            patch.object(nerve, "RECENT_CONTEXT_LIMIT", 25),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
