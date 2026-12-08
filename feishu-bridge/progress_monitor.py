@@ -14,6 +14,7 @@ import uuid
 import delivery_retry
 import progress_events
 import subworker_progress
+import surge_switch
 from tools import pika_observability, state_files
 
 
@@ -46,6 +47,7 @@ SILENT_STALL_COMPACT_TIMEOUT_SECONDS = 25.0
 SILENT_STALL_COMPACT_RECONCILE_SECONDS = 60.0
 UPSTREAM_RETRY_WAITING = "上游出现临时网络波动，将在 10 秒后自动续跑重试（1/2）"
 UPSTREAM_RETRIED = "已自动续跑原窗口，正在继续处理"
+UPSTREAM_RETRIED_SWITCHED = "已切换代理节点并自动续跑原窗口，正在继续处理"
 UPSTREAM_FALLBACK = "上游持续波动，已自动切换 Codex / Magpie 兜底链路继续处理"
 UPSTREAM_FUSED = "自动续跑与 Codex / Magpie 兜底已停止，网络仍未恢复，可点击换模型重试或回复继续。"
 UPSTREAM_FUSED_REPLY = "自动续跑与 Codex / Magpie 兜底已停止，网络仍未恢复，可回复继续。"
@@ -63,6 +65,7 @@ UPSTREAM_BLUE_STAGES = frozenset(
     {
         UPSTREAM_RETRY_WAITING,
         UPSTREAM_RETRIED,
+        UPSTREAM_RETRIED_SWITCHED,
         UPSTREAM_FALLBACK,
         SILENT_STALL_RETRY_WAITING,
         SILENT_STALL_RETRIED,
@@ -505,20 +508,16 @@ def _reserve_recovery_send(
         generation = None
         if fallback is not None:
             generation = bridge.model_switch.bump_work_generation(db, ticket)
-            if reason == "silent_stall":
-                prompt = (
-                    f"飞书收件 {ticket}/静默恢复2。原窗口重试后仍未产生有效输出，已切换新窗口接续原任务。"
-                    "先核对已有产物和已完成的外部操作，读取 updates 合并最新补充。"
-                    f"执行 bridge.py 写操作时设置 PIKA_WORK_GENERATION={generation}。"
-                    f"完成后用 bridge.py reply {ticket} 回复飞书。\n" + prompt
-                )
-            else:
-                prompt = (
-                    f"飞书收件 {ticket}/网络恢复2。原窗口因网络中断，请接续原任务。"
-                    "先核对已有产物和已完成的外部操作，读取 updates 合并最新补充。"
-                    f"执行 bridge.py 写操作时设置 PIKA_WORK_GENERATION={generation}。"
-                    f"完成后用 bridge.py reply {ticket} 回复飞书。\n" + prompt
-                )
+            lead = (
+                f"飞书收件 {ticket}/静默恢复2。原窗口重试后仍未产生有效输出，已切换新窗口接续原任务。"
+                if reason == "silent_stall"
+                else f"飞书收件 {ticket}/网络恢复2。原窗口因网络中断，请接续原任务。"
+            )
+            prompt = (
+                f"{lead}先核对已有产物和已完成的外部操作，读取 updates 合并最新补充。"
+                f"执行 bridge.py 写操作时设置 PIKA_WORK_GENERATION={generation}。"
+                f"完成后用 bridge.py reply {ticket} 回复飞书。\n" + prompt
+            )
         db.execute(
             """UPDATE upstream_recoveries SET stage=?,request_id=?,prompt=?,
             fallback_session=?,delivery_generation=?,retry_worker=?,next_retry_at=0,updated_at=? WHERE ticket=?""",
@@ -535,7 +534,7 @@ def _start_fallback(db, ticket, failure_key, cursor, *, reason="network_error"):
     )
 
 
-def _record_retry_delivered(db, ticket, request_id, *, reason="network_error", compacted=False):
+def _record_retry_delivered(db, ticket, request_id, *, reason="network_error", compacted=False, switched=False):
     changed = db.execute(
         """UPDATE upstream_recoveries SET stage='retried',next_retry_at=0,request_id=NULL,prompt=NULL,updated_at=?
         WHERE ticket=? AND stage='retry_dispatching' AND request_id=?""",
@@ -551,7 +550,7 @@ def _record_retry_delivered(db, ticket, request_id, *, reason="network_error", c
     if reason == "silent_stall":
         stage_text = SILENT_STALL_RETRIED if compacted else SILENT_STALL_RETRIED_NO_COMPACT
     else:
-        stage_text = UPSTREAM_RETRIED
+        stage_text = UPSTREAM_RETRIED_SWITCHED if switched else UPSTREAM_RETRIED
     _set_recovery_card_stage(db, ticket, stage_text)
 
 
@@ -753,6 +752,7 @@ def dispatch_recovery(bridge, db, ticket):
         retry_worker = worker or ""
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
+    switched = False
     # State 4 reserves the attempt before sending. State 5 waits for the queued command to start.
     if reconciling_compaction:
         try:
@@ -939,21 +939,21 @@ def dispatch_recovery(bridge, db, ticket):
                     db.execute(
                         "UPDATE upstream_recoveries SET compacted=3,updated_at=? WHERE ticket=?", (time.time(), ticket)
                     )
+        if reason != "silent_stall":
+            switched = surge_switch.maybe_switch_node(
+                reason=reason, state_dir=bridge.PRIVATE, service="bridge-progress", ticket=ticket, now=time.time()
+            ).switched
         current_generation = bridge.model_switch.get_work_generation(db, ticket)
         if reason == "silent_stall":
-            compact_note = "已先执行 /compact 压缩上下文，" if did_compact else ""
-            prompt = (
-                f"飞书收件 {ticket}/静默恢复1。上次窗口未产生有效回复（outputTokens=0），"
-                f"{compact_note}请自动续跑原任务。"
-                f"先核对已完成的动作并读取 updates 合并补充。执行 bridge.py 写操作时"
-                f"设置 PIKA_WORK_GENERATION={current_generation}，完成后用 bridge.py reply {ticket} 回复飞书。"
-            )
+            note = "已先执行 /compact 压缩上下文，" if did_compact else ""
+            lead = f"飞书收件 {ticket}/静默恢复1。上次窗口未产生有效回复（outputTokens=0），{note}请自动续跑原任务。"
         else:
-            prompt = (
-                f"飞书收件 {ticket}/网络恢复1。上次因网络中断，请自动续跑原任务。"
-                f"先核对已完成的动作并读取 updates 合并补充。执行 bridge.py 写操作时"
-                f"设置 PIKA_WORK_GENERATION={current_generation}，完成后用 bridge.py reply {ticket} 回复飞书。"
-            )
+            note = "已切换代理出口节点，" if switched else ""
+            lead = f"飞书收件 {ticket}/网络恢复1。上次因网络中断，{note}请自动续跑原任务。"
+        prompt = (
+            f"{lead}先核对已完成的动作并读取 updates 合并补充。执行 bridge.py 写操作时"
+            f"设置 PIKA_WORK_GENERATION={current_generation}，完成后用 bridge.py reply {ticket} 回复飞书。"
+        )
         request_id, prompt, _ = _reserve_recovery_send(
             bridge, db, ticket, "retry_dispatching", prompt, reason=reason, retry_worker=retry_worker
         )
@@ -993,7 +993,7 @@ def dispatch_recovery(bridge, db, ticket):
             stage = "fallback_opening"
         else:
             with db:
-                _record_retry_delivered(db, ticket, request_id, reason=reason, compacted=did_compact)
+                _record_retry_delivered(db, ticket, request_id, reason=reason, compacted=did_compact, switched=switched)
             return
     if stage == "fallback_opening":
         _, worker_active = _recovery_worker_status(bridge, db, ticket, owner)

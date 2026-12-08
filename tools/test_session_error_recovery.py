@@ -1,5 +1,6 @@
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -17,6 +18,7 @@ SESSION = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 OTHER = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 LOCATION = "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."
 NETWORK = "⚠ There was a network issue connecting to the server, please try again."
+PLAN_MODEL = "⚠ failed to construct executor: plan model not specified; you must specify a valid model"
 
 
 def _message(role, text, **extra):
@@ -250,3 +252,185 @@ class SessionErrorRecoveryTests(unittest.TestCase):
         self.assertEqual(self._record(), ("network_error", "send_unconfirmed", 1))
         self._scan(120)
         self.send.assert_called_once()
+
+    def _status_page(
+        self, *status_entries, session=SESSION, scoped=True, outcome="failure", user="接着处理刚才的任务", now=NOW
+    ):
+        items = []
+        for offset, text in enumerate(status_entries):
+            user_id = f"user-{offset}"
+            turn_item = f"turn-item-{offset}"
+            turn = {
+                "kind": "turn",
+                "turnId": f"turn-{offset}",
+                "userItemId": user_id,
+                "state": "completed",
+                "outcome": outcome,
+                "completedAt": (now - (len(status_entries) - offset - 1) * 60) * 1000,
+            }
+            items.extend([{"itemId": user_id, "body": _message("user", user)}, {"itemId": turn_item, "body": turn}])
+            status_item = {"body": {"kind": "status", "tone": "error", "text": text}}
+            if scoped:
+                status_item["turnScope"] = {"turnItemId": turn_item}
+            items.append(status_item)
+        return {
+            "page": {
+                "sessionId": session,
+                "latestTurn": {"itemId": turn_item, "turn": turn},
+                "items": items,
+                "working": False,
+                "queuedMessages": [],
+            }
+        }
+
+    def test_status_error_items_detected_with_and_without_turn_scope(self):
+        cases = (
+            ("network_scoped", NETWORK, True, "network_error"),
+            ("network_unscoped", NETWORK, False, "network_error"),
+            ("plan_model_scoped", PLAN_MODEL, True, "plan_model_not_specified"),
+            ("plan_model_unscoped", PLAN_MODEL, False, "plan_model_not_specified"),
+            ("location_scoped", LOCATION, True, "location_400"),
+            ("location_unscoped", LOCATION, False, "location_400"),
+        )
+        for idx, (label, text, scoped, expected_kind) in enumerate(cases):
+            with self.subTest(case=label):
+                turn_id = f"turn-{idx}"
+                page = self._status_page(*(["已处理"] * idx), text, scoped=scoped)
+                if idx:
+                    # Keep prior turns clean so only the latest turn has a status error.
+                    page["page"]["items"] = [
+                        item
+                        if (item.get("body") or {}).get("kind") != "status"
+                        or idx == len(cases) - 1
+                        or item is page["page"]["items"][-1]
+                        else {"turnScope": item.get("turnScope"), "body": _message("assistant", "已处理")}
+                        for item in page["page"]["items"]
+                    ]
+                    for item in page["page"]["items"][:-1]:
+                        if (item.get("body") or {}).get("kind") == "turn":
+                            item["body"]["outcome"] = "success"
+                self.history.return_value = page
+                offset = idx * 100
+                self.rows[0]["lastActivityAt"] = (NOW + offset) * 1000
+                self.assertEqual(self._scan(offset)["retried"], 0)
+                self.assertEqual(self._scan(offset + 15)["retried"], 1)
+                self.assertEqual(self._record(turn=turn_id), (expected_kind, "retried", 1))
+
+    def test_consecutive_location_status_errors_trip_circuit_breaker(self):
+        self.history.return_value = self._status_page(LOCATION, scoped=False)
+        self._scan()
+        self._scan(15)
+        self.history.return_value = self._status_page(LOCATION, LOCATION, scoped=False, now=NOW + 60)
+        self.assertEqual(self._scan(60)["alerts"], 1)
+        self.assertEqual(self._record(turn="turn-1"), ("location_400", "suppressed", 0))
+        self.send.assert_called_once()
+
+    def test_older_unscoped_and_non_recoverable_status_errors_do_not_trigger(self):
+        # Older turn has an unscoped status error, latest turn completed cleanly without status error.
+        older_page = self._status_page(PLAN_MODEL, scoped=False)
+        older_page["page"]["items"].extend(
+            [
+                {"itemId": "user-1", "body": _message("user", "继续")},
+                {
+                    "itemId": "turn-item-1",
+                    "body": {"kind": "turn", "turnId": "turn-1", "userItemId": "user-1", "outcome": "failure"},
+                },
+            ]
+        )
+        older_page["page"]["latestTurn"] = {
+            "itemId": "turn-item-1",
+            "turn": older_page["page"]["items"][-1]["body"],
+        }
+        for page in (older_page, self._status_page("⚠ failed to construct executor", scoped=False)):
+            with self.subTest(turn=page["page"]["latestTurn"]["turn"]["turnId"]):
+                self.history.return_value = page
+                self._scan()
+                self._scan(60)
+        self.assertEqual(self.sent, [])
+
+    def test_surge_switch_on_retry_shares_cooldown_and_degrades_gracefully(self):
+        import io
+        import json as _json
+
+        key_file = self.bridge_path.parent / "surge.key"
+        key_file.write_text("test-surge-key\n", encoding="utf-8")
+        os.chmod(key_file, 0o600)
+        surge_env = {
+            "PIKA_SURGE_API_URL": "http://127.0.0.1:6171",
+            "PIKA_SURGE_API_KEY_FILE": str(key_file),
+            "PIKA_SURGE_AI_GROUP": "AI-Proxy",
+            "PIKA_SURGE_FALLBACK_NODES": "Node-A,Node-B",
+            "PIKA_SURGE_SWITCH_COOLDOWN_SECONDS": "180",
+        }
+        calls = []
+
+        class FakeOpener:
+            def __init__(self, *, fail=False):
+                self.fail = fail
+
+            def open(self, req, timeout=None):
+                calls.append((req.get_method(), req.full_url, timeout))
+                if self.fail:
+                    raise TimeoutError("surge unreachable")
+                body = {"policy": "Node-A"} if req.get_method() == "GET" else {}
+                resp = io.BytesIO(_json.dumps(body).encode("utf-8"))
+                resp.status = 200
+                resp.headers = {}
+                return resp
+
+        self.history.return_value = self._status_page(PLAN_MODEL, scoped=False)
+        self._scan()
+        with (
+            patch.dict(os.environ, surge_env),
+            patch.object(recovery.surge_switch, "_build_direct_opener", return_value=FakeOpener()),
+        ):
+            report = self._scan(15)
+        self.assertEqual(report["retried"], 1)
+        self.assertEqual(report["surge_switches"], 1)
+        self.assertEqual(len(calls), 2)
+        state = _json.loads((self.bridge_path.parent / recovery.surge_switch.STATE_FILENAME).read_text())
+        self.assertEqual(state["AI-Proxy"]["last_to"], "Node-B")
+
+        # Cooldown persists across sessions in the shared state_dir (zero HTTP calls within 180s).
+        self.rows[0].update(id=OTHER, lastActivityAt=(NOW + 30) * 1000)
+        self.history.return_value = self._status_page(NETWORK, scoped=True, session=OTHER, now=NOW + 30)
+        self._scan(30)
+        with (
+            patch.dict(os.environ, surge_env),
+            patch.object(recovery.surge_switch, "_build_direct_opener", return_value=FakeOpener()),
+        ):
+            report_cooldown = self._scan(45)
+        self.assertEqual(report_cooldown["retried"], 1)
+        self.assertEqual(report_cooldown["surge_switches"], 0)
+        self.assertEqual(len(calls), 2)
+
+        # Surge timeout after cooldown expires degrades cleanly without blocking retry.
+        self.rows[0].update(id=SESSION, lastActivityAt=(NOW + 200) * 1000)
+        self.history.return_value = self._status_page(
+            PLAN_MODEL, PLAN_MODEL, scoped=False, session=SESSION, now=NOW + 200
+        )
+        self._scan(200)
+        with (
+            patch.dict(os.environ, surge_env),
+            patch.object(recovery.surge_switch, "_build_direct_opener", return_value=FakeOpener(fail=True)),
+        ):
+            report_err = self._scan(215)
+        self.assertEqual(report_err["retried"], 1)
+        self.assertEqual(report_err["surge_switches"], 0)
+
+        # Cancelled before_send (session recovered right before send) must not call Surge.
+        self.rows[0].update(id=OTHER, lastActivityAt=(NOW + 400) * 1000)
+        self.history.return_value = self._status_page(NETWORK, NETWORK, scoped=False, session=OTHER, now=NOW + 400)
+        self._scan(400)
+        self.history.side_effect = [
+            self._status_page(NETWORK, NETWORK, scoped=False, session=OTHER, now=NOW + 400),
+            _page("已处理", session=OTHER),
+        ]
+        with (
+            patch.dict(os.environ, surge_env),
+            patch.object(recovery.surge_switch, "maybe_switch_node") as mocked_switch,
+        ):
+            cancelled_report = self._scan(415)
+        self.assertEqual(cancelled_report["retried"], 0)
+        self.assertEqual(cancelled_report["surge_switches"], 0)
+        mocked_switch.assert_not_called()
