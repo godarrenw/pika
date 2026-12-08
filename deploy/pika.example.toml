@@ -79,6 +79,11 @@ PIKA_ORCA_BOT_ID = ""
 # Model routing, transcription and usage tracking.
 # PIKA_KNOWN_BOTS = ""           # Comma-separated bot names recognized by triage.
 # PIKA_JEV_TRIAGE = "1"          # Set to 0 to disable Jev triage.
+# PIKA_INBOX_CONTEXT_LIMIT = "25" # Recent message context window passed to triage.
+# PIKA_DECISION_BACKEND = "auto" # auto (gemini-decision-1 -> Jev fallback), gemini, or jev.
+# PIKA_GOOGLE_PROXY = "http://127.0.0.1:6152" # HTTP proxy for Google API calls (empty for direct).
+# PIKA_GEMINI_DECISION_URL = ""  # Optional override for Google v1beta/decisions endpoint.
+# PIKA_GEMINI_DECISION_MODEL = "" # Optional override for gemini-decision-1 model ID.
 # PIKA_JEV_URL = ""              # Jev API URL.
 # PIKA_JEV_MODEL = ""            # Jev model ID.
 # PIKA_GEMINI_MODEL = ""         # Model ID for Gemini drafts.

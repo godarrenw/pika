@@ -43,6 +43,7 @@ _ALLOWED_MODEL_IDS = {
     "gemini-flash-worker-agy",
     "gemini-5h",
     "gemini-weekly",
+    "gemini-decision-1",
     "claude-opus-5-5",
     "claude-opus-5.5",
     "claude-sonnet-5-5",

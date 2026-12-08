@@ -28,6 +28,7 @@ class JevClientTests(unittest.TestCase):
             path.write_text(json.dumps({"event": event, **fields}), encoding="utf-8")
 
         with (
+            patch.dict(jev_client.os.environ, {"PIKA_DECISION_BACKEND": "jev"}),
             patch.object(jev_client, "diagnostic_hook", emit),
             patch.object(jev_client.urllib.request, "build_opener") as build,
         ):
@@ -60,23 +61,24 @@ class JevClientTests(unittest.TestCase):
         opener.open.return_value = io.BytesIO(
             json.dumps({"model": "jev-1.14", "answers": {"ok": {"type": "noul", "noul": 0.1}}}).encode()
         )
-        res = jev_client.decide({"text": "hello"}, {"ok": {"type": "noul", "instructions": "test"}})
-        self.assertEqual(res["answers"]["ok"]["noul"], 0.1)
-        handler.assert_called_once_with({})
-        build.assert_called_once_with(handler.return_value)
-        req = opener.open.call_args.args[0]
-        self.assertEqual(req.full_url, jev_client.SYSTEMONE_URL)
-        self.assertEqual(opener.open.call_args.kwargs["timeout"], jev_client.DEFAULT_TIMEOUT)
+        with patch.dict(jev_client.os.environ, {"PIKA_DECISION_BACKEND": "jev"}):
+            res = jev_client.decide({"text": "hello"}, {"ok": {"type": "noul", "instructions": "test"}})
+            self.assertEqual(res["answers"]["ok"]["noul"], 0.1)
+            handler.assert_called_once_with({})
+            build.assert_called_once_with(handler.return_value)
+            req = opener.open.call_args.args[0]
+            self.assertEqual(req.full_url, jev_client.SYSTEMONE_URL)
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], jev_client.DEFAULT_TIMEOUT)
 
-        error_body = io.BytesIO(b"bad")
-        opener.open.side_effect = urllib.error.HTTPError(jev_client.SYSTEMONE_URL, 502, "bad", {}, error_body)
-        with patch("sys.stderr", new=io.StringIO()):
-            self.assertIsNone(jev_client.decide({"text": "x"}, {}))
-        self.assertTrue(error_body.closed)
+            error_body = io.BytesIO(b"bad")
+            opener.open.side_effect = urllib.error.HTTPError(jev_client.SYSTEMONE_URL, 502, "bad", {}, error_body)
+            with patch("sys.stderr", new=io.StringIO()):
+                self.assertIsNone(jev_client.decide({"text": "x"}, {}))
+            self.assertTrue(error_body.closed)
 
-        opener.open.side_effect = TimeoutError("timed out")
-        with patch("sys.stderr", new=io.StringIO()):
-            self.assertIsNone(jev_client.decide({"text": "x"}, {}))
+            opener.open.side_effect = TimeoutError("timed out")
+            with patch("sys.stderr", new=io.StringIO()):
+                self.assertIsNone(jev_client.decide({"text": "x"}, {}))
 
     def test_triage_routes_rule_jev_and_fail_open(self):
         # 1. Deterministic ack skips Jev entirely
@@ -394,6 +396,78 @@ class JevClientTests(unittest.TestCase):
             result = self.triage(text, chat_type=chat_type, reasons=reasons, decide=decide)
             self.assertEqual((result["actionable"], result["category"]), (True, expected))
             self.assertEqual(tuple(decide.call_args.args[1]["category"]["criteria"]), jev_client.VALID_CATEGORIES)
+            self.assertNotIn("levels", decide.call_args.args[1]["needs_owner_action"])
+            self.assertNotIn("levels", decide.call_args.args[1]["category"])
+
+    def test_context_limit_defaults_to_25_and_honors_env_override(self):
+        messages = [f"同事: msg-{i}" for i in range(30)]
+        with patch.dict(jev_client.os.environ, {}, clear=False):
+            jev_client.os.environ.pop("PIKA_INBOX_CONTEXT_LIMIT", None)
+            self.assertEqual(jev_client._context_limit(), 25)
+            normalized = jev_client._normalize_recent_context(messages)
+            self.assertEqual(len(normalized), 25)
+            self.assertEqual(normalized[0], "同事: msg-5")
+            self.assertEqual(normalized[-1], "同事: msg-29")
+        for raw, expected_len in (("12", 12), ("bad", 25), ("0", 25), ("-3", 25)):
+            with patch.dict(jev_client.os.environ, {"PIKA_INBOX_CONTEXT_LIMIT": raw}):
+                self.assertEqual(len(jev_client._normalize_recent_context(messages)), expected_len)
+
+    def test_resolved_delivery_and_commentary_calibration(self):
+        delivery_vote = {
+            "backend": "gemini",
+            "answers": {
+                "needs_owner_action": {"noul": 0.14},
+                "is_resolved_delivery": {"noul": 0.96},
+                "category": {"choice": "resolved_delivery", "confidence": 0.93},
+            },
+        }
+        dropped = self.triage(
+            "sk-synthetic000000000000000000000000",
+            chat_type="p2p",
+            reasons=["重要联系人", "私聊提问"],
+            decide=Mock(return_value=delivery_vote),
+        )
+        self.assertEqual(
+            (dropped["actionable"], dropped["category"], dropped["source"]),
+            (False, "resolved_delivery", "gemini"),
+        )
+        self.assertAlmostEqual(dropped["is_resolved_delivery"], 0.96)
+
+        kept_question = self.triage(
+            "Key 发你了，这样配对吗？",
+            chat_type="p2p",
+            reasons=["重要联系人", "私聊提问"],
+            decide=Mock(return_value=delivery_vote),
+        )
+        self.assertTrue(kept_question["actionable"])
+
+        banter_vote = {
+            "backend": "gemini",
+            "answers": {
+                "needs_owner_action": {"noul": 0.22},
+                "is_resolved_delivery": {"noul": 0.31},
+                "category": {
+                    "choice": "casual_ack",
+                    "confidence": 0.59,
+                    "probabilities": {"casual_ack": 0.59, "resolved_delivery": 0.28, "actionable": 0.11},
+                },
+            },
+        }
+        banter = self.triage(
+            "要给我省钱了",
+            chat_type="p2p",
+            reasons=["重要联系人", "私聊提问"],
+            decide=Mock(return_value=banter_vote),
+        )
+        self.assertEqual((banter["actionable"], banter["category"], banter["source"]), (False, "casual_ack", "gemini"))
+
+        imperative = self.triage(
+            "给我发一下最新版本",
+            chat_type="p2p",
+            reasons=["重要联系人", "私聊提问"],
+            decide=Mock(return_value=banter_vote),
+        )
+        self.assertTrue(imperative["actionable"])
 
 
 if __name__ == "__main__":

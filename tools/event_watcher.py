@@ -102,7 +102,7 @@ _JEV_SLOTS = threading.BoundedSemaphore(JEV_CONCURRENCY)
 JEV_CACHE_TTL = 7 * 3600
 JEV_FALLBACK_CACHE_TTL = 300
 JEV_CACHE_MAX_ENTRIES = 2048
-RECENT_CONTEXT_LIMIT = 5
+RECENT_CONTEXT_LIMIT = jev_client._context_limit()
 _JEV_TRIAGE_CACHE: OrderedDict = OrderedDict()
 _JEV_CACHE_LOCK = threading.Lock()
 _PERM_LOG_INTERVAL = 1800
@@ -613,7 +613,7 @@ def _recent_context_for(index, *, chat_key, message_id, stamp, sender_name, body
             and 0 < entry["position"] - reply["position"] <= RECENT_CONTEXT_LIMIT
         )
         if reply["body"] and not in_context:
-            recent = (reply["line"], *recent[-(RECENT_CONTEXT_LIMIT - 1) :])
+            recent = (reply["line"], *(recent[-(RECENT_CONTEXT_LIMIT - 1) :] if RECENT_CONTEXT_LIMIT > 1 else ()))
     return recent, reply_to_sender
 
 
@@ -979,6 +979,8 @@ def _page_candidates(payload, advanced, since):
                 sender_type=sender_type,
                 reply_to_sender=reply_to_sender,
             )
+            if media := (row.get("media_parts") or row.get("attachments")):
+                options["media_parts"] = media
         fallback = [stamp, body.strip()]
         if channel == "messages":
             chat = chat_id or row.get("chat_name") or group.get("chat_name")
