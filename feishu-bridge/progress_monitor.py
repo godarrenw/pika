@@ -12,6 +12,7 @@ import time
 import uuid
 
 import progress_events
+import subworker_progress
 from tools import pika_observability, state_files
 
 
@@ -1456,13 +1457,7 @@ def progress_detail_parts(bridge, detail):
 
 
 def progress_plan_parts(bridge, plan):
-    summary = "**子任务进度**\n"
-    parts = (plan or "").split("\n\n")
-    if parts[0].startswith(summary):
-        return "\n\n".join(part for part in parts if part.startswith(summary)), "\n\n".join(
-            part for part in parts if not part.startswith(summary)
-        )
-    return "", plan
+    return subworker_progress.split_plan_sections(plan)
 
 
 def progress_live_display(bridge, detail, plan, milestone, saved=None, *, actions_text=None):
@@ -1477,15 +1472,18 @@ def progress_live_display(bridge, detail, plan, milestone, saved=None, *, action
     )
     original = dict(live_detail=detail, plan_text=plan, milestone=milestone)
     subworkers, plan_prose = bridge.progress_plan_parts(plan)
-    localized_plan = translate(plan_prose)
-    if subworkers:
-        localized_plan = "\n\n".join(filter(None, (subworkers, localized_plan)))
-    displayed = dict(live_detail=localized, plan_text=localized_plan, milestone=translate(milestone))
+    localized_prose = translate(plan_prose)
     resolved_actions = actions_text
-    if saved:
-        previous = json.loads(saved)
+    previous = subworker_progress.parse_meta(saved) if saved else None
+    if previous:
         if resolved_actions is None:
             resolved_actions = previous.get("actions_text")
+        localized_prose = subworker_progress.reuse_plan_prose_translation(
+            plan, plan_prose, localized_prose, previous, bridge.progress.digest
+        )
+    localized_plan = "\n\n".join(filter(None, (subworkers, localized_prose))) if subworkers else localized_prose
+    displayed = dict(live_detail=localized, plan_text=localized_plan, milestone=translate(milestone))
+    if previous:
         sources = previous.get("_sources")
         if isinstance(sources, dict):
             for key, text in original.items():
@@ -1516,23 +1514,25 @@ def save_progress_live(
     pending_translation=None,
     worker=None,
     queue_summary=None,
+    carried=None,
+    handoff_worker=None,
 ):
     if bridge.windows._has_table(db, "progress_cards"):
         bridge.progress_columns(db)
     db.execute("INSERT OR REPLACE INTO progress_live VALUES (?,?,?,?)", (ticket, detail, plan, milestone))
-    sources = {
-        key: bridge.progress.digest(text)
-        for key, text in (("live_detail", detail), ("plan_text", plan), ("milestone", milestone))
-        if text
-    }
     stored_actions = actions_text if actions_text is not None else displayed.get("actions_text")
-    payload = {**displayed, "_sources": sources}
-    if stored_actions:
-        payload["actions_text"] = stored_actions
-    if worker:
-        payload["_worker"] = worker
-    if isinstance(queue_summary, str) and queue_summary.strip():
-        payload["_queue_summary"] = queue_summary.strip()
+    payload = subworker_progress.build_live_payload(
+        detail,
+        plan,
+        milestone,
+        displayed,
+        stored_actions=stored_actions,
+        digest_fn=bridge.progress.digest,
+        worker=worker,
+        queue_summary=queue_summary,
+        carried=carried,
+        handoff_worker=handoff_worker,
+    )
     pending = (
         int(bridge.progress_live_pending(detail, plan, milestone))
         if pending_translation is None
@@ -1839,21 +1839,13 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             if not row:
                 return
             deadline, stage = row
-    model, tool, plan, milestone, call_id = (
-        live.get(key, "") for key in ("model", "action", "plan", "milestone", "call_id")
-    )
-    actions_text = live.get("actions_text", "")
+    model, tool, call_id = (live.get(key, "") for key in ("model", "action", "call_id"))
     worker = live.get("discovered_worker") or live.get("observed_worker")
     terminal_state = str(live.get("worker_terminal_state") or "").strip().lower()
-    preserve_snapshot = False
-    if (
-        worker
-        and worker == live.get("terminal_worker")
-        and terminal_state in bridge.NORMAL_WORKER_TERMINAL_STATES
-        and not any((tool, plan, milestone, actions_text))
-    ):
-        previous = db.execute("SELECT live_translation FROM progress_cards WHERE ticket=?", (ticket,)).fetchone()
-        preserve_snapshot = bool(previous and previous[0] and json.loads(previous[0]).get("_worker") == worker)
+    handoff = subworker_progress.resolve_handoff_snapshot(
+        db, ticket, live, rebound=rebound, normal_terminal_states=bridge.NORMAL_WORKER_TERMINAL_STATES
+    )
+    plan, milestone, actions_text = handoff.plan, handoff.milestone, handoff.actions_text
     fp_fields = [stage, model, tool, plan, milestone, call_id]
     if live.get("queued") and live.get("queue_summary"):
         fp_fields.append(live["queue_summary"])
@@ -1912,7 +1904,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         ):
             bridge.finish_progress(db, ticket, "处理已中断，请核对或回复重试。", "orange")
             return
-        if preserve_snapshot:
+        if handoff.preserve_snapshot:
             bridge.refresh_progress_translation(db, ticket, locked=True)
             return
         checked = time.strftime("%H:%M:%S", time.localtime(time.time()))
@@ -1925,7 +1917,9 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         )
         if not bridge.footer_enabled(event):
             detail = None
-        displayed = bridge.progress_live_display(detail, plan, milestone, actions_text=actions_text)
+        displayed = bridge.progress_live_display(
+            detail, plan, milestone, handoff.prev_translation_raw, actions_text=actions_text
+        )
         bridge.verify_identity()
         display_stage = (
             live["queue_summary"]
@@ -1968,6 +1962,8 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             actions_text=actions_text,
             worker=worker,
             queue_summary=live.get("queue_summary") if live.get("queued") else None,
+            carried=handoff.carried,
+            handoff_worker=handoff.handoff_worker,
         )
         if activity:
             activity.cache[ticket] = fingerprint

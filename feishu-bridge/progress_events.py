@@ -375,9 +375,14 @@ def saved_live_meta(raw):
 
 
 def saved_live_kwargs(raw):
-    """Return preserved worker and queue_summary metadata kwargs for save_progress_live."""
+    """Return preserved worker, queue_summary, and handoff metadata kwargs for save_progress_live."""
     meta = saved_live_meta(raw)
-    return {"worker": meta.get("_worker"), "queue_summary": meta.get("_queue_summary")}
+    return {
+        "worker": meta.get("_worker"),
+        "queue_summary": meta.get("_queue_summary"),
+        "carried": meta.get("_carried"),
+        "handoff_worker": meta.get("_handoff_worker"),
+    }
 
 
 def display_stage(bridge, stage, saved_translation):
@@ -461,6 +466,8 @@ def refresh_progress_translation(bridge, db, ticket, *, locked=False, finished_c
                     pending_translation=waiting,
                     worker=prev_obj.get("_worker") if previous else None,
                     queue_summary=None if color else (prev_obj.get("_queue_summary") if previous else None),
+                    carried=prev_obj.get("_carried") if previous else None,
+                    handoff_worker=prev_obj.get("_handoff_worker") if previous else None,
                 )
             elif mark_settled:
                 db.execute("UPDATE progress_cards SET translation_pending=0 WHERE ticket=?", (ticket,))
