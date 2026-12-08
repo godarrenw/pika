@@ -626,7 +626,7 @@ class TelemetryTest(unittest.TestCase):
         parent = tool("update_plan", input={"plan": [{"step": "主窗口", "status": "pending"}]})
         worker = tool("update_steps", input={"steps": [{"title": "子任务", "status": "done"}]})
         for records, expected in [
-            ([history(worker), options("gemini-4-neon")], "- ✅ 子任务"),
+            ([history(worker), options("gemini-4-neon"), history(parent)], "- ✅ 子任务"),
             ([history(tool("read_file")), options("gemini-4-neon"), history(parent)], "- ⬜ 主窗口"),
         ]:
             with (
