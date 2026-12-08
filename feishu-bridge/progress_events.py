@@ -27,12 +27,9 @@ SLOW_PATCH_THRESHOLD_MS = 3000
 def frame_identity(payload):
     """Return sanitized event_id from a Feishu event or WS frame payload."""
     header, event = payload.get("header"), payload.get("event")
-    event_id = (
-        (header.get("event_id") if isinstance(header, dict) else None)
-        or payload.get("event_id")
-        or (event.get("event_id") if isinstance(event, dict) else None)
-    )
-    return event_id if isinstance(event_id, str) and event_id else None
+    eid = (header.get("event_id") if isinstance(header, dict) else None) or payload.get("event_id")
+    eid = eid or (event.get("event_id") if isinstance(event, dict) else None)
+    return eid if isinstance(eid, str) and eid else None
 
 
 def remember_event_trace(ticket, event):
@@ -40,9 +37,7 @@ def remember_event_trace(ticket, event):
     if not ticket or not isinstance(event, dict):
         return None
     trace_id = event.get("_trace_id") or event.get("event_id") or event.get("message_id")
-    if trace_id:
-        return pika_observability.remember_ticket_trace(ticket, trace_id)
-    return None
+    return pika_observability.remember_ticket_trace(ticket, trace_id) if trace_id else None
 
 
 def _logger(bridge):
@@ -268,8 +263,7 @@ def record_quiet_update(
     level = "INFO"
     reason = None
     if timed_out:
-        reason = "timeout_patch"
-        level = "WARNING"
+        reason, level = "timeout_patch", "WARNING"
     elif rebound:
         reason = "worker_rebound"
     elif current[0] and (prev is None or not prev[0]):
@@ -283,8 +277,7 @@ def record_quiet_update(
     elif current[2] and (prev is None or current[2] != prev[2]):
         reason = "recovery_stage"
     elif retried:
-        reason = "retry_patch"
-        level = "WARNING"
+        reason, level = "retry_patch", "WARNING"
     elif duration_ms >= SLOW_PATCH_THRESHOLD_MS:
         reason = "slow_patch"
 
