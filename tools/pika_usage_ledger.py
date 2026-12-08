@@ -443,25 +443,30 @@ def discover_pika_sessions(
         discovery_complete = False
 
     # Expand recursive Antigravity subagents via conversation_summaries.db
-    summary_con = _open_readonly_sqlite(agy_cli_dir / "conversation_summaries.db")
+    summary_db = agy_cli_dir / "conversation_summaries.db"
+    summary_con = _open_readonly_sqlite(summary_db)
     if summary_con is not None:
         with closing(summary_con):
             children: dict[str, list[str]] = defaultdict(list)
-            for sql in (
-                "SELECT conversation_id, parent_conversation_id FROM conversation_summaries "
-                "WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
-                "SELECT conversation_id, parent_id FROM conversation_parents "
-                "WHERE parent_id IS NOT NULL AND parent_id != ''",
-            ):
+            try:
+                tables = {r[0] for r in summary_con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            except sqlite3.Error:
+                tables = set()
+                discovery_complete = False
+            specs = [("conversation_summaries", "parent_conversation_id")]
+            if "conversation_parents" in tables:
+                specs.append(("conversation_parents", "parent_id"))
+            for tbl, col in specs:
                 try:
-                    for row in summary_con.execute(sql):
-                        cid = (row[0] or "").strip()
-                        pid = (row[1] or "").strip()
-                        if cid and pid:
-                            children[pid].append(cid)
+                    sql = f"SELECT conversation_id, {col} FROM {tbl} WHERE {col} IS NOT NULL AND {col} != ''"
+                    for cid, pid in summary_con.execute(sql):
+                        if (c := (cid or "").strip()) and (p := (pid or "").strip()):
+                            children[p].append(c)
                 except sqlite3.Error:
-                    pass
+                    discovery_complete = False
             _expand_subagents(children, agy_conversations, native_role, native_to_orca)
+    elif summary_db.exists():
+        discovery_complete = False
 
     return AttributionIndex(orca_sessions, native_to_orca, native_role, agy_conversations, discovery_complete)
 
@@ -863,7 +868,7 @@ def collect_all(
     orca_db_dir: Path = DEFAULT_ORCA_DB_DIR,
     agy_cli_dir: Path = DEFAULT_AGY_CLI_DIR,
     magpie_url: str = DEFAULT_MAGPIE_URL,
-    direct_usage_log: Path = DEFAULT_DIRECT_USAGE_LOG,
+    direct_usage_log: Path | None = None,
     chats_payload: dict[str, Any] | None = None,
     work_payload: dict[str, Any] | None = None,
     magpie_rows: list[dict[str, Any]] | None = None,
@@ -871,6 +876,8 @@ def collect_all(
     incremental: bool | None = None,
     max_magpie_seconds: float | None = None,
 ) -> dict[str, Any]:
+    if direct_usage_log is None:
+        direct_usage_log = DEFAULT_DIRECT_USAGE_LOG
     since_dt = datetime.fromisoformat(f"{since_day}T00:00:00+08:00").astimezone(timezone.utc)
     use_cursor = (since_day == DEFAULT_SINCE_DAY) if incremental is None else incremental
     discovery_started_at = datetime.now(timezone.utc)

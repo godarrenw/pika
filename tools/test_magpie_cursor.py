@@ -57,6 +57,21 @@ class MagpieCursorTests(unittest.TestCase):
             "priced": True,
         }
 
+    @staticmethod
+    def _codex_row(ts: str, rid: str, session: str = "thread_1") -> dict:
+        return {
+            "t": ts,
+            "agent": "codex",
+            "session": session,
+            "model": "gpt-6.2-sol",
+            "response_id": rid,
+            "in": 100,
+            "cache_read": 0,
+            "out": 20,
+            "cost": 0.001,
+            "priced": True,
+        }
+
     def test_incremental_cursor_advances_and_avoids_rescanning_old_pages(self):
         run1_pages = {
             0: {
@@ -210,7 +225,10 @@ class MagpieCursorTests(unittest.TestCase):
             pagination.update(truncated=False, reason=None, pages=1)
             return []
 
-        with patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch):
+        with (
+            patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch),
+            patch.object(ledger, "DEFAULT_DIRECT_USAGE_LOG", self.direct_log),
+        ):
             self._collect(since_day="2026-12-08", incremental=True)
             with patch.object(ledger, "discover_pika_sessions", return_value=self.index):
                 ledger.main(["--db", str(self.db), "collect", "--since", ledger.DEFAULT_SINCE_DAY, "--no-quota"])
@@ -219,9 +237,12 @@ class MagpieCursorTests(unittest.TestCase):
         self.assertEqual(seen[1], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))
         self.assertEqual(seen[2], datetime(2026, 12, 8, 4, 59, tzinfo=timezone.utc))
 
-    def test_time_budget_stops_pagination_and_persists_partial_rows(self):
-        def open_page(req, timeout=10.0):
+    def test_time_budget_stops_pagination_and_resumes_from_saved_offset(self):
+        run1_offsets: list[int] = []
+
+        def open_run1(req, timeout=10.0):
             offset = int(parse_qs(urlparse(req.full_url).query)["offset"][0])
+            run1_offsets.append(offset)
             return BytesIO(
                 json.dumps({"rows": [self._mp_row("2026-12-06T10:00:00Z", f"r_{offset}")], "has_more": True}).encode()
             )
@@ -230,31 +251,42 @@ class MagpieCursorTests(unittest.TestCase):
             patch.object(magpie_cursor.urllib.request, "build_opener") as opener,
             patch.object(magpie_cursor.time, "monotonic", side_effect=[0.0, 0.2, 1.5]),
         ):
-            opener.return_value.open.side_effect = open_page
+            opener.return_value.open.side_effect = open_run1
             res = self._collect(max_magpie_seconds=1.0)
+        self.assertEqual(run1_offsets, [0])
         self.assertTrue(res["magpie_pagination"]["truncated"])
         self.assertEqual(res["magpie_pagination"]["reason"], "time_budget")
         self.assertEqual(res["inserted_events"], 1)
         self.assertIsNone(magpie_cursor.read_magpie_cursor(self.db, ledger.DEFAULT_SINCE_DAY))
+        self.assertEqual(magpie_cursor.read_magpie_resume_offset(self.db, ledger.DEFAULT_SINCE_DAY), 1)
+
+        run2_offsets: list[int] = []
+
+        def open_run2(req, timeout=10.0):
+            offset = int(parse_qs(urlparse(req.full_url).query)["offset"][0])
+            run2_offsets.append(offset)
+            return BytesIO(
+                json.dumps({"rows": [self._mp_row("2026-12-06T08:00:00Z", f"r_{offset}")], "has_more": False}).encode()
+            )
+
+        with patch.object(magpie_cursor.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = open_run2
+            res2 = self._collect(max_magpie_seconds=10.0)
+        self.assertEqual(run2_offsets, [1])
+        self.assertFalse(res2["magpie_pagination"]["truncated"])
+        self.assertEqual((res2["inserted_events"], res2["total_ledger_events"]), (1, 2))
+        self.assertEqual(magpie_cursor.read_magpie_resume_offset(self.db, ledger.DEFAULT_SINCE_DAY), 0)
+        self.assertEqual(
+            magpie_cursor.read_magpie_cursor(self.db, ledger.DEFAULT_SINCE_DAY),
+            datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc),
+        )
 
     def test_cursor_capped_at_discovery_started_at_for_new_sessions(self):
         t_discovery = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
-        new_session_row = {
-            "t": "2026-12-06T10:05:00Z",
-            "agent": "codex",
-            "session": "new_thread",
-            "model": "gpt-6.2-sol",
-            "response_id": "codex_new",
-            "in": 100,
-            "cache_read": 0,
-            "out": 20,
-            "cost": 0.001,
-            "priced": True,
-        }
+        new_session_row = self._codex_row("2026-12-06T10:05:00Z", "codex_new", "new_thread")
 
-        def fake_fetch(*, magpie_url, since_dt=None, pagination=None, **_kw):
-            pagination.update(truncated=False, reason=None, pages=1)
-            return [new_session_row]
+        def open_page(req, timeout=10.0):
+            return BytesIO(json.dumps({"rows": [new_session_row], "has_more": False}).encode())
 
         class FixedDatetime(datetime):
             @classmethod
@@ -264,8 +296,9 @@ class MagpieCursorTests(unittest.TestCase):
         with (
             patch.object(ledger, "datetime", FixedDatetime),
             patch.object(ledger, "discover_pika_sessions", return_value=self.index),
-            patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch),
+            patch.object(magpie_cursor.urllib.request, "build_opener") as opener,
         ):
+            opener.return_value.open.side_effect = open_page
             r1 = ledger.collect_all(db_path=self.db, include_quota=False, direct_usage_log=self.direct_log)
         self.assertEqual(r1["inserted_events"], 0)
         self.assertEqual(magpie_cursor.read_magpie_cursor(self.db, ledger.DEFAULT_SINCE_DAY), t_discovery)
@@ -279,10 +312,14 @@ class MagpieCursorTests(unittest.TestCase):
         )
         with (
             patch.object(ledger, "discover_pika_sessions", return_value=updated_index),
-            patch.object(ledger, "fetch_magpie_usage_rows", side_effect=fake_fetch),
+            patch.object(magpie_cursor.urllib.request, "build_opener") as opener,
         ):
+            opener.return_value.open.side_effect = open_page
             r2 = ledger.collect_all(db_path=self.db, include_quota=False, direct_usage_log=self.direct_log)
         self.assertEqual(r2["inserted_events"], 1)
+        with closing(ledger.open_ledger_db(self.db)) as con:
+            keys = [row[0] for row in con.execute("SELECT event_key FROM usage_events ORDER BY event_key").fetchall()]
+        self.assertEqual(keys, ["magpie:codex_new"])
 
     def test_explicit_non_default_since_day_ignores_existing_cursor(self):
         with closing(ledger.open_ledger_db(self.db)) as con, con:
@@ -299,18 +336,7 @@ class MagpieCursorTests(unittest.TestCase):
         self.assertEqual(seen[0], datetime(2025, 12, 31, 16, 0, tzinfo=timezone.utc))
 
     def test_incomplete_session_discovery_does_not_advance_cursor(self):
-        codex_row = {
-            "t": "2026-12-06T10:00:00Z",
-            "agent": "codex",
-            "session": "thread_1",
-            "model": "gpt-6.2-sol",
-            "response_id": "codex_1",
-            "in": 100,
-            "cache_read": 0,
-            "out": 20,
-            "cost": 0.001,
-            "priced": True,
-        }
+        codex_row = self._codex_row("2026-12-06T10:00:00Z", "codex_1")
         ds_row = self._mp_row("2026-12-06T10:05:00Z", "ds_1")
         seen: list[datetime | None] = []
 
@@ -425,6 +451,36 @@ class MagpieCursorTests(unittest.TestCase):
             rows = ledger.fetch_magpie_usage_rows(page_size=1, pagination=info)
         self.assertEqual(len(rows), 65)
         self.assertEqual(info, {"truncated": False, "reason": None, "pages": 65})
+
+    def test_discover_pika_sessions_handles_conversation_summaries_errors(self):
+        agy_dir = self.root / "agy"
+        agy_dir.mkdir()
+        summary_db = agy_dir / "conversation_summaries.db"
+
+        def discover():
+            return ledger.discover_pika_sessions(
+                orca_db_dir=self.root / "orca",
+                agy_cli_dir=agy_dir,
+                chats_payload={"result": {"chats": []}},
+                work_payload={"result": {"items": []}},
+            )
+
+        summary_db.write_text("not a sqlite database")
+        self.assertFalse(discover().complete)
+
+        summary_db.unlink()
+        with closing(sqlite3.connect(summary_db)) as con, con:
+            con.execute("CREATE TABLE other_table (id TEXT)")
+        self.assertFalse(discover().complete)
+
+        summary_db.unlink()
+        with closing(sqlite3.connect(summary_db)) as con, con:
+            con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, parent_conversation_id TEXT)")
+        self.assertTrue(discover().complete)
+
+        with closing(sqlite3.connect(summary_db)) as con, con:
+            con.execute("CREATE TABLE conversation_parents (conversation_id TEXT)")
+        self.assertFalse(discover().complete)
 
     def test_write_magpie_cursor_never_rewinds(self):
         with closing(ledger.open_ledger_db(self.db)) as con, con:
