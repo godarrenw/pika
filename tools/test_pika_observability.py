@@ -282,6 +282,32 @@ class ObservabilityTests(unittest.TestCase):
         self.assertNotIn("sk-fake", raw)
         self.assertIsNone(obs.current_trace_id())
 
+    def test_span_normalizes_transport_diagnostic_codes_without_relaxing_label_redaction(self):
+        logger = self.logger()
+
+        class TransportError(RuntimeError):
+            def __init__(self, diagnostic):
+                super().__init__("transport failed")
+                self.diagnostic = diagnostic
+
+        for raw_diag, expected_diag in (
+            ("code=12345", "code:12345"),
+            ("http=429", "http:429"),
+            ("invalid_receipt:http=502", "invalid_receipt:http:502"),
+            ("token=secret_value", None),
+            ("code=abc", None),
+        ):
+            with self.subTest(diagnostic=raw_diag):
+                with self.assertRaises(TransportError):
+                    with logger.span("progress.card"):
+                        raise TransportError(raw_diag)
+
+        records = self.records(logger.path)
+        self.assertEqual(
+            [record["summary"].get("diagnostic") for record in records],
+            ["code:12345", "http:429", "invalid_receipt:http:502", None, None],
+        )
+
     def test_ticket_trace_cache_propagates_across_threads(self):
         logger = self.logger("bridge-progress")
         obs.remember_ticket_trace("t_cross_thread", "trace-cross-99")

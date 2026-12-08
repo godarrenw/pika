@@ -76,6 +76,7 @@ _SECRET = re.compile(
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.)"
 )
 _ARCHIVE_SUFFIX = re.compile(r"\.([1-9]\d*)\Z")
+_DIAG_CODE = re.compile(r"\b(code|http)=(\d+)\b")
 _CONTEXT = ContextVar("pika_span", default=None)
 _TICKET_TRACES, _TICKET_TRACE_LOCK = OrderedDict(), threading.Lock()
 _READ_FLAGS, _WRITE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR
@@ -400,7 +401,7 @@ class Observability:
             if isinstance(exc, OSError) and exc.errno:
                 emit_inputs.setdefault("reason", errno.errorcode.get(exc.errno, f"errno_{exc.errno}"))
             if diag := getattr(exc, "diagnostic", None):
-                emit_inputs.setdefault("diagnostic", diag)
+                emit_inputs.setdefault("diagnostic", _DIAG_CODE.sub(r"\1:\2", diag) if type(diag) is str else diag)
             if type(status := getattr(exc, "status_code", None)) is int:
                 emit_inputs.setdefault("status_code", status)
             raise
