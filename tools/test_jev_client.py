@@ -461,25 +461,20 @@ class JevClientTests(unittest.TestCase):
         )
         self.assertEqual((banter["actionable"], banter["category"], banter["source"]), (False, "casual_ack", "gemini"))
 
-        for vote in (
-            banter_vote,
-            delivery_vote,
-            {
-                "backend": "gemini",
-                "answers": {
-                    "needs_owner_action": {"noul": 0.14},
-                    "is_resolved_delivery": {"noul": 0.96},
-                    "category": {"choice": "casual_ack", "confidence": 0.80},
-                },
+        override_vote = {
+            "backend": "gemini",
+            "answers": {
+                "needs_owner_action": {"noul": 0.14},
+                "is_resolved_delivery": {"noul": 0.96},
+                "category": {"choice": "casual_ack", "confidence": 0.80},
             },
-        ):
-            res = self.triage(
-                "给我发一下最新版本",
-                chat_type="p2p",
-                reasons=["重要联系人", "私聊提问"],
-                decide=Mock(return_value=vote),
-            )
-            self.assertTrue(res["actionable"])
+        }
+        for text in ("给我发一下最新版本", "先把报告完成了再下班"):
+            for vote in (banter_vote, delivery_vote, override_vote):
+                res = self.triage(
+                    text, chat_type="p2p", reasons=["重要联系人", "私聊提问"], decide=Mock(return_value=vote)
+                )
+                self.assertTrue(res["actionable"])
 
         for fulfilled_text in ("https://example.com/release", "已确认，没问题", "已完成，结果在附件"):
             fulfilled = self.triage(
