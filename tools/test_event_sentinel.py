@@ -686,13 +686,9 @@ class SentinelTests(unittest.TestCase):
             redirect_stderr(io.StringIO()) as stderr,
         ):
             self.watch(2, "--dispatch")
-        collect.assert_called_once_with(
-            [nerve.sys.executable, "-B", str(nerve.HOME / "tools/pika_usage_ledger.py"), "collect", "--json"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=120,
-        )
+        script = str(nerve.HOME / "tools/pika_usage_ledger.py")
+        cmd = [nerve.sys.executable, "-B", script, "collect", "--max-magpie-seconds", "90", "--json"]
+        collect.assert_called_once_with(cmd, capture_output=True, text=True, check=True, timeout=120)
         self.assertEqual(heartbeat.call_count, 2)
         self.assertTrue(all(call.kwargs["last_scan_ok"] for call in heartbeat.call_args_list))
         records = [json.loads(line) for line in stderr.getvalue().splitlines()]

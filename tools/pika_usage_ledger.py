@@ -25,12 +25,13 @@ import sqlite3
 import subprocess
 import sys
 from typing import Any, Iterator
-from urllib.parse import urlencode
-import urllib.request
+import urllib.request  # noqa: F401
 
 if __package__:
+    from . import magpie_cursor
     from .private_config import HOME
 else:
+    import magpie_cursor
     from private_config import HOME
 
 BEIJING = timezone(timedelta(hours=8))
@@ -72,6 +73,7 @@ class AttributionIndex:
     native_to_orca: dict[str, str]  # native_id / conv_id / thread_id -> orca_session_id
     native_role: dict[str, str]  # native_id -> attribution role (pika_chat/pika_worker/pika_subagent)
     agy_conversations: dict[str, str]  # conv_id -> attribution role
+    complete: bool = True
 
 
 def normalize_model_name(raw: str | None) -> str:
@@ -222,6 +224,7 @@ def open_ledger_db(path: Path = DEFAULT_LEDGER_DB) -> sqlite3.Connection:
         BEGIN SELECT RAISE(IGNORE); END;
         """
     )
+    magpie_cursor.ensure_cursor_table(con)
     # Install both summaries and backfill existing ledgers once, under the same writer lock.
     with con:
         con.execute("BEGIN IMMEDIATE")
@@ -307,6 +310,7 @@ def discover_pika_sessions(
     """Resolve all Orca chats, workers, native handles, and recursive Antigravity subagents for Pika."""
     orca_sessions: dict[str, str] = {}
     dispatch_ids: set[str] = set()
+    discovery_complete = True
 
     chats = (
         chats_payload
@@ -318,6 +322,8 @@ def discover_pika_sessions(
             cid = item.get("id")
             if isinstance(cid, str) and cid.strip():
                 orca_sessions[cid.strip()] = "pika_chat"
+    elif chats_payload is None:
+        discovery_complete = False
 
     work = work_payload if work_payload is not None else _run_json_command([orca_bin, "bot", "work", "list", "--json"])
     if work and isinstance(work.get("result"), dict):
@@ -325,9 +331,12 @@ def discover_pika_sessions(
             did = item.get("dispatchId")
             if isinstance(did, str) and did.strip():
                 dispatch_ids.add(did.strip())
+    elif work_payload is None:
+        discovery_complete = False
 
     # Expand workers recursively via orchestration.db dispatch_contexts
-    orch_con = _open_readonly_sqlite(orca_db_dir / "orchestration.db")
+    orch_db = orca_db_dir / "orchestration.db"
+    orch_con = _open_readonly_sqlite(orch_db)
     if orch_con is not None:
         with closing(orch_con):
             try:
@@ -337,6 +346,7 @@ def discover_pika_sessions(
                 ).fetchall()
             except sqlite3.Error:
                 rows = []
+                discovery_complete = False
             # Dispatch and session IDs have separate namespaces. Each key is expanded once.
             by_dispatch = defaultdict(list)
             by_creator = defaultdict(list)
@@ -361,12 +371,16 @@ def discover_pika_sessions(
                         orca_sessions[assignee] = "pika_worker"
                         pending.append((by_creator, assignee))
 
+    elif orch_db.exists():
+        discovery_complete = False
+
     # Resolve Orca session IDs -> native provider IDs (including /clear replacement chains)
     native_to_orca: dict[str, str] = {}
     native_role: dict[str, str] = {}
     agy_conversations: dict[str, str] = {}
 
-    domain_con = _open_readonly_sqlite(orca_db_dir / "agent-session-domain.db")
+    domain_db = orca_db_dir / "agent-session-domain.db"
+    domain_con = _open_readonly_sqlite(domain_db)
     if domain_con is not None:
         with closing(domain_con):
             try:
@@ -375,6 +389,7 @@ def discover_pika_sessions(
                 ).fetchall()
             except sqlite3.Error:
                 records = []
+                discovery_complete = False
 
             parsed_records: dict[str, tuple[str | None, dict[str, Any]]] = {}
             for row in records:
@@ -424,34 +439,36 @@ def discover_pika_sessions(
                     native_role.setdefault(nid, role)
                     if agent_hint == "antigravity" or (agy_cli_dir / "brain" / nid).exists():
                         agy_conversations.setdefault(nid, role)
+    elif domain_db.exists():
+        discovery_complete = False
 
     # Expand recursive Antigravity subagents via conversation_summaries.db
-    summary_con = _open_readonly_sqlite(agy_cli_dir / "conversation_summaries.db")
+    summary_db = agy_cli_dir / "conversation_summaries.db"
+    summary_con = _open_readonly_sqlite(summary_db)
     if summary_con is not None:
         with closing(summary_con):
             children: dict[str, list[str]] = defaultdict(list)
-            for sql in (
-                "SELECT conversation_id, parent_conversation_id FROM conversation_summaries "
-                "WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
-                "SELECT conversation_id, parent_id FROM conversation_parents "
-                "WHERE parent_id IS NOT NULL AND parent_id != ''",
-            ):
+            try:
+                tables = {r[0] for r in summary_con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            except sqlite3.Error:
+                tables = set()
+                discovery_complete = False
+            specs = [("conversation_summaries", "parent_conversation_id")]
+            if "conversation_parents" in tables:
+                specs.append(("conversation_parents", "parent_id"))
+            for tbl, col in specs:
                 try:
-                    for row in summary_con.execute(sql):
-                        cid = (row[0] or "").strip()
-                        pid = (row[1] or "").strip()
-                        if cid and pid:
-                            children[pid].append(cid)
+                    sql = f"SELECT conversation_id, {col} FROM {tbl} WHERE {col} IS NOT NULL AND {col} != ''"
+                    for cid, pid in summary_con.execute(sql):
+                        if (c := (cid or "").strip()) and (p := (pid or "").strip()):
+                            children[p].append(c)
                 except sqlite3.Error:
-                    pass
+                    discovery_complete = False
             _expand_subagents(children, agy_conversations, native_role, native_to_orca)
+    elif summary_db.exists():
+        discovery_complete = False
 
-    return AttributionIndex(
-        orca_sessions=orca_sessions,
-        native_to_orca=native_to_orca,
-        native_role=native_role,
-        agy_conversations=agy_conversations,
-    )
+    return AttributionIndex(orca_sessions, native_to_orca, native_role, agy_conversations, discovery_complete)
 
 
 class JsonlScan:
@@ -587,62 +604,9 @@ def collect_antigravity_transcripts(
     return events
 
 
-def fetch_magpie_usage_rows(
-    *,
-    magpie_url: str = DEFAULT_MAGPIE_URL,
-    since_dt: datetime | None = None,
-    page_size: int = 500,
-    max_pages: int = 60,
-    timeout: float = 10.0,
-    pagination: dict | None = None,
-) -> list[dict[str, Any]]:
+def fetch_magpie_usage_rows(*, magpie_url: str = DEFAULT_MAGPIE_URL, **kwargs: Any) -> list[dict[str, Any]]:
     """Fetch recent usage rows from local Magpie API with --noproxy semantics and early stop."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    collected: list[dict[str, Any]] = []
-    offset = 0
-    reason = None
-    pages = 0
-    for _ in range(max_pages):
-        query = urlencode({"period": "30d", "limit": page_size, "offset": offset})
-        req = urllib.request.Request(f"{magpie_url}?{query}")
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                data = json.load(resp)
-        except (OSError, ValueError):
-            reason = "fetch_error"
-            break
-        pages += 1
-        rows = data.get("rows") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            reason = "invalid_response"
-            break
-        more = data.get("has_more", data.get("hasMore"))
-        total = data.get("total")
-        if type(more) is not bool and type(total) is int:
-            more = offset + len(rows) < total
-        if not rows:
-            if more is True:
-                reason = "empty_page"
-            break
-        reached_cutoff = False
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            dt = parse_timestamp(row.get("t"))
-            if since_dt is not None and dt is not None and dt < since_dt:
-                reached_cutoff = True
-                continue
-            collected.append(row)
-        if reached_cutoff or more is False or (more is not True and len(rows) < page_size):
-            break
-        offset += len(rows)
-    else:
-        reason = "page_limit"
-    if pagination is not None:
-        pagination.update(truncated=reason is not None, reason=reason, pages=pages)
-    elif reason:
-        print(f"Magpie usage incomplete ({reason}, {pages} pages)", file=sys.stderr)
-    return collected
+    return magpie_cursor.fetch_magpie_usage_rows(magpie_url=magpie_url, parse_ts=parse_timestamp, **kwargs)
 
 
 def collect_magpie_events(
@@ -904,13 +868,19 @@ def collect_all(
     orca_db_dir: Path = DEFAULT_ORCA_DB_DIR,
     agy_cli_dir: Path = DEFAULT_AGY_CLI_DIR,
     magpie_url: str = DEFAULT_MAGPIE_URL,
-    direct_usage_log: Path = DEFAULT_DIRECT_USAGE_LOG,
+    direct_usage_log: Path | None = None,
     chats_payload: dict[str, Any] | None = None,
     work_payload: dict[str, Any] | None = None,
     magpie_rows: list[dict[str, Any]] | None = None,
     quota_payload: dict[str, Any] | None = None,
+    incremental: bool | None = None,
+    max_magpie_seconds: float | None = None,
 ) -> dict[str, Any]:
+    if direct_usage_log is None:
+        direct_usage_log = DEFAULT_DIRECT_USAGE_LOG
     since_dt = datetime.fromisoformat(f"{since_day}T00:00:00+08:00").astimezone(timezone.utc)
+    use_cursor = (since_day == DEFAULT_SINCE_DAY) if incremental is None else incremental
+    discovery_started_at = datetime.now(timezone.utc)
     index = discover_pika_sessions(
         orca_bin=orca_bin,
         orca_db_dir=orca_db_dir,
@@ -919,11 +889,20 @@ def collect_all(
         work_payload=work_payload,
     )
     pagination = {"truncated": False, "reason": None, "pages": 0}
-    rows = (
-        magpie_rows
-        if magpie_rows is not None
-        else fetch_magpie_usage_rows(magpie_url=magpie_url, since_dt=since_dt, pagination=pagination)
-    )
+    if magpie_rows is not None:
+        rows, cursor_dt = magpie_rows, None
+    else:
+        rows, cursor_dt = magpie_cursor.fetch_incremental_magpie(
+            db_path,
+            since_day,
+            since_dt,
+            default_since_day=DEFAULT_SINCE_DAY,
+            incremental=use_cursor,
+            fetch_fn=fetch_magpie_usage_rows,
+            magpie_url=magpie_url,
+            pagination=pagination,
+            max_seconds=max_magpie_seconds,
+        )
     mp_events = collect_magpie_events(index, rows, since_dt=since_dt)
     snapshots = capture_agy_quota_snapshot(agy_bin=agy_bin, payload=quota_payload) if include_quota else []
 
@@ -935,6 +914,17 @@ def collect_all(
         ds_events = collect_direct_deepseek_events(usage_log_path=direct_usage_log, since_dt=since_dt, scan=scan)
         inserted = upsert_usage_events(con, tx_events + mp_events + ds_events)
         snaps_inserted = insert_quota_snapshots(con, snapshots)
+        if magpie_rows is None:
+            magpie_cursor.commit_magpie_cursor(
+                con,
+                since_day,
+                rows,
+                cursor_dt,
+                pagination,
+                parse_timestamp,
+                discovery_complete=index.complete,
+                cursor_ceiling=discovery_started_at,
+            )
         total_events = con.execute("SELECT COALESCE(SUM(calls), 0) FROM usage_rollup_day").fetchone()[0]
 
     return {
@@ -1121,7 +1111,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_collect = sub.add_parser("collect", help="Collect incremental or backfill usage + quota snapshot")
-    p_collect.add_argument("--since", default=DEFAULT_SINCE_DAY, help="Start Beijing date YYYY-MM-DD")
+    p_collect.add_argument("--since", default=None, help=f"Backfill start Beijing date (default: {DEFAULT_SINCE_DAY})")
+    p_collect.add_argument("--max-magpie-seconds", type=float, default=None, help="Magpie pagination time budget")
     p_collect.add_argument("--no-quota", action="store_true", help="Skip agy usage --json snapshot")
     p_collect.add_argument("--json", action="store_true", dest="as_json")
 
@@ -1143,7 +1134,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"archived_events": count}))
         return 0
     if args.cmd == "collect":
-        result = collect_all(db_path=args.db, since_day=args.since, include_quota=not args.no_quota)
+        result = collect_all(
+            db_path=args.db,
+            since_day=args.since or DEFAULT_SINCE_DAY,
+            include_quota=not args.no_quota,
+            incremental=args.since is None,
+            max_magpie_seconds=args.max_magpie_seconds,
+        )
         if args.as_json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
