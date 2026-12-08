@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import pika_doctor as doctor
+from tools import runtime_hygiene as hygiene
 from tools import sqlite_utils as sql
 from tools import state_files as files
 
@@ -177,6 +178,23 @@ class PrivatePermissionsTests(unittest.TestCase):
                 info = lock_file.stat()
                 self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
                 self.assertEqual(info.st_ino, original_ino)
+
+    def test_hygiene_tightens_many_sibling_directories(self):
+        parent = self.private / "siblings"
+        parent.mkdir(mode=0o755)
+        for idx in range(250):
+            sub = parent / f"dir-{idx:03d}"
+            sub.mkdir(mode=0o755)
+            sub.chmod(0o755)
+            leaf = sub / "state.json"
+            leaf.write_text("{}", encoding="utf-8")
+            leaf.chmod(0o644)
+
+        report = hygiene.run_hygiene_cycle(private_dir=self.private, media_dir=self.private / "media", reap_orca=False)
+        self.assertEqual(report["errors"], {})
+        self.assertIn("siblings/dir-000/state.json", report["tightened_permissions"])
+        self.assertIn("siblings/dir-249/state.json", report["tightened_permissions"])
+        self.assertEqual(stat.S_IMODE((parent / "dir-249" / "state.json").stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

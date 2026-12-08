@@ -385,17 +385,19 @@ class RuntimeHygieneTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
 
     def test_hygiene_tightens_deep_directory_chain_without_recursion_error(self):
+        import resource
         import stat
         import sys
 
         self.bridge.chmod(0o600)
         self.private.chmod(0o700)
         depth = sys.getrecursionlimit() + 50
-        cur = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        cur = os.open(self.private, dir_flags)
         try:
             for _ in range(depth):
                 os.mkdir("d", mode=0o755, dir_fd=cur)
-                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                nxt = os.open("d", dir_flags, dir_fd=cur)
                 os.fchmod(nxt, 0o755)
                 os.close(cur)
                 cur = nxt
@@ -408,44 +410,68 @@ class RuntimeHygieneTests(unittest.TestCase):
             os.close(cur)
 
         def cleanup_deep_chain():
-            fds = []
             try:
-                fd = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                cur_fd = os.open(self.private, dir_flags)
             except FileNotFoundError:
                 return
-            fds.append(fd)
+            actual_depth = 0
             try:
                 for _ in range(depth):
                     try:
-                        nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1])
+                        nxt_fd = os.open("d", dir_flags, dir_fd=cur_fd)
                     except FileNotFoundError:
                         break
-                    fds.append(nxt)
-                if len(fds) > 1:
+                    os.close(cur_fd)
+                    cur_fd = nxt_fd
+                    actual_depth += 1
+                if actual_depth > 0:
                     try:
-                        os.unlink("leaf.json", dir_fd=fds[-1])
+                        os.unlink("leaf.json", dir_fd=cur_fd)
                     except FileNotFoundError:
                         pass
-                while len(fds) > 1:
-                    os.close(fds.pop())
-                    os.rmdir("d", dir_fd=fds[-1])
             finally:
-                for fd in fds:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                os.close(cur_fd)
+
+            for level in range(actual_depth - 1, -1, -1):
+                try:
+                    parent_fd = os.open(self.private, dir_flags)
+                except FileNotFoundError:
+                    return
+                try:
+                    for _ in range(level):
+                        nxt_fd = os.open("d", dir_flags, dir_fd=parent_fd)
+                        os.close(parent_fd)
+                        parent_fd = nxt_fd
+                    os.rmdir("d", dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(parent_fd)
 
         self.addCleanup(cleanup_deep_chain)
 
-        report = self.cycle()
+        old_soft, old_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_soft = min(old_soft, 256)
+        lowered = False
+        if target_soft < old_soft:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, old_hard))
+                lowered = True
+            except (OSError, ValueError):
+                lowered = False
+        try:
+            report = self.cycle()
+        finally:
+            if lowered:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (old_soft, old_hard))
+
         self.assertEqual(report["errors"], {})
         leaf_rel = "/".join(["d"] * depth) + "/leaf.json"
         self.assertIn(leaf_rel, report["tightened_permissions"])
-        cur = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        cur = os.open(self.private, dir_flags)
         try:
             for _ in range(depth):
-                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                nxt = os.open("d", dir_flags, dir_fd=cur)
                 os.close(cur)
                 cur = nxt
             self.assertEqual(stat.S_IMODE(os.fstat(cur).st_mode), 0o700)

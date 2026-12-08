@@ -298,7 +298,32 @@ def _tighten_private_permissions(private, dry_run, errors=None):
                 _record_error(rel, exc)
         return child_names
 
+    max_open_stack_fds = 16
     stack = []
+
+    def _open_frame_fd(frame_idx):
+        anchor = frame_idx
+        while anchor >= 0 and stack[anchor][0] is None:
+            anchor -= 1
+        if anchor < 0:
+            raise OSError(errno.EBADF, "missing anchor directory descriptor")
+        if anchor == frame_idx:
+            return stack[anchor][0], False
+        cur = stack[anchor][0]
+        opened = False
+        try:
+            for pos in range(anchor + 1, frame_idx + 1):
+                nxt = os.open(stack[pos][4], dir_flags, dir_fd=cur)
+                if opened:
+                    os.close(cur)
+                cur = nxt
+                opened = True
+            return cur, True
+        except BaseException:
+            if opened:
+                os.close(cur)
+            raise
+
     try:
         try:
             if state_files.tighten_fd(root_fd, 0o700, is_dir=True, dry_run=dry_run):
@@ -310,25 +335,40 @@ def _tighten_private_permissions(private, dry_run, errors=None):
         except OSError as exc:
             _record_error(".", exc)
             root_children = []
-        stack.append([root_fd, "", root_children, 0])
+        stack.append([root_fd, "", root_children, 0, ""])
         root_fd = None
 
         while stack:
             frame = stack[-1]
-            dir_fd, prefix, child_names, idx = frame
+            dir_fd, prefix, child_names, idx, _ = frame
             if idx >= len(child_names):
                 stack.pop()
-                os.close(dir_fd)
+                if dir_fd is not None:
+                    os.close(dir_fd)
                 continue
             name = child_names[idx]
             frame[3] = idx + 1
             rel = name if not prefix else f"{prefix}/{name}"
+            parent_idx = len(stack) - 1
             try:
-                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                parent_fd, close_parent_fd = _open_frame_fd(parent_idx)
             except OSError as exc:
                 if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                    _record_error(rel, exc)
+                    _record_error(prefix or ".", exc)
+                stack.pop()
+                if frame[0] is not None:
+                    os.close(frame[0])
                 continue
+            try:
+                try:
+                    child_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                        _record_error(rel, exc)
+                    continue
+            finally:
+                if close_parent_fd:
+                    os.close(parent_fd)
             try:
                 try:
                     if state_files.tighten_fd(child_fd, 0o700, is_dir=True, dry_run=dry_run):
@@ -341,7 +381,11 @@ def _tighten_private_permissions(private, dry_run, errors=None):
                     _record_error(rel, exc)
                     os.close(child_fd)
                     continue
-                stack.append([child_fd, rel, sub_children, 0])
+                if len(stack) >= max_open_stack_fds and frame[0] is not None:
+                    # Keep open ancestor descriptors bounded to a constant; stack[0] stays open as root anchor.
+                    os.close(frame[0])
+                    frame[0] = None
+                stack.append([child_fd, rel, sub_children, 0, name])
             except BaseException:
                 os.close(child_fd)
                 raise
@@ -352,11 +396,12 @@ def _tighten_private_permissions(private, dry_run, errors=None):
             except OSError:
                 pass
         while stack:
-            fd, _, _, _ = stack.pop()
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            fd, _, _, _, _ = stack.pop()
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     return sorted(tightened)
 
 
