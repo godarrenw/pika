@@ -121,6 +121,18 @@ class SessionErrorRecoveryTests(unittest.TestCase):
         self.assertNotEqual(self.sent[0][2], self.sent[1][2])
         self.delivery.assert_not_called()
 
+    def test_capacity_503_banner_waits_fifteen_seconds_and_retries(self):
+        capacity_banner = (
+            "⚠ Our servers are experiencing high traffic right now, please try again in a minute. "
+            "(UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen)"
+        )
+        self.history.return_value = _page(capacity_banner.replace("high traffic", "high\n\ttraffic"))
+        self.assertEqual(self._scan()["retried"], 0)
+        self.assertEqual(self._record(), ("network_error", "pending", 0))
+        self.assertEqual(self._scan(15)["retried"], 1)
+        self.assertEqual(self._record(), ("network_error", "retried", 1))
+        self.assertEqual([entry[:2] for entry in self.sent], [(SESSION, recovery.RETRY_TEXT)])
+
     def test_active_feishu_owner_route_and_recovery_fallback_are_excluded(self):
         with closing(sqlite3.connect(self.bridge_path)) as db, db:
             db.execute("INSERT INTO inbox VALUES ('live', 'claimed')")

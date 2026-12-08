@@ -39,7 +39,10 @@ FIELDS = (
     "updated_at",
 )
 REMINDER_FIELDS = {"lead_days", "next_remind_at"}
+OPTIONAL_FIELDS = REMINDER_FIELDS | {"aliases", "notes"}
 OPAQUE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_NAMED_SECRET = re.compile(r"(?i)^(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|akia|aiza|eyj)")
+_SLUG_SEGMENT = re.compile(r"[a-z0-9][a-z0-9_-]*")
 EXTRA_CREDENTIAL = re.compile(
     r"""-----\s*BEGIN\b[^\r\n]*PRIVATE[ \t]+KEY
     |\b(?:authorization|set.cookie|session[_ -]?id|session[_ -]?key|client[_ -]?secret
@@ -113,12 +116,13 @@ def contains_credentials(value, *, location=False):
     for match in playbooks.CREDENTIAL.finditer(normalized):
         candidate = match[0]
         # Give slash-separated paths the same checks on each component.
-        if (
-            not OPAQUE.fullmatch(candidate)
-            or "/" not in candidate
-            or any(playbooks.has_credentials(part) for part in candidate.split("/"))
-        ):
+        if not OPAQUE.fullmatch(candidate) or "/" not in candidate:
             return True
+        for part in candidate.split("/"):
+            if not playbooks.has_credentials(part):
+                continue
+            if not OPAQUE.fullmatch(part) or _NAMED_SECRET.match(part) or not _SLUG_SEGMENT.fullmatch(part):
+                return True
     return False
 
 
@@ -156,7 +160,7 @@ def text_list(values, *, location=False):
 
 
 def validate(record, project_id):
-    if not isinstance(record, dict) or set(record) - REMINDER_FIELDS != set(FIELDS) or record["id"] != project_id:
+    if not isinstance(record, dict) or set(record) - OPTIONAL_FIELDS != set(FIELDS) or record["id"] != project_id:
         raise ValueError("项目字段不完整或 ID 与文件名不一致")
     clean_text(record["name"])
     valid_status(record["status"])
@@ -166,6 +170,10 @@ def validate(record, project_id):
         raise ValueError("提前准备天数应为非负整数")
     if record.get("next_remind_at") is not None:
         reminder_datetime(record["next_remind_at"])
+    if "aliases" in record and record["aliases"] is not None:
+        text_list(record["aliases"])
+    if "notes" in record:
+        clean_text(record["notes"], optional=True, location=True)
     clean_text(record["owner"], optional=True)
     clean_text(record["next_action"], optional=True)
     for field in ("stakeholders", "workspace_paths", "blockers"):
