@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 
+import delivery_retry
 import progress_events
 import subworker_progress
 from tools import pika_observability, state_files
@@ -1649,6 +1650,7 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                 if not row:
                     continue
                 event = json.loads(row[0])
+                progress_events.remember_event_trace(ticket, event)
                 cfg = bridge.config()
                 if not bridge.accepts(event, cfg.get("group"), cfg.get("owner_dm"), event.get("_active_topic") is True):
                     continue
@@ -1877,6 +1879,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             return
         raw, card = row
         event = json.loads(raw)
+        progress_events.remember_event_trace(ticket, event)
         cfg = bridge.config()
         if not bridge.accepts(event, cfg.get("group"), cfg.get("owner_dm"), event.get("_active_topic") is True):
             return
@@ -1935,9 +1938,29 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             context = bridge.progress_context(db, ticket, event)
             db.commit()
             patch_started = time.monotonic()
-            bridge.progress.patch_card(
-                card, display_stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
-            )
+            retried = False
+            try:
+                res = bridge.progress.patch_card(
+                    card, display_stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
+                )
+                retried = isinstance(res, dict) and bool(res.get("retried"))
+            except BaseException as exc:
+                if delivery_retry.is_timeout_error(bridge, exc):
+                    meta = bridge.feishu_direct.last_operation_meta() if hasattr(bridge, "feishu_direct") else {}
+                    progress_events.record_quiet_update(
+                        bridge,
+                        activity,
+                        ticket,
+                        mid=card,
+                        stage=stage,
+                        live=live,
+                        rebound=rebound,
+                        duration_ms=(time.monotonic() - patch_started) * 1000,
+                        recovery_stages=UPSTREAM_BLUE_STAGES,
+                        retried=bool(meta.get("retried")),
+                        timed_out=True,
+                    )
+                raise
             progress_events.record_quiet_update(
                 bridge,
                 activity,
@@ -1948,6 +1971,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
                 rebound=rebound,
                 duration_ms=(time.monotonic() - patch_started) * 1000,
                 recovery_stages=UPSTREAM_BLUE_STAGES,
+                retried=retried,
             )
         db.execute(
             "UPDATE progress_cards SET ping_at=? WHERE ticket=?", (time.time() + bridge.progress.QUIET_SECONDS, ticket)
@@ -2008,6 +2032,7 @@ def _monitor_progress(bridge, wake, log):
                 event = json.loads(raw_event) if raw_event else {}
             except ValueError:
                 event = {}
+            progress_events.remember_event_trace(ticket, event)
             detailed = bool(bridge.progress_scope(event))
             try:
                 kwargs = {"detailed": True} if detailed else {}
@@ -2249,6 +2274,7 @@ def flush_finish(bridge, db, ticket):
         row
     )
     origin_event = json.loads(origin or raw or "{}")
+    progress_events.remember_event_trace(ticket, origin_event)
     title, summary = bridge.summarize_task_goal(db, ticket, origin_event)
     waiting = not replacement and bool(bridge.progress_live_pending(detail, plan, milestone))
     displayed = bridge.progress_live_display(detail, plan, milestone, translated, actions_text=actions_text)
@@ -2262,44 +2288,19 @@ def flush_finish(bridge, db, ticket):
             include_released=True,
         )
     )
-    started = time.monotonic()
-    try:
-        bridge.progress.patch_card(
-            mid,
-            text,
-            bridge.lark,
-            bridge.environment(),
-            finished=True,
-            ticket=ticket,
-            title=title,
-            header_template=color,
-            task_summary=summary,
-            totem_label=totem_label,
-            controls=bridge.progress_scope(origin_event) if _finished_controls(bridge, state, text) else None,
-            **displayed,
-        )
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        progress_events.emit_card_state(
-            bridge,
-            ticket=ticket,
-            outcome="finish_failed",
-            mid=mid,
-            phase="finish",
-            color=color,
-            error_type=type(exc).__name__,
-            duration_ms=(time.monotonic() - started) * 1000,
-            level="WARNING",
-        )
-        return False
-    progress_events.emit_card_state(
+    if not delivery_retry.patch_finish_card(
         bridge,
-        ticket=ticket,
-        outcome="finished",
-        mid=mid,
-        phase="finish",
-        color=color,
-        duration_ms=(time.monotonic() - started) * 1000,
-    )
+        ticket,
+        mid,
+        text,
+        color,
+        title=title,
+        task_summary=summary,
+        totem_label=totem_label,
+        controls=bridge.progress_scope(origin_event) if _finished_controls(bridge, state, text) else None,
+        **displayed,
+    ):
+        return False
     with db:
         updated = db.execute(
             """UPDATE progress_cards SET finish_pending=0,card=COALESCE(finish_replacement,card),

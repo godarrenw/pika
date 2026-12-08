@@ -1,6 +1,6 @@
 """Structured Pika logs. Callers supply event names and opaque correlation IDs."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -76,15 +76,56 @@ _SECRET = re.compile(
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.)"
 )
 _ARCHIVE_SUFFIX = re.compile(r"\.([1-9]\d*)\Z")
+_DIAG_CODE = re.compile(r"\b(code|http)=(\d+)\b")
 _CONTEXT = ContextVar("pika_span", default=None)
-_READ_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY
-_WRITE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR
+_TICKET_TRACES, _TICKET_TRACE_LOCK = OrderedDict(), threading.Lock()
+_READ_FLAGS, _WRITE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR
 
 
 def safe_label(value):
-    if type(value) is str and _LABEL.fullmatch(value) and not _SECRET.search(value):
-        return value
-    return None
+    return value if type(value) is str and _LABEL.fullmatch(value) and not _SECRET.search(value) else None
+
+
+def remember_ticket_trace(ticket, trace_id):
+    """Associate a sanitized ticket with its trace_id for cross-thread log correlation."""
+    st, sr = safe_label(ticket), safe_label(trace_id)
+    if not st or not sr:
+        return None
+    with _TICKET_TRACE_LOCK:
+        _TICKET_TRACES[st] = sr
+        _TICKET_TRACES.move_to_end(st)
+        if len(_TICKET_TRACES) > 1024:
+            _TICKET_TRACES.popitem(last=False)
+    return sr
+
+
+def lookup_ticket_trace(ticket):
+    """Return the remembered trace_id for a ticket, or None."""
+    st = safe_label(ticket)
+    if not st:
+        return None
+    with _TICKET_TRACE_LOCK:
+        if (sr := _TICKET_TRACES.get(st)) is not None:
+            _TICKET_TRACES.move_to_end(st)
+        return sr
+
+
+def current_trace_id():
+    """Return the active span trace_id, if any."""
+    cur = _CONTEXT.get()
+    return cur.get("trace_id") if isinstance(cur, dict) else None
+
+
+def bind_context(**correlation):
+    """Bind sanitized correlation fields onto the active span context."""
+    cur = _CONTEXT.get()
+    if not isinstance(cur, dict):
+        return {}
+    updated = {**cur, **{k: v for k in CORRELATION_FIELDS if (v := safe_label(correlation.get(k)))}}
+    _CONTEXT.set(updated)
+    if updated.get("ticket") and updated.get("trace_id"):
+        remember_ticket_trace(updated["ticket"], updated["trace_id"])
+    return dict(updated)
 
 
 def safe_summary(inputs):
@@ -310,6 +351,9 @@ class Observability:
             caller = sys._getframe(1)
             src = f"{os.path.basename(caller.f_code.co_filename)}:{caller.f_lineno}"
         inherited = _CONTEXT.get() or {}
+        resolved = {key: safe_label(correlation.get(key, inherited.get(key))) for key in CORRELATION_FIELDS}
+        if resolved.get("trace_id") is None and resolved.get("ticket"):
+            resolved["trace_id"] = lookup_ticket_trace(resolved["ticket"])
         record = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "level": level if level in _LEVELS else "INFO",
@@ -319,7 +363,7 @@ class Observability:
             "pid": os.getpid(),
             "thread": threading.get_ident(),
             "src": _safe_source(src),
-            **{key: safe_label(correlation.get(key, inherited.get(key))) for key in CORRELATION_FIELDS},
+            **resolved,
             "duration_ms": None,
             "summary": safe_summary(inputs),
         }
@@ -347,12 +391,19 @@ class Observability:
             parent_span_id=safe_label(parent_span_id) or parent.get("span_id"),
         )
         token = _CONTEXT.set(context)
-        started = time.monotonic_ns()
-        failed = False
+        started, failed, emit_inputs = time.monotonic_ns(), False, inputs
         try:
             yield dict(context)
-        except BaseException:
+        except BaseException as exc:
             failed = True
+            emit_inputs = {**(inputs if isinstance(inputs, dict) else {})}
+            emit_inputs.setdefault("error_type", type(exc).__name__)
+            if isinstance(exc, OSError) and exc.errno:
+                emit_inputs.setdefault("reason", errno.errorcode.get(exc.errno, f"errno_{exc.errno}"))
+            if diag := getattr(exc, "diagnostic", None):
+                emit_inputs.setdefault("diagnostic", _DIAG_CODE.sub(r"\1:\2", diag) if type(diag) is str else diag)
+            if type(status := getattr(exc, "status_code", None)) is int:
+                emit_inputs.setdefault("status_code", status)
             raise
         finally:
             try:
@@ -361,7 +412,7 @@ class Observability:
                     level="ERROR" if failed else "INFO",
                     outcome="error" if failed else "ok",
                     src=source,
-                    inputs=inputs,
+                    inputs=emit_inputs,
                     duration_ms=(time.monotonic_ns() - started) / 1_000_000,
                 )
             finally:

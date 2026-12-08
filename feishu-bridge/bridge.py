@@ -197,9 +197,12 @@ _config_cache = bridge_store.ConfigCache()
 _runtime_log = None
 
 
-def runtime_span(event, **fields):
+def runtime_span(event, *, payload=None, **fields):
     if _runtime_log is None:
         return contextlib.nullcontext({})
+    if isinstance(payload, dict):
+        event_id, message_id = frame_identity(payload), payload.get("message_id")
+        fields = {"trace_id": event_id or message_id, "event_id": event_id, "message_id": message_id, **fields}
     return _runtime_log.span(event, **fields)
 
 
@@ -742,6 +745,7 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
     if not isinstance(event, dict) or event.get("sender_type") != "user":
         return False
     event = {key: value for key, value in event.items() if not key.startswith("_")}
+    pika_observability.bind_context(message_id=event.get("message_id"))
     if not isinstance(event.get("message_type"), str) or event["message_type"] not in media.SUPPORTED_TYPES:
         return False
     if event["message_type"] != "text" and not isinstance(event.get("content"), str):
@@ -797,6 +801,9 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
         saved["reply_to"] = event["parent_id"]
     if saved["chat_id"] == inbox_cards.INBOX_CHAT_ID and not saved.get("root_id") and saved.get("reply_to"):
         saved["root_id"] = saved["reply_to"]
+    trace_id = pika_observability.current_trace_id() or frame_identity(event) or event.get("message_id")
+    if isinstance(trace_id, str) and trace_id:
+        saved["_trace_id"] = trace_id
     with db:
         ticket = secrets.token_hex(24)
         added = db.execute(
@@ -804,6 +811,7 @@ def record_live(db, event, group, start_ms, owner_dm=False, staging=False, *, re
             (ticket, event["message_id"], json.dumps(saved), "intake" if staging else "queued"),
         )
         if added.rowcount:
+            pika_observability.bind_context(message_id=event.get("message_id"), ticket=ticket)
             conversation.register(db, ticket, saved, OWNER_SCOPE)
             if can_activate_topic(event):
                 conversation.activate(db, saved)
@@ -5222,15 +5230,7 @@ def intake_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS inbox_media_slots ON inbox(state,media_lease_until)")
 
 
-def frame_identity(payload):
-    header = payload.get("header")
-    event = payload.get("event")
-    event_id = (
-        (header.get("event_id") if isinstance(header, dict) else None)
-        or payload.get("event_id")
-        or (event.get("event_id") if isinstance(event, dict) else None)
-    )
-    return event_id if isinstance(event_id, str) and event_id else None
+frame_identity = progress_monitor.progress_events.frame_identity
 
 
 def dead_letter_payload(error, attempts):
@@ -5309,16 +5309,17 @@ def run_aux_action(db, kind, payload, execute):
 
 def receive_message_frame(event, start, wake):
     check_intake()
-    with runtime_span("message", trace_id=frame_identity(event) or event.get("message_id")):
-        with resident_bridge(deadline=time.monotonic() + _FRAME_DEADLINE) as conn:
-            accept_message(conn, event, start, wake)
+    with runtime_span("message", payload=event), resident_bridge(deadline=time.monotonic() + _FRAME_DEADLINE) as conn:
+        accept_message(conn, event, start, wake)
 
 
 def accept_aux_frame(kind, payload):
     check_intake()
-    with runtime_span("aux_intake", trace_id=frame_identity(payload)):
-        with resident_bridge(deadline=time.monotonic() + _FRAME_DEADLINE) as conn:
-            persist_frame(conn, kind, payload)
+    with (
+        runtime_span("aux_intake", payload=payload),
+        resident_bridge(deadline=time.monotonic() + _FRAME_DEADLINE) as conn,
+    ):
+        persist_frame(conn, kind, payload)
     _aux_wake.set()
 
 

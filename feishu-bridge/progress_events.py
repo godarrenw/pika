@@ -21,6 +21,23 @@ _HEX_48 = re.compile(r"^[a-f0-9]{48}$")
 _STATE_LOCK = threading.Lock()
 _QUIET_STATES = OrderedDict()
 _MAX_QUIET_STATES = 512
+SLOW_PATCH_THRESHOLD_MS = 3000
+
+
+def frame_identity(payload):
+    """Return sanitized event_id from a Feishu event or WS frame payload."""
+    header, event = payload.get("header"), payload.get("event")
+    eid = (header.get("event_id") if isinstance(header, dict) else None) or payload.get("event_id")
+    eid = eid or (event.get("event_id") if isinstance(event, dict) else None)
+    return eid if isinstance(eid, str) and eid else None
+
+
+def remember_event_trace(ticket, event):
+    """Register a ticket's trace_id from an inbox event payload if present."""
+    if not ticket or not isinstance(event, dict):
+        return None
+    trace_id = event.get("_trace_id") or event.get("event_id") or event.get("message_id")
+    return pika_observability.remember_ticket_trace(ticket, trace_id) if trace_id else None
 
 
 def _logger(bridge):
@@ -62,6 +79,7 @@ def _emit(
     dispatch_id=None,
     duration_ms=None,
     inputs=None,
+    trace_id=None,
 ):
     log = _logger(bridge)
     if log is None:
@@ -72,6 +90,7 @@ def _emit(
         level=level,
         outcome=outcome,
         ticket=ticket,
+        trace_id=trace_id,
         message_id=pika_observability.safe_label(message_id) if message_id else None,
         dispatch_id=_safe_dispatch_id(dispatch_id),
         duration_ms=duration_ms,
@@ -216,6 +235,8 @@ def record_quiet_update(
     rebound,
     duration_ms,
     recovery_stages,
+    retried=False,
+    timed_out=False,
 ):
     """Emit progress.card.state only on key state changes or slow card patches."""
     current = (
@@ -239,8 +260,11 @@ def record_quiet_update(
         else:
             cache[ticket] = current
 
+    level = "INFO"
     reason = None
-    if rebound:
+    if timed_out:
+        reason, level = "timeout_patch", "WARNING"
+    elif rebound:
         reason = "worker_rebound"
     elif current[0] and (prev is None or not prev[0]):
         reason = "queued"
@@ -252,7 +276,9 @@ def record_quiet_update(
         reason = "bg_finished"
     elif current[2] and (prev is None or current[2] != prev[2]):
         reason = "recovery_stage"
-    elif duration_ms >= 1000:
+    elif retried:
+        reason, level = "retry_patch", "WARNING"
+    elif duration_ms >= SLOW_PATCH_THRESHOLD_MS:
         reason = "slow_patch"
 
     if reason:
@@ -263,6 +289,7 @@ def record_quiet_update(
             mid=mid,
             phase="quiet_update",
             duration_ms=duration_ms,
+            level=level,
         )
 
 

@@ -2090,7 +2090,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     if not worker:
         if not session:
             return result
-        current = _current_options(session, deadline)
+        current = _current_options(session, min(deadline, time.monotonic() + _OPTIONS_LOOKUP_SECONDS))
         result["model"] = _model_label(current, {}, worker=False)
         history = _read_history(
             session,
