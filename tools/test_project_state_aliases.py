@@ -46,6 +46,8 @@ class ProjectAliasesAndNotesTest(unittest.TestCase):
             {"aliases": ["token=synthetic"]},
             {"notes": "session_id=synthetic"},
             {"workspace_paths": ["/tmp/work/sk-proj-synthetic12345678"]},
+            {"workspace_paths": ["/tmp/work/backup-ghp_synthetic12345678901234"]},
+            {"workspace_paths": ["/tmp/work/backup_sk-synthetic12345678901234"]},
             {"workspace_paths": ["/tmp/work/aB3dE5fG7hI9jK1lM3nO5pQ7r"]},
         ):
             with self.subTest(bad_patch=bad_patch):

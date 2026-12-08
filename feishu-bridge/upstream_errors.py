@@ -12,6 +12,7 @@ _UPSTREAM_CAPACITY_ERROR = re.compile(
     r"(?:\s*\(UNAVAILABLE \(code 503\):[^)]*\))?"
     r"|UNAVAILABLE \(code 503\):\s*No capacity available(?:\s+for model\s+\S+)?)"
 )
+_QUOTED_CAPACITY_BANNER = re.compile(rf"⚠\ufe0f?\s*(?:{_UPSTREAM_CAPACITY_ERROR.pattern})")
 UPSTREAM_NETWORK_ERROR_TEXT = "There was a network issue connecting to the server, please try again."
 _ANTIGRAVITY_NETWORK_BANNER = "⚠ " + UPSTREAM_NETWORK_ERROR_TEXT
 _ANTIGRAVITY_LOCATION_BANNER = "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."
@@ -119,6 +120,13 @@ def literal_upstream_error(answer, user):
     if banner in _network_request_text(user):
         return ""
     return kind
+
+
+def _quoted_upstream_banner(user_text, answer=""):
+    if _ANTIGRAVITY_NETWORK_BANNER in user_text:
+        return True
+    clean = re.sub(r"^⚠\ufe0f?\s*", "", " ".join(answer.split()), count=1)
+    return bool(_UPSTREAM_CAPACITY_ERROR.fullmatch(clean) and _QUOTED_CAPACITY_BANNER.search(user_text))
 
 
 def _requested_network_message(text):

@@ -19,10 +19,10 @@ import subworker_progress
 import subworker_siblings
 from tools import pika_observability
 from upstream_errors import (
-    _ANTIGRAVITY_NETWORK_BANNER,
     UPSTREAM_NETWORK_ERROR_TEXT as UPSTREAM_NETWORK_ERROR_TEXT,
     _network_error_text,
     _network_request_text,
+    _quoted_upstream_banner,
     _requested_network_message,
     _structured_network_error,
     literal_upstream_error as literal_upstream_error,
@@ -1302,7 +1302,7 @@ def _upstream_failure_turn(history, *, terminal=False):
     if not (native_banner or legacy_error):
         return ""
     user_text = _network_request_text(user_message)
-    if _ANTIGRAVITY_NETWORK_BANNER in user_text:
+    if _quoted_upstream_banner(user_text, fallback_text):
         return ""
     return turn_id if native_banner or not _requested_network_message(user_text) else ""
 

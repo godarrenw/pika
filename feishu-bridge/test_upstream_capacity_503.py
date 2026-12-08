@@ -48,6 +48,7 @@ class Capacity503RecoveryTest(unittest.TestCase):
         wrapped = banner.replace("high traffic", "high\n\ttraffic")
         for turn in (
             {"state": "completed", "outcome": "success", "turnId": "provider-turn"},
+            {"state": "completed", "outcome": "failure", "turnId": "provider-turn"},
             {"state": "completed", "turnId": "provider-turn"},
         ):
             res = self.inspect(wrapped, turn_fields=turn)

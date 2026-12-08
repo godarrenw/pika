@@ -41,7 +41,7 @@ FIELDS = (
 REMINDER_FIELDS = {"lead_days", "next_remind_at"}
 OPTIONAL_FIELDS = REMINDER_FIELDS | {"aliases", "notes"}
 OPAQUE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
-_NAMED_SECRET = re.compile(r"(?i)^(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|akia|aiza|eyj)")
+_NAMED_SECRET = re.compile(r"(?i)(?:^|[^A-Za-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|akia|aiza|eyj)")
 _SLUG_SEGMENT = re.compile(r"[a-z0-9][a-z0-9_-]*")
 EXTRA_CREDENTIAL = re.compile(
     r"""-----\s*BEGIN\b[^\r\n]*PRIVATE[ \t]+KEY
@@ -121,7 +121,7 @@ def contains_credentials(value, *, location=False):
         for part in candidate.split("/"):
             if not playbooks.has_credentials(part):
                 continue
-            if not OPAQUE.fullmatch(part) or _NAMED_SECRET.match(part) or not _SLUG_SEGMENT.fullmatch(part):
+            if not OPAQUE.fullmatch(part) or _NAMED_SECRET.search(part) or not _SLUG_SEGMENT.fullmatch(part):
                 return True
     return False
 
