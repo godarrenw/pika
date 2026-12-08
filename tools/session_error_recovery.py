@@ -184,15 +184,18 @@ def _send_retry(db, bridge_path, session, failure, clock, stop_requested, *, rep
     request_id = "sentinel-recovery-" + hashlib.sha256(f"{session}/{turn_id}".encode()).hexdigest()
     claimed = False
 
-    def before_send():
-        nonlocal claimed
-        if (
+    def _still_eligible():
+        return not (
             stop_requested()
             or session not in _eligible_sessions(clock())
             or _failed_turn(session) != failure
             or session in _managed_sessions(bridge_path)
             or stop_requested()
-        ):
+        )
+
+    def before_send():
+        nonlocal claimed
+        if not _still_eligible():
             return False
         with patrol_engine.write_transaction(db):
             claimed = (
@@ -204,16 +207,27 @@ def _send_retry(db, bridge_path, session, failure, clock, stop_requested, *, rep
                 ).rowcount
                 == 1
             )
-        if claimed:
-            switch = surge_switch.maybe_switch_node(
-                reason=failure[1],
-                state_dir=Path(bridge_path).parent,
-                service="sentinel",
-                now=clock(),
-            )
-            if switch.switched and report is not None:
-                report["surge_switches"] += 1
-        return claimed
+        if not claimed:
+            return False
+        switch = surge_switch.maybe_switch_node(
+            reason=failure[1],
+            state_dir=Path(bridge_path).parent,
+            service="sentinel",
+            clock=clock,
+        )
+        if switch.switched and report is not None:
+            report["surge_switches"] += 1
+        if switch.status != "disabled" and not _still_eligible():
+            with patrol_engine.write_transaction(db):
+                db.execute(
+                    """UPDATE session_error_recoveries
+                    SET status='pending', attempts=0, updated_at=?
+                    WHERE session_id=? AND turn_id=? AND status='dispatching'""",
+                    (clock(), session, turn_id),
+                )
+            claimed = False
+            return False
+        return True
 
     status = "send_unconfirmed"
     try:

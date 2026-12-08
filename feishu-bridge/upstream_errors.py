@@ -178,8 +178,14 @@ def literal_upstream_error(answer: str, user: str) -> str:
         kind = "plan_model_not_specified"
     else:
         return ""
-    user_req = re.sub(r"⚠\ufe0f?\s+", "⚠ ", network_request_text(user))
-    return "" if normalized in user_req else kind
+    user_req = " ".join(re.sub(r"⚠\ufe0f?\s*", "", network_request_text(user)).split())
+    if kind == "plan_model_not_specified":
+        needles: tuple[str, ...] = (core, "failed to construct executor: plan model not specified")
+    elif kind == "location_400":
+        needles = (core, "FAILED_PRECONDITION (code 400): User location is not supported")
+    else:
+        needles = (core,)
+    return "" if any(needle in user_req for needle in needles) else kind
 
 
 def requested_network_message(text: str) -> bool:
@@ -247,6 +253,14 @@ def _turn_verdict(turn: Mapping[str, Any], latest: Mapping[str, Any] | None = No
     return outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
 
 
+def is_cancelled_or_running(turn: Mapping[str, Any], verdict: Any) -> bool:
+    """Return True if a turn is running or ended via cancellation/interruption."""
+    state = turn.get("state")
+    norm_state = state.strip().lower() if isinstance(state, str) else ""
+    norm_verdict = verdict.strip().lower() if isinstance(verdict, str) else ""
+    return norm_state == "running" or norm_state in _CANCELLED_VERDICTS or norm_verdict in _CANCELLED_VERDICTS
+
+
 def upstream_failure_turn(history: Mapping[str, Any], *, terminal: bool = False) -> str:
     """Return latestTurn itemId if the turn ended with a recoverable upstream error."""
     if history.get("working") is not False and not (terminal and history.get("working") is not True):
@@ -258,7 +272,7 @@ def upstream_failure_turn(history: Mapping[str, Any], *, terminal: bool = False)
     turn = latest.get("turn") or {}
     outcome = turn.get("outcome") or latest.get("outcome")
     verdict = _turn_verdict(turn, latest)
-    if turn.get("state") == "running" or verdict in _CANCELLED_VERDICTS:
+    if is_cancelled_or_running(turn, verdict):
         return ""
     failed = verdict in _FAILED_VERDICTS or (not verdict and turn.get("state") in _FAILED_VERDICTS)
     items = history.get("items", ())
@@ -285,11 +299,14 @@ def upstream_failure_turn(history: Mapping[str, Any], *, terminal: bool = False)
             continue
         if body.get("kind") == "status" and body.get("tone") == "error":
             if verdict != "success" or not fallback_text:
-                if recoverable_error_kind(status_error_text(body)):
+                status_text = status_error_text(body)
+                if recoverable_error_kind(status_text):
                     return turn_id
                 if verdict != "success" and fact:
                     return turn_id if structured_network_error(fact) else ""
-                return ""
+                if status_text:
+                    return ""
+                continue
         if verdict != "success" and (fact or body.get("kind") in ("error", "turn-error")):
             return turn_id if structured_network_error(fact or body) else ""
         if not fallback_text and body.get("kind") == "message" and body.get("role") == "assistant":
@@ -313,7 +330,7 @@ def upstream_failure_turn(history: Mapping[str, Any], *, terminal: bool = False)
 def turn_error_kind(items: Sequence[Any], turn_item_id: str, turn: Mapping[str, Any]) -> str:
     """Classify a finished turn in Orca history for sentinel error recovery."""
     verdict = _turn_verdict(turn)
-    if turn.get("state") == "running" or verdict in _CANCELLED_VERDICTS:
+    if is_cancelled_or_running(turn, verdict):
         return ""
     user_id = turn.get("userItemId")
     user = next(
@@ -344,12 +361,15 @@ def turn_error_kind(items: Sequence[Any], turn_item_id: str, turn: Mapping[str, 
             continue
         if body.get("kind") == "status" and body.get("tone") == "error":
             if verdict != "success" or not saw_assistant_after:
-                kind = recoverable_error_kind(status_error_text(body))
+                status_text = status_error_text(body)
+                kind = recoverable_error_kind(status_text)
                 if kind:
                     return kind
                 if verdict != "success" and fact:
                     return structured_error_kind(fact)
-                return ""
+                if status_text:
+                    return ""
+                continue
         if verdict != "success" and (fact or body.get("kind") in ("error", "turn-error")):
             return structured_error_kind(fact or body)
     answer = "\n".join(

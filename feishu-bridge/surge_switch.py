@@ -2,25 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
-import ipaddress
 import json
 import math
 import os
 from pathlib import Path
-import socket
 import stat
 import sys
 import time
 from typing import Any, Literal
 import urllib.error
 import urllib.parse
-import urllib.request
+
+import surge_client
 
 _CHECKOUT = Path(__file__).resolve().parents[1]
 if str(_CHECKOUT) not in sys.path:
@@ -33,9 +32,11 @@ DEFAULT_COOLDOWN_SECONDS: float = 180.0
 DEFAULT_TIMEOUT_SECONDS: float = 3.0
 STATE_FILENAME = "surge_switch_state.json"
 LOCK_FILENAME = ".surge_switch.lock"
-_MAX_KEY_FILE_BYTES = 4096
-_MAX_RESPONSE_BYTES = 262_144
-_ALLOWED_KEY_MODES = frozenset({0o600, 0o400})
+
+validate_loopback_url = surge_client.validate_loopback_url
+load_api_key = surge_client.load_api_key
+_NoRedirectHandler = surge_client._NoRedirectHandler
+_build_direct_opener = surge_client.build_direct_opener
 
 SurgeStatus = Literal["disabled", "switched", "cooldown", "no_candidates", "rejected", "skipped", "error"]
 
@@ -81,73 +82,6 @@ def _parse_cooldown(raw: str) -> float:
     return value if math.isfinite(value) and value >= 0.0 else DEFAULT_COOLDOWN_SECONDS
 
 
-def validate_loopback_url(raw_url: str) -> str:
-    """Validate and normalize an HTTP loopback Surge API base URL."""
-    parsed = urllib.parse.urlsplit(raw_url.strip())
-    if parsed.scheme.lower() != "http":
-        raise ValueError("Surge API URL must use http")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("Surge API URL must not embed credentials")
-    if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
-        raise ValueError("Surge API URL must not contain path, query, or fragment")
-    port = parsed.port
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise ValueError("Surge API URL is missing host")
-    if host != "localhost":
-        try:
-            addr = ipaddress.ip_address(host)
-        except ValueError as err:
-            raise ValueError("Surge API URL must target loopback") from err
-        if not addr.is_loopback:
-            raise ValueError("Surge API URL must target loopback")
-    host_part = f"[{host}]" if ":" in host else host
-    port_part = f":{port}" if port is not None else ""
-    return f"http://{host_part}{port_part}"
-
-
-def load_api_key(env: Mapping[str, str] | None = None) -> tuple[str, str]:
-    """Read Surge X-Key from env override or a regular 0600/0400 key file."""
-    source = os.environ if env is None else env
-    direct = source.get("PIKA_SURGE_API_KEY", "").strip()
-    if direct:
-        return ("", "invalid_api_key") if any(ord(ch) < 32 for ch in direct) else (direct, "")
-    raw_path = source.get("PIKA_SURGE_API_KEY_FILE", "").strip()
-    if not raw_path:
-        return "", "missing_api_key"
-    path = Path(raw_path).expanduser()
-    fd = -1
-    try:
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return "", "key_file_missing"
-        except OSError:
-            return "", "insecure_key_file"
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) not in _ALLOWED_KEY_MODES
-        ):
-            return "", "insecure_key_file"
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            raw = stream.read(_MAX_KEY_FILE_BYTES + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > _MAX_KEY_FILE_BYTES:
-        return "", "invalid_api_key"
-    try:
-        key = raw.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        return "", "invalid_api_key"
-    if not key:
-        return "", "missing_api_key"
-    return ("", "invalid_api_key") if any(ord(ch) < 32 for ch in key) else (key, "")
-
-
 def mask_policy_id(value: str) -> str:
     """Return a short non-reversible identifier for telemetry logs."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8] if value else "none"
@@ -190,18 +124,29 @@ def select_next_candidate(
 
 
 @contextmanager
-def _state_lock(state_dir: Path) -> Iterator[None]:
+def _state_lock(state_dir: Path, *, deadline: float) -> Iterator[None]:
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(state_dir / LOCK_FILENAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    locked = False
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "expected regular lock file")
         state_files.tighten_fd(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError as err:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Surge state lock busy") from err
+                time.sleep(min(0.01, remaining))
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -221,67 +166,6 @@ def _load_state(state_path: Path) -> dict[str, Any]:
         if fd >= 0:
             os.close(fd)
     return loaded if isinstance(loaded, dict) else {}
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(
-        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
-    ) -> urllib.request.Request | None:
-        raise ValueError("Surge API redirects are not allowed")
-
-
-def _build_direct_opener() -> Any:
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-
-
-def _request_json(
-    opener: Any,
-    method: str,
-    url: str,
-    *,
-    api_key: str,
-    deadline: float,
-    payload: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Surge API timeout exceeded")
-    headers = {"X-Key": api_key, "Accept": "application/json"}
-    data: bytes | None = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with opener.open(request, timeout=remaining) as response:
-        status = getattr(response, "status", None)
-        if status is None and hasattr(response, "getcode"):
-            status = response.getcode()
-        if isinstance(status, int) and not 200 <= status < 300:
-            raise urllib.error.HTTPError(url, status, "unexpected Surge status", response.headers, None)
-        raw = response.read(_MAX_RESPONSE_BYTES + 1)
-    if len(raw) > _MAX_RESPONSE_BYTES:
-        raise ValueError("Surge API response exceeded size limit")
-    if not raw or not raw.strip():
-        return {}
-    decoded = json.loads(raw.decode("utf-8"))
-    if not isinstance(decoded, dict):
-        raise ValueError("Surge API response must be a JSON object")
-    return decoded
-
-
-def _extract_group_policies(groups_payload: Mapping[str, Any], group: str) -> list[str]:
-    raw_group = groups_payload.get(group)
-    if isinstance(raw_group, dict) and isinstance(raw_group.get("policies"), list):
-        raw_group = raw_group["policies"]
-    if not isinstance(raw_group, list):
-        return []
-    policies: list[str] = []
-    for entry in raw_group:
-        if isinstance(entry, str) and entry.strip():
-            policies.append(entry.strip())
-        elif isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip():
-            policies.append(entry["name"].strip())
-    return policies
 
 
 def _record_outcome(
@@ -318,12 +202,6 @@ def _record_outcome(
     return result
 
 
-def _is_timeout_error(exc: BaseException) -> bool:
-    return isinstance(exc, (TimeoutError, socket.timeout)) or (
-        isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout))
-    )
-
-
 def _perform_switch(
     config: SurgeSwitchConfig,
     *,
@@ -332,32 +210,34 @@ def _perform_switch(
     resolved_dir: Path,
     service: str,
     ticket: str | None,
-    current_time: float,
+    read_now: Callable[[], float],
     started: float,
     deadline: float,
     http_opener: Any,
 ) -> SurgeSwitchResult:
     group = config.ai_group
-    with _state_lock(resolved_dir):
+    with _state_lock(resolved_dir, deadline=deadline):
+        check_time = read_now()
         state_path = resolved_dir / STATE_FILENAME
         state = _load_state(state_path)
         raw_entry = state.get(group)
         entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
         last_at = entry.get("last_switched_at")
         if isinstance(last_at, (int, float)) and not isinstance(last_at, bool) and math.isfinite(last_at):
-            elapsed = current_time - float(last_at)
-            if 0.0 <= elapsed < config.cooldown_seconds:
+            elapsed = check_time - float(last_at)
+            if elapsed < config.cooldown_seconds:
+                remaining = max(0.0, config.cooldown_seconds - max(0.0, elapsed))
                 res = SurgeSwitchResult(
                     status="cooldown",
                     reason="cooldown_active",
                     group=group,
-                    cooldown_remaining=config.cooldown_seconds - elapsed,
+                    cooldown_remaining=remaining,
                 )
                 return _record_outcome(resolved_dir, service, ticket, res)
 
         query = urllib.parse.urlencode({"group_name": group})
         select_url = f"{config.api_url}/v1/policy_groups/select?{query}"
-        current_payload = _request_json(http_opener, "GET", select_url, api_key=api_key, deadline=deadline)
+        current_payload = surge_client.request_json(http_opener, "GET", select_url, api_key=api_key, deadline=deadline)
         current_policy = current_payload.get("policy") or current_payload.get("selected") or ""
         if not isinstance(current_policy, str) or not current_policy.strip():
             raise ValueError("Surge select response missing current policy")
@@ -367,8 +247,10 @@ def _perform_switch(
             pool = list(config.fallback_nodes)
         else:
             groups_url = f"{config.api_url}/v1/policy_groups"
-            groups_payload = _request_json(http_opener, "GET", groups_url, api_key=api_key, deadline=deadline)
-            pool = _extract_group_policies(groups_payload, group)
+            groups_payload = surge_client.request_json(
+                http_opener, "GET", groups_url, api_key=api_key, deadline=deadline
+            )
+            pool = surge_client.extract_group_policies(groups_payload, group)
 
         raw_last_to = entry.get("last_to")
         raw_last_idx = entry.get("last_index")
@@ -387,7 +269,7 @@ def _perform_switch(
             return _record_outcome(resolved_dir, service, ticket, res, duration_ms=duration_ms, count=len(pool))
 
         candidate, idx = choice
-        _request_json(
+        surge_client.request_json(
             http_opener,
             "POST",
             f"{config.api_url}/v1/policy_groups/select",
@@ -395,10 +277,11 @@ def _perform_switch(
             deadline=deadline,
             payload={"group_name": group, "policy": candidate},
         )
+        switched_at = read_now()
         raw_count = entry.get("switch_count")
         count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 0
         state[group] = {
-            "last_switched_at": current_time,
+            "last_switched_at": switched_at,
             "last_from": current_policy,
             "last_to": candidate,
             "last_index": idx,
@@ -433,6 +316,7 @@ def maybe_switch_node(
     service: str = "bridge-progress",
     ticket: str | None = None,
     now: float | None = None,
+    clock: Callable[[], float] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     env: Mapping[str, str] | None = None,
     opener: Any = None,
@@ -460,11 +344,12 @@ def maybe_switch_node(
 
     api_key, key_err = load_api_key(source)
     if key_err:
-        status: SurgeStatus = "rejected" if key_err == "insecure_key_file" else "skipped"
-        res = SurgeSwitchResult(status=status, reason=key_err, group=group)
+        res = SurgeSwitchResult(status=surge_client.key_error_status(key_err), reason=key_err, group=group)
         return _record_outcome(resolved_dir, service, ticket, res, level="WARNING")
 
-    current_time = time.time() if now is None else float(now)
+    read_now: Callable[[], float] = (
+        (lambda: float(now)) if now is not None else (clock if clock is not None else time.time)
+    )
     http_opener = _build_direct_opener() if opener is None else opener
     deadline = started + max(0.1, float(timeout))
     try:
@@ -475,7 +360,7 @@ def maybe_switch_node(
             resolved_dir=resolved_dir,
             service=service,
             ticket=ticket,
-            current_time=current_time,
+            read_now=read_now,
             started=started,
             deadline=deadline,
             http_opener=http_opener,
@@ -489,8 +374,8 @@ def maybe_switch_node(
         return _record_outcome(
             resolved_dir, service, ticket, res, level="WARNING", duration_ms=(time.monotonic() - started) * 1000
         )
-    except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError) as exc:
-        err_reason = "timeout" if _is_timeout_error(exc) else "request_failed"
+    except surge_client.HTTP_CLIENT_ERRORS as exc:
+        err_reason = "timeout" if surge_client.is_timeout_error(exc) else "request_failed"
         res = SurgeSwitchResult(status="error", reason=err_reason, group=group, error_type=type(exc).__name__)
         return _record_outcome(
             resolved_dir, service, ticket, res, level="WARNING", duration_ms=(time.monotonic() - started) * 1000

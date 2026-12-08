@@ -1284,7 +1284,7 @@ def _silent_stall_turn(history, *, terminal=False):
     turn = latest.get("turn") or {}
     outcome = turn.get("outcome") or latest.get("outcome")
     verdict = outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
-    if turn.get("state") == "running" or verdict in upstream_errors._CANCELLED_VERDICTS:
+    if upstream_errors.is_cancelled_or_running(turn, verdict):
         return ""
     if _turn_output_tokens(turn, latest) != 0:
         return ""

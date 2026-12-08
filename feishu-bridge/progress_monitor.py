@@ -16,6 +16,7 @@ import progress_events
 import subworker_progress
 import surge_switch
 from tools import pika_observability, state_files
+import upstream_recovery_texts
 
 
 _HEALTH_INTERVAL = 15.0
@@ -45,44 +46,24 @@ UPSTREAM_RETRY_BACKOFF_SECONDS = 10.0
 SILENT_STALL_RETRY_BACKOFF_SECONDS = 5.0
 SILENT_STALL_COMPACT_TIMEOUT_SECONDS = 25.0
 SILENT_STALL_COMPACT_RECONCILE_SECONDS = 60.0
-UPSTREAM_RETRY_WAITING = "上游出现临时网络波动，将在 10 秒后自动续跑重试（1/2）"
-UPSTREAM_RETRIED = "已自动续跑原窗口，正在继续处理"
-UPSTREAM_RETRIED_SWITCHED = "已切换代理节点并自动续跑原窗口，正在继续处理"
-UPSTREAM_FALLBACK = "上游持续波动，已自动切换 Codex / Magpie 兜底链路继续处理"
-UPSTREAM_FUSED = "自动续跑与 Codex / Magpie 兜底已停止，网络仍未恢复，可点击换模型重试或回复继续。"
-UPSTREAM_FUSED_REPLY = "自动续跑与 Codex / Magpie 兜底已停止，网络仍未恢复，可回复继续。"
-UPSTREAM_UNCERTAIN = "自动恢复的投递结果待确认，请先核对原窗口再换模型重试。"
-UPSTREAM_UNCERTAIN_REPLY = "自动恢复的投递结果待确认，可回复继续。"
-SILENT_STALL_RETRY_WAITING = "窗口未产生有效回复，将在 5 秒后自动压缩上下文并续跑重试（1/2）"
-SILENT_STALL_RETRIED = "已自动压缩上下文并续跑原窗口，正在继续处理"
-SILENT_STALL_RETRIED_NO_COMPACT = "已自动续跑原窗口（未确认上下文压缩），正在继续处理"
-SILENT_STALL_MANUAL_COMPACT_QUEUED = "原窗口已手动续跑，自动重试已撤销，压缩仍在 Orca 队列。"
-SILENT_STALL_FALLBACK = "原窗口重试仍无输出，已自动切换新窗口继续处理"
-SILENT_STALL_FUSED = "自动压缩续跑与新窗口重投均未产生有效回复，已停止自动重试，可点击换模型重试或回复继续。"
-SILENT_STALL_FUSED_REPLY = "自动压缩续跑与新窗口重投均未产生有效回复，已停止自动重试，可回复继续。"
-SILENT_STALL_INTERRUPTED_REPLY = "处理未产生有效回复，请回复继续。"
-UPSTREAM_BLUE_STAGES = frozenset(
-    {
-        UPSTREAM_RETRY_WAITING,
-        UPSTREAM_RETRIED,
-        UPSTREAM_RETRIED_SWITCHED,
-        UPSTREAM_FALLBACK,
-        SILENT_STALL_RETRY_WAITING,
-        SILENT_STALL_RETRIED,
-        SILENT_STALL_RETRIED_NO_COMPACT,
-        SILENT_STALL_FALLBACK,
-    }
-)
-UPSTREAM_ORANGE_STAGES = frozenset(
-    {
-        UPSTREAM_FUSED,
-        UPSTREAM_FUSED_REPLY,
-        UPSTREAM_UNCERTAIN,
-        UPSTREAM_UNCERTAIN_REPLY,
-        SILENT_STALL_FUSED,
-        SILENT_STALL_FUSED_REPLY,
-    }
-)
+UPSTREAM_RETRY_WAITING = upstream_recovery_texts.UPSTREAM_RETRY_WAITING
+UPSTREAM_RETRIED = upstream_recovery_texts.UPSTREAM_RETRIED
+UPSTREAM_RETRIED_SWITCHED = upstream_recovery_texts.UPSTREAM_RETRIED_SWITCHED
+UPSTREAM_FALLBACK = upstream_recovery_texts.UPSTREAM_FALLBACK
+UPSTREAM_FUSED = upstream_recovery_texts.UPSTREAM_FUSED
+UPSTREAM_FUSED_REPLY = upstream_recovery_texts.UPSTREAM_FUSED_REPLY
+UPSTREAM_UNCERTAIN = upstream_recovery_texts.UPSTREAM_UNCERTAIN
+UPSTREAM_UNCERTAIN_REPLY = upstream_recovery_texts.UPSTREAM_UNCERTAIN_REPLY
+SILENT_STALL_RETRY_WAITING = upstream_recovery_texts.SILENT_STALL_RETRY_WAITING
+SILENT_STALL_RETRIED = upstream_recovery_texts.SILENT_STALL_RETRIED
+SILENT_STALL_RETRIED_NO_COMPACT = upstream_recovery_texts.SILENT_STALL_RETRIED_NO_COMPACT
+SILENT_STALL_MANUAL_COMPACT_QUEUED = upstream_recovery_texts.SILENT_STALL_MANUAL_COMPACT_QUEUED
+SILENT_STALL_FALLBACK = upstream_recovery_texts.SILENT_STALL_FALLBACK
+SILENT_STALL_FUSED = upstream_recovery_texts.SILENT_STALL_FUSED
+SILENT_STALL_FUSED_REPLY = upstream_recovery_texts.SILENT_STALL_FUSED_REPLY
+SILENT_STALL_INTERRUPTED_REPLY = upstream_recovery_texts.SILENT_STALL_INTERRUPTED_REPLY
+UPSTREAM_BLUE_STAGES = upstream_recovery_texts.UPSTREAM_BLUE_STAGES
+UPSTREAM_ORANGE_STAGES = upstream_recovery_texts.UPSTREAM_ORANGE_STAGES
 _RECOVERY_PENDING = (
     "retry_scheduled",
     "retry_dispatching",
@@ -99,36 +80,7 @@ class RecoveryHistoryUnavailable(RuntimeError):
     pass
 
 
-def recovery_schema(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS upstream_recoveries(
-        ticket TEXT PRIMARY KEY, stage TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-        next_retry_at REAL NOT NULL DEFAULT 0, fallback_session TEXT, updated_at REAL NOT NULL,
-        failed_turn TEXT, request_id TEXT, prompt TEXT, delivery_generation INTEGER, owner_turn TEXT,
-        reason TEXT NOT NULL DEFAULT 'network_error', compacted INTEGER NOT NULL DEFAULT 0,
-        retry_worker TEXT, compact_operation_id TEXT)""")
-    columns = {column[1] for column in db.execute("PRAGMA table_info(upstream_recoveries)")}
-    if "owner_turn" not in columns:
-        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN owner_turn TEXT")
-    if "reason" not in columns:
-        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN reason TEXT NOT NULL DEFAULT 'network_error'")
-    if "compacted" not in columns:
-        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
-    if "retry_worker" not in columns:
-        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN retry_worker TEXT")
-    if "compact_operation_id" not in columns:
-        db.execute("ALTER TABLE upstream_recoveries ADD COLUMN compact_operation_id TEXT")
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='clear_terminal_upstream_recovery'").fetchone():
-        db.execute("DROP TRIGGER clear_terminal_upstream_recovery")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS clear_closed_upstream_recovery
-        AFTER UPDATE OF state ON inbox WHEN NEW.state IN ('done','linked','dead_letter')
-        BEGIN DELETE FROM upstream_recoveries WHERE ticket=NEW.ticket; END""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS suspend_private_upstream_recovery
-        AFTER UPDATE OF state ON inbox WHEN NEW.state='owner_only'
-        BEGIN UPDATE upstream_recoveries SET stage='superseded',next_retry_at=0,request_id=NULL,prompt=NULL
-              WHERE ticket=NEW.ticket; END""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS clear_deleted_upstream_recovery
-        AFTER DELETE ON inbox
-        BEGIN DELETE FROM upstream_recoveries WHERE ticket=OLD.ticket; END""")
+recovery_schema = upstream_recovery_texts.recovery_schema
 
 
 def invalidate_recovery(bridge, db, ticket):
@@ -185,12 +137,7 @@ def _defer_fallback_check(db, ticket):
 
 
 def _fused_card_text(bridge, event, uncertain, *, reason="network_error"):
-    controls = bridge.progress_scope(event)
-    if uncertain:
-        return UPSTREAM_UNCERTAIN if controls else UPSTREAM_UNCERTAIN_REPLY
-    if reason == "silent_stall":
-        return SILENT_STALL_FUSED if controls else SILENT_STALL_FUSED_REPLY
-    return UPSTREAM_FUSED if controls else UPSTREAM_FUSED_REPLY
+    return upstream_recovery_texts.fused_card_text(bridge.progress_scope(event), uncertain, reason=reason)
 
 
 def _fuse_recovery(bridge, db, ticket, event, *, uncertain=False, reason=None):
@@ -340,6 +287,7 @@ def _owner_session_ready(
     reason="network_error",
     compacted=0,
     request_id=None,
+    switched=False,
 ):
     """Return the idle owner history when recovery still owns the turn."""
     history = _read_owner_history(bridge, owner)
@@ -356,7 +304,9 @@ def _owner_session_ready(
     )
     with db:
         if accepted_retry:
-            _record_retry_delivered(db, ticket, request_id, reason=reason, compacted=(compacted == 1))
+            _record_retry_delivered(
+                db, ticket, request_id, reason=reason, compacted=(compacted == 1), switched=switched
+            )
         else:
             _clear_recovery(db, ticket, request_id=request_id)
     return False
@@ -501,35 +451,62 @@ def _fallback_prompt(bridge, db, ticket, event):
 
 
 def _reserve_recovery_send(
-    bridge, db, ticket, stage, prompt, *, fallback=None, reason="network_error", retry_worker=None
+    bridge,
+    db,
+    ticket,
+    stage,
+    prompt,
+    *,
+    fallback=None,
+    reason="network_error",
+    retry_worker=None,
+    expected_stage=None,
+    expected_worker=None,
 ):
     request_id = str(uuid.uuid4())
     with db:
         generation = None
         if fallback is not None:
             generation = bridge.model_switch.bump_work_generation(db, ticket)
-            lead = (
-                f"飞书收件 {ticket}/静默恢复2。原窗口重试后仍未产生有效输出，已切换新窗口接续原任务。"
-                if reason == "silent_stall"
-                else f"飞书收件 {ticket}/网络恢复2。原窗口因网络中断，请接续原任务。"
+            prompt = upstream_recovery_texts.build_fallback_prompt(ticket, reason, generation, prompt)
+        if expected_stage is not None:
+            changed = db.execute(
+                """UPDATE upstream_recoveries SET stage=?,request_id=?,prompt=?,
+                fallback_session=?,delivery_generation=?,retry_worker=?,node_switched=0,
+                next_retry_at=0,updated_at=?
+                WHERE ticket=? AND stage=?
+                AND EXISTS(SELECT 1 FROM inbox i JOIN work w USING(ticket)
+                    WHERE i.ticket=upstream_recoveries.ticket AND i.state='claimed'
+                    AND NULLIF(w.owner_chat,'') IS NOT NULL AND COALESCE(w.worker,'')=?
+                    AND NOT EXISTS(SELECT 1 FROM final_intents f WHERE f.ticket=i.ticket))""",
+                (
+                    stage,
+                    request_id,
+                    prompt,
+                    fallback,
+                    generation,
+                    retry_worker,
+                    time.time(),
+                    ticket,
+                    expected_stage,
+                    expected_worker or "",
+                ),
+            ).rowcount
+            if changed != 1:
+                return None, None, None
+        else:
+            db.execute(
+                """UPDATE upstream_recoveries SET stage=?,request_id=?,prompt=?,
+                fallback_session=?,delivery_generation=?,retry_worker=?,next_retry_at=0,updated_at=? WHERE ticket=?""",
+                (stage, request_id, prompt, fallback, generation, retry_worker, time.time(), ticket),
             )
-            prompt = (
-                f"{lead}先核对已有产物和已完成的外部操作，读取 updates 合并最新补充。"
-                f"执行 bridge.py 写操作时设置 PIKA_WORK_GENERATION={generation}。"
-                f"完成后用 bridge.py reply {ticket} 回复飞书。\n" + prompt
-            )
-        db.execute(
-            """UPDATE upstream_recoveries SET stage=?,request_id=?,prompt=?,
-            fallback_session=?,delivery_generation=?,retry_worker=?,next_retry_at=0,updated_at=? WHERE ticket=?""",
-            (stage, request_id, prompt, fallback, generation, retry_worker, time.time(), ticket),
-        )
     return request_id, prompt, generation
 
 
 def _start_fallback(db, ticket, failure_key, cursor, *, reason="network_error"):
     _write_recovery_stage(db, ticket, "fallback_opening")
     db.execute(
-        "UPDATE upstream_recoveries SET attempts=2,failed_turn=?,owner_turn=?,reason=? WHERE ticket=?",
+        "UPDATE upstream_recoveries SET attempts=2,failed_turn=?,owner_turn=?,reason=?,node_switched=0 WHERE ticket=?",
         (failure_key, cursor, reason, ticket),
     )
 
@@ -547,10 +524,7 @@ def _record_retry_delivered(db, ticket, request_id, *, reason="network_error", c
         SELECT retry_worker FROM upstream_recoveries WHERE ticket=work.ticket)""",
         (ticket,),
     )
-    if reason == "silent_stall":
-        stage_text = SILENT_STALL_RETRIED if compacted else SILENT_STALL_RETRIED_NO_COMPACT
-    else:
-        stage_text = UPSTREAM_RETRIED_SWITCHED if switched else UPSTREAM_RETRIED
+    stage_text = upstream_recovery_texts.retried_stage_text(reason, compacted=compacted, switched=switched)
     _set_recovery_card_stage(db, ticket, stage_text)
 
 
@@ -694,7 +668,7 @@ def dispatch_recovery(bridge, db, ticket):
     event = json.loads(raw)
     row = db.execute(
         """SELECT stage,fallback_session,request_id,prompt,delivery_generation,
-        failed_turn,owner_turn,reason,compacted,updated_at,retry_worker,compact_operation_id
+        failed_turn,owner_turn,reason,compacted,updated_at,retry_worker,compact_operation_id,node_switched
         FROM upstream_recoveries WHERE ticket=?""",
         (ticket,),
     ).fetchone()
@@ -713,6 +687,7 @@ def dispatch_recovery(bridge, db, ticket):
         updated_at,
         retry_worker,
         compact_operation_id,
+        node_switched,
     ) = row
     reason = reason or "network_error"
     compacted = compacted or 0
@@ -752,7 +727,7 @@ def dispatch_recovery(bridge, db, ticket):
         retry_worker = worker or ""
     replaying_retry = stage == "retry_dispatching"
     replaying_fallback = stage == "fallback_dispatching"
-    switched = False
+    switched = bool(node_switched)
     # State 4 reserves the attempt before sending. State 5 waits for the queued command to start.
     if reconciling_compaction:
         try:
@@ -841,6 +816,7 @@ def dispatch_recovery(bridge, db, ticket):
             reason=reason,
             compacted=compacted,
             request_id=request_id,
+            switched=switched,
         )
 
     if stage in ("retry_scheduled", "retry_dispatching"):
@@ -939,25 +915,44 @@ def dispatch_recovery(bridge, db, ticket):
                     db.execute(
                         "UPDATE upstream_recoveries SET compacted=3,updated_at=? WHERE ticket=?", (time.time(), ticket)
                     )
-        if reason != "silent_stall":
-            switched = surge_switch.maybe_switch_node(
-                reason=reason, state_dir=bridge.PRIVATE, service="bridge-progress", ticket=ticket, now=time.time()
-            ).switched
         current_generation = bridge.model_switch.get_work_generation(db, ticket)
-        if reason == "silent_stall":
-            note = "已先执行 /compact 压缩上下文，" if did_compact else ""
-            lead = f"飞书收件 {ticket}/静默恢复1。上次窗口未产生有效回复（outputTokens=0），{note}请自动续跑原任务。"
-        else:
-            note = "已切换代理出口节点，" if switched else ""
-            lead = f"飞书收件 {ticket}/网络恢复1。上次因网络中断，{note}请自动续跑原任务。"
-        prompt = (
-            f"{lead}先核对已完成的动作并读取 updates 合并补充。执行 bridge.py 写操作时"
-            f"设置 PIKA_WORK_GENERATION={current_generation}，完成后用 bridge.py reply {ticket} 回复飞书。"
+        prompt = upstream_recovery_texts.build_retry_prompt(
+            ticket, reason, current_generation, did_compact=did_compact, switched=False
         )
         request_id, prompt, _ = _reserve_recovery_send(
-            bridge, db, ticket, "retry_dispatching", prompt, reason=reason, retry_worker=retry_worker
+            bridge,
+            db,
+            ticket,
+            "retry_dispatching",
+            prompt,
+            reason=reason,
+            retry_worker=retry_worker,
+            expected_stage="retry_scheduled",
+            expected_worker=retry_worker,
         )
+        if not request_id:
+            return
         stage = "retry_dispatching"
+        if reason != "silent_stall":
+            switched = surge_switch.maybe_switch_node(
+                reason=reason,
+                state_dir=bridge.PRIVATE,
+                service="bridge-progress",
+                ticket=ticket,
+                clock=lambda: time.time(),
+            ).switched
+            if switched:
+                prompt = upstream_recovery_texts.build_retry_prompt(
+                    ticket, reason, current_generation, did_compact=did_compact, switched=True
+                )
+                with db:
+                    updated = db.execute(
+                        """UPDATE upstream_recoveries SET prompt=?,node_switched=1,updated_at=?
+                        WHERE ticket=? AND stage='retry_dispatching' AND request_id=?""",
+                        (prompt, time.time(), ticket, request_id),
+                    ).rowcount
+                if not updated:
+                    return
     if stage == "retry_dispatching":
 
         def can_send_retry():
@@ -971,8 +966,10 @@ def dispatch_recovery(bridge, db, ticket):
                 return False
             return worker_active is False and bool(
                 db.execute(
-                    """SELECT 1 FROM upstream_recoveries r JOIN work w USING(ticket)
-                    WHERE r.ticket=? AND r.stage='retry_dispatching' AND r.request_id=? AND w.worker IS ?""",
+                    """SELECT 1 FROM upstream_recoveries r JOIN work w USING(ticket) JOIN inbox i USING(ticket)
+                    WHERE r.ticket=? AND r.stage='retry_dispatching' AND r.request_id=?
+                    AND i.state='claimed' AND w.worker IS ?
+                    AND NOT EXISTS(SELECT 1 FROM final_intents f WHERE f.ticket=i.ticket)""",
                     (ticket, request_id, worker),
                 ).fetchone()
             )
@@ -1286,10 +1283,12 @@ def observe_uncarded_recoveries(bridge, db, activity, cycle):
 def _restore_recovery_card_stage(bridge, db, ticket, event):
     if event.get("sender_id") != bridge.OWNER:
         return
-    row = db.execute("SELECT stage,reason,compacted FROM upstream_recoveries WHERE ticket=?", (ticket,)).fetchone()
+    row = db.execute(
+        "SELECT stage,reason,compacted,node_switched FROM upstream_recoveries WHERE ticket=?", (ticket,)
+    ).fetchone()
     if row is None:
         return
-    stage, reason, compacted = row
+    stage, reason, compacted, node_switched = row
     reason = reason or "network_error"
     if stage in ("fused", "fused_uncertain"):
         text = _fused_card_text(bridge, event, stage == "fused_uncertain", reason=reason)
@@ -1298,21 +1297,12 @@ def _restore_recovery_card_stage(bridge, db, ticket, event):
             finish_color='orange',version=version+1 WHERE ticket=?""",
             (text, ticket),
         )
-    elif stage in _RECOVERY_PENDING:
-        _set_recovery_card_stage(
-            db, ticket, SILENT_STALL_RETRY_WAITING if reason == "silent_stall" else UPSTREAM_RETRY_WAITING
+    else:
+        restored = upstream_recovery_texts.restored_stage_text(
+            stage, reason, compacted, node_switched, _RECOVERY_PENDING
         )
-    elif stage == _MANUAL_COMPACTION_PENDING:
-        _set_recovery_card_stage(db, ticket, SILENT_STALL_MANUAL_COMPACT_QUEUED)
-    elif stage == "retried":
-        text = (
-            UPSTREAM_RETRIED
-            if reason != "silent_stall"
-            else (SILENT_STALL_RETRIED if compacted == 1 else SILENT_STALL_RETRIED_NO_COMPACT)
-        )
-        _set_recovery_card_stage(db, ticket, text)
-    elif stage == "fallback_dispatched":
-        _set_recovery_card_stage(db, ticket, SILENT_STALL_FALLBACK if reason == "silent_stall" else UPSTREAM_FALLBACK)
+        if restored is not None:
+            _set_recovery_card_stage(db, ticket, restored)
 
 
 def summarize_task_goal(bridge, db, ticket, event):

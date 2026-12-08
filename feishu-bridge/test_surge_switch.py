@@ -168,6 +168,39 @@ class SurgeSwitchUnitTests(unittest.TestCase):
 
     def test_real_loopback_http_bypasses_env_proxy(self):
         seen_headers = []
+        proxy_hits = []
+        redirect_hits = []
+
+        class ProxyTrap(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                proxy_hits.append(self.path)
+                self.send_response(502)
+                self.end_headers()
+
+            do_POST = do_GET
+            do_CONNECT = do_GET
+
+        class RedirectTrap(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                redirect_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"policy": "Node-Trap"}).encode("utf-8"))
+
+        proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyTrap)
+        redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectTrap)
+        self.addCleanup(proxy_server.shutdown)
+        self.addCleanup(proxy_server.server_close)
+        self.addCleanup(redirect_server.shutdown)
+        self.addCleanup(redirect_server.server_close)
+        threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+        threading.Thread(target=redirect_server.serve_forever, daemon=True).start()
 
         class Handler(BaseHTTPRequestHandler):
             redirect_once = False
@@ -178,7 +211,7 @@ class SurgeSwitchUnitTests(unittest.TestCase):
             def do_GET(self):
                 if Handler.redirect_once:
                     self.send_response(302)
-                    self.send_header("Location", "http://example.com/steal-key")
+                    self.send_header("Location", f"http://127.0.0.1:{redirect_server.server_address[1]}/steal-key")
                     self.end_headers()
                     return
                 seen_headers.append(self.headers.get("X-Key"))
@@ -198,16 +231,32 @@ class SurgeSwitchUnitTests(unittest.TestCase):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
 
+        proxy_url = f"http://127.0.0.1:{proxy_server.server_address[1]}"
         env = {**self.base_env, "PIKA_SURGE_API_URL": f"http://127.0.0.1:{server.server_address[1]}"}
-        with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}):
+        strip_keys = {
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        }
+        clean_proxy_env = {k: v for k, v in os.environ.items() if k not in strip_keys}
+        clean_proxy_env.update(HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url, http_proxy=proxy_url, https_proxy=proxy_url)
+        with patch.dict(os.environ, clean_proxy_env, clear=True):
             Handler.redirect_once = True
             redirected = surge_switch.maybe_switch_node(state_dir=self.root, env=env, now=990.0)
             Handler.redirect_once = False
             res = surge_switch.maybe_switch_node(state_dir=self.root, env=env, now=1000.0)
-        self.assertEqual((redirected.status, redirected.switched), ("error", False))
+        self.assertEqual(
+            (redirected.status, redirected.switched, redirected.error_type), ("error", False, "ValueError")
+        )
+        self.assertEqual(redirect_hits, [])
+        self.assertEqual(proxy_hits, [])
         self.assertTrue(res.switched)
         self.assertEqual(res.selected_policy, "Node-B")
         self.assertEqual(seen_headers, [FAKE_KEY])
