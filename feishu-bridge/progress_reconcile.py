@@ -37,38 +37,74 @@ class ReconcileDecision:
     stage_text: str
 
 
+def queued_telemetry_fields(
+    queued: dict[str, Any], *, detailed: bool, source_ticket: str = ""
+) -> tuple[dict[str, Any], str]:
+    """Return safe queued telemetry updates, stripping predecessor details when not detailed."""
+    pos = queued.get("queue_position")
+    total = queued.get("queue_total") or 0
+    updates: dict[str, Any] = {
+        "queued": True,
+        "queue_position": pos,
+        "queue_total": total,
+        "session_idle_seconds": None,
+        "session_has_pending_work": True,
+        "fallback_turn_ticket": source_ticket,
+    }
+    if detailed:
+        updates["queue_summary"] = queued["queue_summary"]
+        updates["action"] = queued["action"]
+        updates["background_tasks"] = queued["background_tasks"]
+        return updates, str(queued.get("plan") or "")
+    wait = f"排队第 {pos} 位 · 等待前序任务完成" if pos else "排队中 · 等待前序任务完成"
+    total_suffix = f"（共 {total} 条待处理）" if total else ""
+    plan_body = (
+        f"**队列等待状态**\n- ⏳ 排队第 {pos} 位{total_suffix}\n- 🔄 等待前序任务完成"
+        if pos
+        else "**队列等待状态**\n- ⏳ 等待前序任务完成"
+    )
+    updates["queue_summary"] = wait
+    updates["action"] = wait
+    updates["background_tasks"] = []
+    return updates, plan_body
+
+
 def suppress_private_fallback_turn(bridge: Any, db: Any, ticket: str, live: dict[str, Any]) -> bool:
-    """Clear cross-turn fallback fields when the active turn belongs to a private ticket."""
-    if not isinstance(live, dict) or not live.get("cross_turn_fallback"):
+    """Withhold cross-turn or queued predecessor details unless confirmed safe for this audience."""
+    if not isinstance(live, dict) or not (live.get("cross_turn_fallback") or live.get("queued")):
         return False
     other = str(live.get("fallback_turn_ticket") or "")
-    if not other or other == ticket:
+    if other and other == ticket:
         return False
-    is_private = bool(bridge.windows.is_private_ticket(db, other))
-    if not is_private and bridge.windows._has_table(db, "inbox"):
+    unsafe = not other or bool(bridge.windows.is_private_ticket(db, other))
+    if not unsafe and bridge.windows._has_table(db, "inbox"):
         row = db.execute("SELECT state FROM inbox WHERE ticket=?", (other,)).fetchone()
-        is_private = bool(row and row[0] == "owner_only")
-    if not is_private and bridge.windows._has_table(db, "work"):
+        unsafe = bool(row and row[0] == "owner_only")
+    if not unsafe and bridge.windows._has_table(db, "work"):
         cur_row = db.execute("SELECT scope FROM work WHERE ticket=?", (ticket,)).fetchone()
         other_row = db.execute("SELECT scope FROM work WHERE ticket=?", (other,)).fetchone()
         s_cur = _parse_scope(cur_row[0]) if cur_row else None
         s_other = _parse_scope(other_row[0]) if other_row else None
-        if (
+        if not _is_valid_scope(s_cur) or (
             s_cur is not None
             and s_cur[0] == "group"
-            and len(s_cur) >= 2
-            and s_other is not None
-            and (s_other[0] != "group" or len(s_other) < 2 or s_other[1] != s_cur[1])
+            and (not _is_valid_scope(s_other) or s_other is None or s_other[0] != "group" or s_other[1] != s_cur[1])
         ):
-            is_private = True
-    if not is_private:
+            unsafe = True
+    if not unsafe:
         return False
-    for key in ("action", "call_id", "actions_text", "plan", "milestone", "fallback_turn_ticket"):
-        live[key] = ""
-    live["actions"] = []
-    live["background_tasks"] = []
-    live["worker_active"] = False
-    live["cross_turn_fallback"] = False
+    if live.get("queued"):
+        updates, plan_body = queued_telemetry_fields(live, detailed=False, source_ticket="")
+        live.update(updates)
+        if live.get("plan"):
+            live["plan"] = plan_body
+    if live.get("cross_turn_fallback"):
+        for key in ("action", "call_id", "actions_text", "plan", "milestone", "fallback_turn_ticket"):
+            live[key] = ""
+        live["actions"] = []
+        live["background_tasks"] = []
+        live["worker_active"] = False
+        live["cross_turn_fallback"] = False
     return True
 
 

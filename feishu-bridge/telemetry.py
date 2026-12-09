@@ -14,6 +14,7 @@ import time
 
 import orca_runtime
 from progress import QUIET_TEXT
+import progress_reconcile
 import session_background
 import subworker_progress
 import subworker_siblings
@@ -1808,13 +1809,15 @@ def _apply_bg_and_subworkers(result, bg_tasks, subworkers, cfg):
         result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
 
 
-def _apply_queued_ticket(result, queued, subworkers, cfg):
+def _apply_queued_ticket(result, queued, subworkers, cfg, source_ticket=""):
     _, include_plan, detailed = cfg
-    keys = ("queue_position", "queue_total", "queue_summary", "action", "background_tasks")
-    result.update(queued=True, session_idle_seconds=None, session_has_pending_work=True, **{k: queued[k] for k in keys})
+    updates, plan_body = progress_reconcile.queued_telemetry_fields(
+        queued, detailed=detailed, source_ticket=source_ticket
+    )
+    result.update(updates)
     if include_plan:
         sub_plan = _format_subworker_plan(subworkers, detailed=detailed) if subworkers else ""
-        result["plan"] = f"{queued['plan']}\n\n{sub_plan}" if sub_plan else queued["plan"]
+        result["plan"] = f"{plan_body}\n\n{sub_plan}" if sub_plan else plan_body
     return result
 
 
@@ -2135,7 +2138,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             if queued := session_background.inspect_queued_ticket(
                 history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
             ):
-                return _apply_queued_ticket(result, queued, subworkers, cfg)
+                return _apply_queued_ticket(result, queued, subworkers, cfg, _extract_turn_ticket(items, turn))
             if _can_fallback_to_active_latest_turn(session, history, items, latest, ticket, hist_deadline):
                 alt = subworker_progress.latest_turn_id_in_scope(items, latest, ticket_turns)
                 _populate_active_turn_progress(
@@ -2329,7 +2332,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             owner_history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
         )
         if owner_queued and not worker_working:
-            return _apply_queued_ticket(result, owner_queued, subworkers, cfg)
+            return _apply_queued_ticket(result, owner_queued, subworkers, cfg, _extract_turn_ticket(items, owner_turn))
     owner_fallback = not (owner_in_ticket or owner_queued) and _can_fallback_to_active_latest_turn(
         session, owner_history, items, latest, ticket, owner_hist_deadline
     )

@@ -384,24 +384,34 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
             progress_reconcile.find_orphan_reconciliation(bridge, self.db, T1, {"session_idle_seconds": 40.0})
         )
 
-        # Concurrent unread supplement blocks closing UPDATE in the same SQL statement.
-        with self.db:
-            self.db.execute(
-                "INSERT INTO work(ticket,mid,scope,created,question,owner_chat,parent,seen) VALUES (?,?,?,?,?,?,?,0)",
-                (
-                    T3,
-                    "om_suprace",
-                    json.dumps(["group", GROUP_CHAT, "om_thrrace"]),
-                    1800000002000,
-                    "补充",
-                    SESSION,
-                    T1,
-                ),
+        # Concurrent unread supplement arriving after decision check blocks closing UPDATE atomically.
+        orig_find = progress_reconcile.find_orphan_reconciliation
+
+        def inject_unseen_child(*args: object, **kwargs: object) -> object:
+            decision = orig_find(*args, **kwargs)  # type: ignore[arg-type]
+            self.assertIsNotNone(decision)
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO work(ticket,mid,scope,created,question,owner_chat,parent,seen) VALUES (?,?,?,?,?,?,?,0)",
+                    (
+                        T3,
+                        "om_suprace",
+                        json.dumps(["group", GROUP_CHAT, "om_thrrace"]),
+                        1800000002000,
+                        "补充",
+                        SESSION,
+                        T1,
+                    ),
+                )
+            return decision
+
+        with patch.object(progress_reconcile, "find_orphan_reconciliation", side_effect=inject_unseen_child):
+            self.assertFalse(
+                progress_reconcile.reconcile_orphan_ticket(bridge, self.db, T1, ev1, {"session_idle_seconds": 40.0})
             )
-        self.assertFalse(
-            progress_reconcile.reconcile_orphan_ticket(bridge, self.db, T1, ev1, {"session_idle_seconds": 40.0})
-        )
-        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",))
+        row_t1 = self.db.execute("SELECT state,event FROM inbox WHERE ticket=?", (T1,)).fetchone()
+        self.assertEqual(row_t1[0], "claimed")
+        self.assertEqual(json.loads(row_t1[1])["message_id"], "om_par1")
 
         # Race on conversation.forward: if parent closes concurrently before BEGIN IMMEDIATE, linking rolls back.
         with self.db:

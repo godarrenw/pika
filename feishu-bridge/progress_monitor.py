@@ -2040,7 +2040,7 @@ def _monitor_progress(bridge, wake, log):
                 live = bridge.telemetry.inspect_live(
                     row[0] if row else None, ticket, worker=row[1] if row else None, **kwargs
                 )
-                if not detailed:
+                if not detailed or event.get("chat_type") == "group":
                     progress_reconcile.suppress_private_fallback_turn(bridge, db, ticket, live)
                 model = live.get("model", "")
                 if row and row[1]:
