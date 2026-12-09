@@ -172,15 +172,14 @@ def _has_newer_done_ticket(
         (ticket, owner_chat, created, created, rowid),
     ).fetchall()
     for cand_ticket, cand_scope, cand_mid in candidates:
-        if not _is_valid_scope(_parse_scope(cand_scope)):
+        if not _scopes_compatible(scope, mid, cand_scope, cand_mid):
             continue
         if has_routes and ticket_marker:
             cand_row = db.execute("SELECT marker FROM routes WHERE ticket=?", (cand_ticket,)).fetchone()
             cand_marker = str(cand_row[0] or "") if cand_row else ""
-            if cand_marker and cand_marker == ticket_marker:
-                return True
-        if _scopes_compatible(scope, mid, cand_scope, cand_mid):
-            return True
+            if cand_marker and cand_marker != ticket_marker:
+                continue
+        return True
     return False
 
 

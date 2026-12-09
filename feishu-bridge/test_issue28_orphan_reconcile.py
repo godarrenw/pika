@@ -323,6 +323,11 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
             ("a_null_scope", None, json.dumps(["group", GROUP_CHAT, "om_thrB"])),
             ("a_bad_json", "not-json", json.dumps(["group", GROUP_CHAT, "om_thrB"])),
             ("b_bad_json", json.dumps(["group", GROUP_CHAT, "om_thrA"]), "not-json"),
+            (
+                "diff_threads_same_marker",
+                json.dumps(["group", GROUP_CHAT, "om_thrA"]),
+                json.dumps(["group", GROUP_CHAT, "om_thrB"]),
+            ),
         )
         for label, scope_a, scope_b in invalid_cases:
             with self.subTest(case=label):
@@ -344,10 +349,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
 
         with self.db:
             self.db.execute(
-                "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrA"]), T1)
-            )
-            self.db.execute(
-                "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrB"]), T2)
+                "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrA"]), T2)
             )
         patched, fake_cli = self._patch_collector()
         self._run_quiet({"session_idle_seconds": 40.0}, now=1800000100.0, fake_cli=fake_cli)
