@@ -83,6 +83,37 @@ class ProjectStateAliasesTest(unittest.TestCase):
         self.assertIn("ProjectReadError", error)
         self.assertIn("corrupt-sibling.json: JSONDecodeError", error)
 
+    def test_format_read_error_and_project_deadlines_redact_credential_filenames(self):
+        formatted = projects.format_read_error(
+            [
+                {"file": "password=fixture-only.json", "error": "JSONDecodeError"},
+                {"file": "normal.json", "error": "ValueError"},
+            ]
+        )
+        self.assertEqual(formatted, "ProjectReadError (<redacted>: JSONDecodeError, normal.json: ValueError)")
+
+        record = projects.create_project(
+            "aliased",
+            "带别名项目",
+            status="active",
+            deadline="2026-12-15",
+            root=self.root,
+        )
+        path = projects.project_path(self.root, "aliased")
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        (path.parent / "password=fixture-only.json").write_bytes(b"{broken")
+        (path.parent / "corrupt-sibling.json").write_bytes(b"{broken")
+
+        due = projects.due_reminders
+        with patch.object(projects, "due_reminders", side_effect=lambda now, **kw: due(now, self.root, **kw)):
+            _, items, error = nerve._project_deadlines({}, datetime(2026, 12, 12, 9).timestamp(), False)
+        self.assertEqual(len(items), 1)
+        self.assertIsNotNone(error)
+        self.assertIn("ProjectReadError", error)
+        self.assertNotIn("password=fixture-only.json", error)
+        self.assertIn("<redacted>: JSONDecodeError", error)
+        self.assertIn("corrupt-sibling.json: JSONDecodeError", error)
+
 
 if __name__ == "__main__":
     unittest.main()

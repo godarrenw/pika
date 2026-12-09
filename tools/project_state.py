@@ -302,7 +302,11 @@ def format_read_error(errors):
     """Build a privacy-safe diagnostic summary for project read failures."""
     if not errors:
         return None
-    detail = ", ".join(f"{err['file']}: {err['error']}" for err in errors[:3])
+    parts = []
+    for err in errors[:3]:
+        filename = "<redacted>" if playbooks.has_credentials(err["file"]) else err["file"]
+        parts.append(f"{filename}: {err['error']}")
+    detail = ", ".join(parts)
     if len(errors) > 3:
         detail = f"{detail} (+{len(errors) - 3})"
     return f"ProjectReadError ({detail})"
