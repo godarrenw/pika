@@ -92,6 +92,18 @@ class ProjectStateAliasesTest(unittest.TestCase):
         )
         self.assertEqual(formatted, "ProjectReadError (<redacted>: JSONDecodeError, normal.json: ValueError)")
 
+        formatted_extra = projects.format_read_error(
+            [
+                {"file": "pwd=demo.json", "error": "JSONDecodeError"},
+                {"file": "session_id=demo.json", "error": "OSError"},
+                {"file": "normal.json", "error": "ValueError"},
+            ]
+        )
+        self.assertEqual(
+            formatted_extra,
+            "ProjectReadError (<redacted>: JSONDecodeError, <redacted>: OSError, normal.json: ValueError)",
+        )
+
         record = projects.create_project(
             "aliased",
             "带别名项目",
@@ -101,7 +113,8 @@ class ProjectStateAliasesTest(unittest.TestCase):
         )
         path = projects.project_path(self.root, "aliased")
         path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        (path.parent / "password=fixture-only.json").write_bytes(b"{broken")
+        (path.parent / "pwd=demo.json").write_bytes(b"{broken")
+        (path.parent / "session_id=demo.json").write_bytes(b"{broken")
         (path.parent / "corrupt-sibling.json").write_bytes(b"{broken")
 
         due = projects.due_reminders
@@ -110,9 +123,10 @@ class ProjectStateAliasesTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertIsNotNone(error)
         self.assertIn("ProjectReadError", error)
-        self.assertNotIn("password=fixture-only.json", error)
-        self.assertIn("<redacted>: JSONDecodeError", error)
+        self.assertNotIn("pwd=demo.json", error)
+        self.assertNotIn("session_id=demo.json", error)
         self.assertIn("corrupt-sibling.json: JSONDecodeError", error)
+        self.assertEqual(error.count("<redacted>: JSONDecodeError"), 2)
 
 
 if __name__ == "__main__":

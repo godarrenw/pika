@@ -304,7 +304,7 @@ def format_read_error(errors):
         return None
     parts = []
     for err in errors[:3]:
-        filename = "<redacted>" if playbooks.has_credentials(err["file"]) else err["file"]
+        filename = "<redacted>" if contains_credentials(err["file"]) else err["file"]
         parts.append(f"{filename}: {err['error']}")
     detail = ", ".join(parts)
     if len(errors) > 3:
