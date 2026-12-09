@@ -2113,8 +2113,25 @@ def serve_shortcut(db, ticket, event, *, routing=None):
     return True
 
 
+def _open_auto_group(event):
+    return (
+        event.get("chat_type") == "group"
+        and event.get("chat_id") in OPEN_AUTO_TOPIC_GROUPS
+        and event.get("chat_id") not in AUTO_TOPIC_GROUPS
+    )
+
+
+def _directed_other(event, text=None):
+    if text is None:
+        text = media.extract_post_text(event) if event.get("message_type") == "post" else event.get("content", "")
+    return bool(event.get("mentions_other")) or looks_directed_elsewhere(text, event.get("mentions"))
+
+
 def ambient(event):
-    return (event.get("_active_topic") or event.get("_verified_topic")) and not mentioned(event)
+    return (
+        bool(event.get("_active_topic") or event.get("_verified_topic"))
+        or (_open_auto_group(event) and _directed_other(event))
+    ) and not mentioned(event)
 
 
 def routing_event(event, root):
@@ -3047,22 +3064,11 @@ def deliver(db, cfg, *, routing=None):
                 direct_question = event["chat_type"] == "group" and triage.is_direct_pika_question(
                     text, mentioned_pika=mentioned_pika
                 )
-                directed_other = event.get("mentions_other", False) or looks_directed_elsewhere(
-                    text, event.get("mentions")
-                )
-                open_auto_reply = (
-                    event["chat_type"] == "group"
-                    and event["chat_id"] in OPEN_AUTO_TOPIC_GROUPS
-                    and event["chat_id"] not in AUTO_TOPIC_GROUPS
-                    and not directed_other
-                )
-                if (
-                    ambient(event)
-                    and not open_auto_reply
-                    and not explicit
-                    and not switch_remainder
-                    and not inbox_handoff
-                ):
+                directed_other = _directed_other(event, text)
+                open_auto_group = _open_auto_group(event)
+                open_auto_reply = open_auto_group and not directed_other
+                needs_triage = ambient(event) or (open_auto_group and not mentioned_pika and directed_other)
+                if needs_triage and not open_auto_reply and not explicit and not switch_remainder and not inbox_handoff:
                     pending = conversation.lookup(db, loc, event["message_id"], pending=True)
                     classify = partial(routing.result, ticket, triage.classify) if routing else triage.classify
                     classified = classify(
@@ -5479,7 +5485,7 @@ def accept_message(db, event, start, wake, *, received_ms=None):
         event["chat_type"] == "p2p"
         or mentioned(event)
         or event["chat_id"] in AUTO_TOPIC_GROUPS
-        or event["chat_id"] in OPEN_AUTO_TOPIC_GROUPS
+        or (_open_auto_group(event) and not _directed_other(event))
     ):
 
         def ack():
