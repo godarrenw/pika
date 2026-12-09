@@ -30,7 +30,26 @@ class Issue33MentionsAndCompactTests(unittest.TestCase):
                 mentions_other=True,
             )
         self.assertEqual((result["decision"], result["method"]), ("reply", "rule"))
-        self.assertTrue(triage.explicitly_addresses_bot("@_user_1 要 pika 帮你排一下吗"))
+        for positive_text in (
+            "@_user_1 要 pika 帮你排一下吗",
+            "@_user_1 需要 pika 帮忙",
+        ):
+            with self.subTest(positive_text=positive_text):
+                self.assertTrue(triage.explicitly_addresses_bot(positive_text))
+
+        for negated_text in (
+            "@_user_1 不需要 pika 处理报告，你来确认",
+            "@_user_1 不要 pika 管这个",
+            "@_user_1 不用 pika 处理",
+            "@_user_1 别让 pika 插手",
+            "@_user_1 不用叫 pika",
+        ):
+            with self.subTest(negated_text=negated_text):
+                self.assertFalse(triage.explicitly_addresses_bot(negated_text))
+                self.assertFalse(triage.is_direct_pika_question(negated_text))
+                with patch("triage._model_decision", return_value="ignore"):
+                    res = triage.classify(negated_text, sender_role="topic_member", mentions_other=True)
+                self.assertNotEqual(res["decision"], "reply")
         self.assertTrue(triage.is_direct_pika_question("@_user_1 要 pika 帮你排一下吗"))
         api.assert_not_called()
 
