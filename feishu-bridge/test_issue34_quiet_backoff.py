@@ -393,15 +393,41 @@ class QuietUpdateBackoffTests(unittest.TestCase):
             stack.enter_context(patch.object(bridge.progress, "_resolve_direct_client", return_value=healthy_direct))
             stack.enter_context(patch.object(bridge, "environment", return_value={}))
             stack.enter_context(patch.dict(feishu_direct._CLI_CIRCUITS, {key: cli_breaker}, clear=True))
-            patch_card = stack.enter_context(patch.object(bridge.progress, "patch_card"))
+            patch_card = stack.enter_context(
+                patch.object(bridge.progress, "patch_card", return_value={"retried": False, "attempts": 1})
+            )
 
             bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+            patch_card.assert_not_called()
+            row_before = self.db.execute(
+                "SELECT stage, ping_at, version FROM progress_cards WHERE ticket=?", (TICKET_A,)
+            ).fetchone()
+            self.assertEqual(row_before, (progress.FIRST_CARD_TEXT, 0, 1))
 
-        patch_card.assert_not_called()
+            clock[0] = 631.0
+            bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+
+        self.assertEqual(patch_card.call_count, 1)
+        self.assertEqual(patch_card.call_args.args[0], "om_card_1")
+        self.assertEqual(patch_card.call_args.args[1], progress.FIRST_CARD_TEXT)
+        row_after = self.db.execute(
+            "SELECT stage, ping_at, version FROM progress_cards WHERE ticket=?", (TICKET_A,)
+        ).fetchone()
+        self.assertEqual(row_after[0], progress.FIRST_CARD_TEXT)
+        self.assertGreater(row_after[1], 0)
 
     def test_translation_refresh_respects_quiet_backoff(self):
         self._enroll_card(TICKET_A)
         with self.db:
+            bridge.save_progress_live(
+                self.db,
+                TICKET_A,
+                "Running checks",
+                None,
+                None,
+                {"live_detail": "Running checks", "plan_text": None, "milestone": None},
+                pending_translation=True,
+            )
             self.db.execute("UPDATE progress_cards SET ping_at=? WHERE ticket=?", (9999999999.0, TICKET_A))
         clock = [600.0]
         cli_breaker = feishu_direct._CircuitBreaker(lambda: clock[0])
@@ -422,11 +448,38 @@ class QuietUpdateBackoffTests(unittest.TestCase):
             stack.enter_context(patch.object(bridge.progress, "_resolve_direct_client", return_value=None))
             stack.enter_context(patch.object(bridge, "environment", return_value={}))
             stack.enter_context(patch.dict(feishu_direct._CLI_CIRCUITS, {key: cli_breaker}, clear=True))
-            refresh_mock = stack.enter_context(patch.object(bridge, "refresh_progress_translation"))
+            stack.enter_context(
+                patch.object(
+                    bridge._progress_translations,
+                    "display",
+                    side_effect=lambda text: "正在运行检查" if text == "Running checks" else text,
+                )
+            )
+            stack.enter_context(patch.object(bridge._progress_translations, "waiting", return_value=False))
+            patch_card = stack.enter_context(
+                patch.object(bridge.progress, "patch_card", return_value={"retried": False, "attempts": 1})
+            )
 
             bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+            patch_card.assert_not_called()
+            trans_before, pending_before = self.db.execute(
+                "SELECT live_translation, translation_pending FROM progress_cards WHERE ticket=?", (TICKET_A,)
+            ).fetchone()
+            self.assertEqual(json.loads(trans_before)["live_detail"], "Running checks")
+            self.assertEqual(pending_before, 1)
 
-        refresh_mock.assert_not_called()
+            # Advance past open_until and verify translation patch runs and persists.
+            clock[0] = 631.0
+            bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+
+        self.assertEqual(patch_card.call_count, 1)
+        self.assertEqual(patch_card.call_args.args[0], "om_card_1")
+        self.assertEqual(patch_card.call_args.kwargs.get("live_detail"), "正在运行检查")
+        trans_after, pending_after = self.db.execute(
+            "SELECT live_translation, translation_pending FROM progress_cards WHERE ticket=?", (TICKET_A,)
+        ).fetchone()
+        self.assertEqual(json.loads(trans_after)["live_detail"], "正在运行检查")
+        self.assertEqual(pending_after, 0)
 
 
 if __name__ == "__main__":

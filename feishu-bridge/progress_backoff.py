@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import subprocess
 import threading
 import time
 
@@ -195,6 +196,63 @@ def reset(bridge=None) -> None:
             _STATES.clear()
         else:
             _STATES.pop(_bridge_key(bridge), None)
+
+
+def record_patch_outcome(bridge, *, duration_ms: float | None = None, exc: BaseException | None = None) -> bool:
+    """Update backoff state from a quiet/translation patch outcome; return True if CircuitOpen was suppressed."""
+    if exc is not None:
+        if delivery_retry.is_timeout_error(bridge, exc):
+            record_pressure(bridge, reason="timeout_patch")
+            return False
+        if is_circuit_open_error(bridge, exc):
+            record_pressure(bridge, reason="circuit_open")
+            return True
+        return False
+    if duration_ms is not None and duration_ms >= progress_events.SLOW_PATCH_THRESHOLD_MS:
+        record_pressure(bridge, reason="slow_patch")
+    else:
+        record_success(bridge)
+    return False
+
+
+def patch_translation_card(
+    bridge,
+    mid: str,
+    stage: str,
+    *,
+    ticket: str,
+    finished: bool,
+    header_template: str | None,
+    state: str | None,
+    displayed: dict,
+    context: dict,
+    locked: bool,
+) -> bool:
+    """Patch a card for refresh_progress_translation; track backoff for live cards."""
+    patch_started = time.monotonic()
+    try:
+        bridge.verify_identity()
+        bridge.progress.patch_card(
+            mid,
+            stage,
+            bridge.lark,
+            bridge.environment(),
+            ticket=ticket,
+            finished=finished,
+            header_template=header_template,
+            state=state,
+            **displayed,
+            **context,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if not finished and record_patch_outcome(bridge, exc=exc):
+            return False
+        if locked:
+            raise
+        return False
+    if not finished:
+        record_patch_outcome(bridge, duration_ms=(time.monotonic() - patch_started) * 1000)
+    return True
 
 
 def patch_quiet_card(
