@@ -37,6 +37,7 @@ PIKA_OWNER_DM_CHAT_ID = ""
 PIKA_COMMAND_CHAT_ID = ""
 PIKA_INBOX_CHAT_ID = ""
 PIKA_DELEGATE_OPEN_ID = ""
+# PIKA_OPEN_MENTION_CHAT_IDS = "" # Comma-separated group chat IDs where any user can @Pika to activate a topic.
 # PIKA_AI_FEED_CHAT_ID = ""     # Destination for AI updates.
 # PIKA_OWNER_NAME = ""          # Display name used in messages.
 # PIKA_OWNER_ALIASES = ""       # Comma-separated names for mention detection.
