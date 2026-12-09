@@ -171,8 +171,8 @@ class EventWatcherContextTests(unittest.TestCase):
                     "decide",
                     return_value={
                         "answers": {
-                            "needs_owner_action": {"choice": "yes"},
-                            "category": {"choice": "actionable"},
+                            "needs_owner_action": {"noul": 0.8},
+                            "category": {"choice": "actionable", "confidence": 0.9},
                         }
                     },
                 ) as mock_decide:
@@ -196,6 +196,7 @@ class EventWatcherContextTests(unittest.TestCase):
                     mock_decide.assert_called_once()
                     self.assertEqual([item["message_id"] for item in items_with_loop], [msg_id])
                     self.assertTrue(items_with_loop[0].get("has_open_loop"))
+                    self.assertEqual(items_with_loop[0].get("triage_category"), "actionable")
 
     def test_brain_events_preserves_media_parts_on_output_event(self):
         base = 1700000000

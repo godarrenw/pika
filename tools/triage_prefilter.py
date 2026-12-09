@@ -49,7 +49,7 @@ _SHORT_ACTION_OR_QUESTION_RE = re.compile(
     r"(?:吗|呢|啥|谁|哪[里儿个天]?|几点|几号|多少|怎么|咋|行不行|可否|是否)[？?\s!！。,.，]*$|"
     r"(?:^|[\s，,])(?:谁|哪[里儿个天]?|几点|几号|多少|怎么|咋)|"
     r"附件|图片|文件|视频|音频|语音|合并转发|位置|名片|截图|表格|文档|链接|紧急|加急|日志|报错|故障|异常|看看|图|"
-    r"(?:今天|明天|后天|今晚|明早|本周|下周|周[一二三四五六日天]|\d{1,2}[点号日/.-])(?:前|交|发|给|回|完)|"
+    r"(?:今天|明天|后天|今晚|明早|本周|下周|周[一二三四五六日天]|\d{1,2}[点号日/.-])(?:之?前|交|发|给|回|完)|"
     r"(?:前|尽快|马上)(?:交|发|给|回|看|改|审|批|签)|"
     r"(?:看|发|传|改|查|回|催|转|写|建|拉|开|签|批|审|测|修|核|跑)(?:一下|下|个)|"
     r"(?:帮|替)(?:我|他|她|大家)|"
@@ -220,7 +220,7 @@ def build_chat_context_index(entries, *, chat_key_fn, timestamp_fn, text_fn, rec
     positions = {}
     for key, chat_entries in by_chat.items():
         by_key = positions[key] = {}
-        recent = ()
+        recent: tuple[str, ...] = ()
         position = 0
         for entry in sorted(
             chat_entries.values(), key=lambda e: (e["stamp"] if e["stamp"] is not None else math.inf, e["seq"])

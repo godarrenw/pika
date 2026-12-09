@@ -57,6 +57,7 @@ class TriagePrefilterTests(unittest.TestCase):
             "[语音]",
             "[发一下]",
             "[明早交]",
+            "[周五之前]",
             "周五前交",
             "明早交",
             "发一下",
