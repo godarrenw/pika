@@ -1094,7 +1094,6 @@ class AlertStateTest(ScratchTest):
     def test_alert_state_debounces_transient_health_signatures(self):
         healthy = watchdog.Result("ok", "healthy")
         for name, signature in (
-            ("remote_nodes", "probe:remote_nodes:URLError"),
             ("feishu_bridge", "pump_stalled"),
             ("sentinel", "heartbeat_stale"),
             ("lark_brain", "stale:docs"),

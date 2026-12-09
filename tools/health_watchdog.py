@@ -25,7 +25,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 if __package__:
-    from . import net_resilience, private_config
+    from . import net_resilience, private_config, remote_node_debounce
     from .pika_launchagents import PYTHON_NAME, extract_script_and_subcmd
     from .pika_observability import Observability, format_json
     from .sqlite_utils import check_sqlite_runtime_safety, connect
@@ -35,6 +35,7 @@ if __package__:
 else:
     import private_config
     import net_resilience
+    import remote_node_debounce
     from pika_launchagents import PYTHON_NAME, extract_script_and_subcmd
     from pika_observability import Observability, format_json
     from sqlite_utils import check_sqlite_runtime_safety, connect
@@ -54,6 +55,8 @@ ORCA_WORKERS_TIMEOUT = 20
 ORCA_NODE_TIMEOUT = 30
 ORCA_RETRY_ATTEMPTS = 2
 ORCA_RETRY_BACKOFF = 0.5
+REMOTE_NODE_DEBOUNCE_STREAK = remote_node_debounce.REMOTE_NODE_DEBOUNCE_STREAK
+REMOTE_NODE_DEBOUNCE_SECONDS = remote_node_debounce.REMOTE_NODE_DEBOUNCE_SECONDS
 COOLDOWN = 4 * 3600
 STARTUP_GRACE = 60
 STALE_LOCK = 60
@@ -1357,6 +1360,10 @@ def is_transient_bridge_signature(signature):
     ) or (isinstance(signature, str) and signature.startswith("no_ready:"))
 
 
+def is_remote_node_transient_signature(check_name, signature):
+    return remote_node_debounce.is_remote_node_transient(check_name, signature, is_transient_probe_signature)
+
+
 def is_transient_alert_signature(check_name, signature):
     if is_transient_probe_signature(signature):
         return True
@@ -1448,8 +1455,10 @@ class AlertState:
                     if signature in previous:
                         sent, first_seen, prev_streak = previous[signature]
                         streak = max(1, int(prev_streak or 0)) + 1
+                        first_seen = first_seen or observed_at
                         db.execute(
-                            "UPDATE failures SET streak=? WHERE check_name=? AND signature=?", (streak, name, signature)
+                            "UPDATE failures SET streak=?, first_seen=? WHERE check_name=? AND signature=?",
+                            (streak, first_seen, name, signature),
                         )
                     else:
                         sent, first_seen, streak = None, observed_at, 1
@@ -1459,8 +1468,28 @@ class AlertState:
                             (name, signature, first_seen, streak),
                         )
                     db.execute("DELETE FROM recoveries WHERE check_name=? AND signature=?", (name, signature))
-                    required_streak = 2 if is_transient_alert_signature(name, signature) else 1
-                    if emit and streak >= required_streak and (sent is None or now - sent >= self.cooldown):
+                    req_streak, min_dur = remote_node_debounce.policy_for(
+                        name,
+                        signature,
+                        default_streak=2,
+                        is_transient_fn=is_transient_alert_signature,
+                        is_transient_probe_fn=is_transient_probe_signature,
+                    )
+                    suppressed, elapsed = remote_node_debounce.should_suppress(
+                        streak, first_seen, now, req_streak, min_dur
+                    )
+                    if suppressed:
+                        if is_remote_node_transient_signature(name, signature):
+                            remote_node_debounce.log_suppressed(signature, streak, req_streak, elapsed, min_dur)
+                            if not readonly and isinstance(self.path, Path):
+                                WatchdogLog(self.path.parent).emit(
+                                    "remote_nodes_debounced",
+                                    level="INFO",
+                                    outcome="debounced",
+                                    inputs={"error_type": signature, "count": streak},
+                                )
+                        continue
+                    if emit and (sent is None or now - sent >= self.cooldown):
                         if commit:
                             db.execute(
                                 "UPDATE failures SET last_sent=? WHERE check_name=? AND signature=?",

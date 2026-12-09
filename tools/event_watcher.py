@@ -63,7 +63,14 @@ if __package__:
         patrol_engine,
         project_state,
     )
-    from . import dream_memory, runtime_hygiene, session_error_recovery, triage_prefilter, workspace_atlas
+    from . import (
+        dream_memory,
+        remote_node_debounce,
+        runtime_hygiene,
+        session_error_recovery,
+        triage_prefilter,
+        workspace_atlas,
+    )
     from .worker_delivery import is_worker_delivered_in_feishu
 else:
     import pika_observability
@@ -77,6 +84,7 @@ else:
     import open_loops
     import patrol_engine
     import project_state
+    import remote_node_debounce
     import runtime_hygiene
     import session_error_recovery
     import triage_prefilter
@@ -1794,7 +1802,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                         check_name=name,
                     )
                 )
-            records[signature] = {**record, "active": False, "announced": False, "streak": 0}
+            records[signature] = {**record, "active": False, "announced": False, "streak": 0, "first_seen": None}
         if not active and name in repairs:
             repair = repairs[name]
             if name in verified and now - repair["dispatched_at"] < AUTO_REPAIR_COOLDOWN:
@@ -1803,20 +1811,17 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                 repairs.pop(name, None)
         ready_low_risk = []
         for signature, issue in active.items():
-            record = records.get(signature, {"generation": 0, "last_sent": None, "active": False, "streak": 0})
-            if not record["active"]:
-                record = {
-                    **record,
-                    "active": True,
-                    "announced": False,
-                    "generation": record["generation"] + 1,
-                    "streak": 1,
-                }
-            else:
-                record = {**record, "streak": record.get("streak", 1) + 1}
-            records[signature] = record
-            required_streak = TRANSIENT_CONFIRMATIONS if _is_transient_health_issue(name, signature, heal=heal) else 1
-            if record["streak"] < required_streak:
+            record, suppressed = remote_node_debounce.evaluate_health_record(
+                records,
+                signature,
+                now,
+                name,
+                default_streak=TRANSIENT_CONFIRMATIONS,
+                is_transient_fn=lambda c, s: _is_transient_health_issue(c, s, heal=heal),
+                is_transient_probe_fn=health_watchdog.is_transient_probe_signature,
+                diag_fn=_diagnostic,
+            )
+            if suppressed:
                 continue
             priority = (
                 "p0"
