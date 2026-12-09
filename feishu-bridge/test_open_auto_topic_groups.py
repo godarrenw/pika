@@ -1,0 +1,284 @@
+"""Unit tests for opt-in per-group open auto-topic mode (PIKA_OPEN_AUTO_TOPIC_CHAT_IDS)."""
+
+import contextlib
+import io
+import json
+import sqlite3
+import subprocess
+import time
+import unittest
+from unittest.mock import patch
+
+import bridge
+import bridge_settings
+
+
+def _event(**overrides):
+    base = {
+        "type": bridge.EVENT,
+        "chat_type": "group",
+        "chat_id": "oc_openauto1",
+        "message_id": "om_autoopen1",
+        "message_type": "text",
+        "sender_type": "user",
+        "sender_id": "ou_member_1",
+        "content": "请帮我看下这个问题",
+        "mentions": [],
+        "create_time": str(time.time_ns() // 1_000_000),
+    }
+    base.update(overrides)
+    return base
+
+
+class OpenAutoTopicGroupsTests(unittest.TestCase):
+    def test_parse_chat_id_set_reads_env_style_values(self):
+        parsed = bridge_settings.parse_chat_id_set("oc_openauto1, invalid, oc_openauto2")
+        self.assertEqual(parsed, frozenset({"oc_openauto1", "oc_openauto2"}))
+
+    def test_can_activate_topic_and_accepts_precedence_and_validation(self):
+        with patch.multiple(
+            bridge,
+            BOT="ou_bot_test",
+            OWNER="ou_owner_test",
+            DELEGATE="ou_delegate_test",
+            AUTO_TOPIC_GROUPS=frozenset({"oc_autogroup"}),
+            OPEN_AUTO_TOPIC_GROUPS=frozenset({"oc_openauto1", "oc_autogroup"}),
+            OPEN_MENTION_GROUPS=frozenset({"oc_opengroup1", "oc_openauto1"}),
+        ):
+            # Open auto-topic group: any valid user with non-empty sender_id without @Pika.
+            self.assertTrue(bridge.can_activate_topic(_event()))
+            self.assertTrue(bridge.accepts(_event(), bridge.JOINED))
+            self.assertFalse(bridge.can_activate_topic(_event(sender_type="bot")))
+            self.assertFalse(bridge.accepts(_event(sender_type="bot"), bridge.JOINED))
+            self.assertFalse(bridge.can_activate_topic(_event(sender_type=None)))
+            self.assertFalse(bridge.can_activate_topic(_event(sender_id="")))
+            self.assertFalse(bridge.accepts(_event(sender_id=""), bridge.JOINED))
+            self.assertFalse(bridge.accepts(_event(content="   "), bridge.JOINED))
+
+            # AUTO_TOPIC_GROUPS always takes precedence and stays strictly OWNER-only.
+            self.assertFalse(bridge.can_activate_topic(_event(chat_id="oc_autogroup", sender_id="ou_member_1")))
+            self.assertFalse(bridge.accepts(_event(chat_id="oc_autogroup", sender_id="ou_member_1"), bridge.JOINED))
+            self.assertFalse(bridge.can_activate_topic(_event(chat_id="oc_autogroup", sender_id="ou_delegate_test")))
+            self.assertTrue(bridge.can_activate_topic(_event(chat_id="oc_autogroup", sender_id="ou_owner_test")))
+
+            # OPEN_MENTION_GROUPS still requires @Pika.
+            self.assertFalse(bridge.can_activate_topic(_event(chat_id="oc_opengroup1")))
+            self.assertTrue(
+                bridge.can_activate_topic(
+                    _event(chat_id="oc_opengroup1", mentions=[{"id": "ou_bot_test", "key": "@_user_1"}])
+                )
+            )
+
+            # Unlisted ordinary group keeps OWNER/DELEGATE + @Pika activation.
+            self.assertFalse(bridge.can_activate_topic(_event(chat_id="oc_ordinarygroup", sender_id="ou_member_1")))
+            self.assertFalse(
+                bridge.can_activate_topic(_event(chat_id="oc_ordinarygroup", sender_id="ou_delegate_test"))
+            )
+            self.assertTrue(
+                bridge.can_activate_topic(
+                    _event(
+                        chat_id="oc_ordinarygroup",
+                        sender_id="ou_delegate_test",
+                        mentions=[{"id": "ou_bot_test", "key": "@_user_1"}],
+                    )
+                )
+            )
+
+    def test_subscribe_filter_accepts_open_auto_and_enforces_precedence(self):
+        now = time.time_ns() // 1_000_000
+        with patch.multiple(
+            bridge,
+            BOT="ou_bot_test",
+            OWNER="ou_owner_test",
+            DELEGATE="ou_delegate_test",
+            AUTO_TOPIC_GROUPS=frozenset({"oc_autogroup"}),
+            OPEN_AUTO_TOPIC_GROUPS=frozenset({"oc_openauto1", "oc_autogroup"}),
+            OPEN_MENTION_GROUPS=frozenset({"oc_opengroup1"}),
+        ):
+            accepted_auto_open = _event(message_id="om_autoopenok", create_time=str(now))
+            accepted_auto_owner = _event(
+                message_id="om_autoownerok", chat_id="oc_autogroup", sender_id="ou_owner_test", create_time=str(now)
+            )
+            rejected = [
+                _event(message_id="om_botsender", sender_type="bot", create_time=str(now)),
+                _event(message_id="om_ordinary", chat_id="oc_ordinarygroup", create_time=str(now)),
+                _event(message_id="om_openmentionnomention", chat_id="oc_opengroup1", create_time=str(now)),
+                _event(message_id="om_autononowner", chat_id="oc_autogroup", create_time=str(now)),
+            ]
+            jq_filter = bridge.subscribe_filter(now - 1, True)
+            out = subprocess.check_output(
+                ["/usr/bin/jq", "-c", jq_filter],
+                input="\n".join(map(json.dumps, [accepted_auto_open, accepted_auto_owner, *rejected])),
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(list(map(json.loads, out.splitlines())), [accepted_auto_open, accepted_auto_owner])
+
+    def test_record_live_security_boundaries_and_role_isolation(self):
+        now = time.time_ns() // 1_000_000
+        cfg = {"group": bridge.JOINED, "owner_dm": True}
+        with (
+            patch.multiple(
+                bridge,
+                BOT="ou_bot_test",
+                OWNER="ou_owner_test",
+                DELEGATE="ou_delegate_test",
+                OWNER_DM_CHAT="oc_ownerdm",
+                AUTO_TOPIC_GROUPS=frozenset({"oc_autogroup"}),
+                OPEN_AUTO_TOPIC_GROUPS=frozenset({"oc_openauto1"}),
+            ),
+            patch.object(bridge, "config", return_value=cfg),
+            contextlib.closing(sqlite3.connect(":memory:")) as db,
+        ):
+            db.execute("CREATE TABLE inbox(ticket TEXT PRIMARY KEY, mid TEXT UNIQUE, event TEXT, state TEXT)")
+            root_event = _event(create_time=str(now))
+            self.assertTrue(bridge.record_live(db, root_event, bridge.JOINED, now - 1, True))
+
+            # Control/slash commands from non-owner are still rejected.
+            slash_attempt = _event(message_id="om_autoslash", content="/status", create_time=str(now))
+            self.assertFalse(bridge.record_live(db, slash_attempt, bridge.JOINED, now - 1, True))
+
+            # Topic is activated and requester_role remains topic_member.
+            topics = db.execute("SELECT chat, alias FROM active_topics").fetchall()
+            self.assertEqual(topics, [("oc_openauto1", "om_autoopen1")])
+            identity = bridge.resolve_sender_identity("ou_member_1", root_event)
+            self.assertEqual(identity["requester_role"], "topic_member")
+
+            # progress_scope stays None (external group semantics, no detailed owner cards).
+            self.assertIsNone(bridge.progress_scope(root_event))
+            self.assertIsNone(bridge.progress_scope(_event(sender_id="ou_owner_test")))
+
+            # Unsupported-attachment owner notices stay locked to OWNER in DM/AUTO_TOPIC_GROUPS.
+            self.assertFalse(bridge.unsupported_message(_event(message_type="sticker"), cfg))
+            self.assertFalse(bridge.unsupported_message(_event(message_type="sticker", sender_id="ou_owner_test"), cfg))
+
+            # Owner-only reaction/totem/menu gates reject non-owner.
+            self.assertFalse(
+                bridge.handle_reaction_shortcut(
+                    db,
+                    {"user_id": "ou_member_1", "message_id": "om_autoopen1", "reaction_type": {"emoji_type": "OK"}},
+                    cfg,
+                )
+            )
+            self.assertFalse(
+                bridge.handle_totem(
+                    db,
+                    {"user_id": "ou_member_1", "message_id": "om_autoopen1", "reaction_type": {"emoji_type": "OK"}},
+                    cfg,
+                )
+            )
+            self.assertFalse(
+                bridge.handle_bot_menu(db, {"operator_open_id": "ou_member_1", "event_key": "menu_status"}, cfg)
+            )
+
+            ticket = db.execute("SELECT ticket FROM inbox WHERE mid='om_autoopen1'").fetchone()[0]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bridge.act(db, ticket, False)
+                self.assertEqual(json.loads(out.getvalue())["requester_role"], "topic_member")
+                for destination in ("owner-reply", "group-result", "choice", "follow", "recall"):
+                    with patch("sys.stdin", io.StringIO("test")), self.assertRaisesRegex(ValueError, "仅可在原话题"):
+                        bridge.act(db, ticket, True, destination=destination)
+                with self.assertRaisesRegex(ValueError, "禁止静默结束"):
+                    bridge.act(db, ticket, True, destination="dismiss")
+
+    def test_accept_message_triggers_immediate_typing_ack_for_open_auto_topic(self):
+        now = time.time_ns() // 1_000_000
+        cfg = {"group": bridge.JOINED, "owner_dm": True}
+        submitted = []
+
+        class _FakeAcks:
+            def submit(self, fn):
+                submitted.append(fn)
+
+        class _FakeWake:
+            def set(self):
+                pass
+
+        with (
+            patch.multiple(
+                bridge,
+                BOT="ou_bot_test",
+                OWNER="ou_owner_test",
+                DELEGATE="ou_delegate_test",
+                AUTO_TOPIC_GROUPS=frozenset({"oc_autogroup"}),
+                OPEN_AUTO_TOPIC_GROUPS=frozenset({"oc_openauto1"}),
+                _acks=_FakeAcks(),
+            ),
+            patch.object(bridge, "config", return_value=cfg),
+            patch.object(bridge, "health"),
+            contextlib.closing(sqlite3.connect(":memory:")) as db,
+        ):
+            db.execute("CREATE TABLE inbox(ticket TEXT PRIMARY KEY, mid TEXT UNIQUE, event TEXT, state TEXT)")
+            bridge.accept_message(db, _event(create_time=str(now)), now - 1, _FakeWake(), received_ms=now)
+            self.assertEqual(len(submitted), 1)
+
+    def test_unmentioned_followup_replies_reliably_unless_directed_elsewhere(self):
+        now = time.time_ns() // 1_000_000
+        cfg = {"group": bridge.JOINED, "owner_dm": True}
+        with (
+            patch.multiple(
+                bridge,
+                BOT="ou_bot_test",
+                OWNER="ou_owner_test",
+                DELEGATE="ou_delegate_test",
+                AUTO_TOPIC_GROUPS=frozenset({"oc_autogroup"}),
+                OPEN_AUTO_TOPIC_GROUPS=frozenset({"oc_openauto1"}),
+            ),
+            patch.object(bridge, "config", return_value=cfg),
+            contextlib.closing(sqlite3.connect(":memory:")) as db,
+        ):
+            bridge.windows.schema(db)
+            bridge.progress.schema(db)
+            bridge.choices.schema(db)
+            db.execute("CREATE TABLE inbox(ticket TEXT PRIMARY KEY, mid TEXT UNIQUE, event TEXT, state TEXT)")
+            db.execute("CREATE TABLE switch_requests(ticket TEXT PRIMARY KEY, result TEXT)")
+            bridge.progress_columns(db)
+            bridge.sent_schema(db)
+
+            root = _event(message_id="om_root1", content="帮我看下这段日志", create_time=str(now))
+            self.assertTrue(bridge.record_live(db, root, bridge.JOINED, now - 1, True))
+            # Mark root done so follow-up is not absorbed as a supplement to an inflight task.
+            db.execute("UPDATE inbox SET state='done' WHERE mid='om_root1'")
+
+            # Short conversational unmentioned follow-up in the same topic must NOT be triaged/dropped.
+            followup = _event(
+                message_id="om_follow1",
+                root_id="om_root1",
+                content="好的",
+                create_time=str(now + 1),
+            )
+            self.assertTrue(bridge.record_live(db, followup, bridge.JOINED, now - 1, True))
+
+            with (
+                patch.object(
+                    bridge.triage, "classify", side_effect=AssertionError("should not triage open auto reply")
+                ),
+                patch.object(bridge, "hand_to_chat") as send,
+                patch.object(bridge, "acknowledge"),
+                patch.object(bridge.windows, "route", return_value="marker_1"),
+                patch.object(bridge.windows, "materialize", return_value="session_1"),
+            ):
+                processed = bridge.deliver(db, cfg)
+            self.assertEqual(processed, 1)
+            send.assert_called_once()
+
+            # Follow-up directed elsewhere (@other) should still be triaged and not forced to reply.
+            directed_other = _event(
+                message_id="om_other1",
+                root_id="om_root1",
+                content="@_user_1 今天你值班",
+                mentions=[{"id": "ou_colleague", "key": "@_user_1"}],
+                create_time=str(now + 2),
+            )
+            self.assertTrue(bridge.record_live(db, directed_other, bridge.JOINED, now - 1, True))
+            with (
+                patch.object(bridge.triage, "classify", wraps=bridge.triage.classify) as classify,
+                patch.object(bridge.triage, "_model_decision", return_value="ignore"),
+                patch.object(bridge, "hand_to_chat") as send_other,
+                patch.object(bridge, "acknowledge"),
+                patch.object(bridge, "finish_typing"),
+            ):
+                bridge.deliver(db, cfg)
+            classify.assert_called_once()
+            self.assertTrue(classify.call_args.kwargs["mentions_other"])
+            send_other.assert_not_called()

@@ -62,7 +62,7 @@ import feishu_direct
 import hotpool as hotpool
 import slash_router
 import task_goal as task_goal
-from feishu_card import notation as notation
+from feishu_card import extract_message_text as _feishu_extract_message_text, notation as notation
 from feishu_markdown import find_forbidden_terms, sanitize_for_feishu_card, strip_markdown_for_plain_text
 
 
@@ -74,7 +74,7 @@ import control_status
 import fastpath
 
 from bridge_settings import APP, BOT, COMMAND_CHAT, DELEGATE, HOME, HOOK_ID as HOOK_ID, OWNER, OWNER_DM_CHAT, PRIVATE
-from bridge_settings import OPEN_MENTION_GROUPS
+from bridge_settings import OPEN_AUTO_TOPIC_GROUPS, OPEN_MENTION_GROUPS
 
 _DEFAULT_PRIVATE = PRIVATE
 CONFIG = PRIVATE / "bridge.json"
@@ -654,6 +654,8 @@ def can_activate_topic(event):
     chat_id = event.get("chat_id")
     if chat_id in AUTO_TOPIC_GROUPS:
         return sender == OWNER
+    if chat_id in OPEN_AUTO_TOPIC_GROUPS:
+        return event.get("sender_type") == "user"
     if chat_id in OPEN_MENTION_GROUPS:
         return event.get("sender_type") == "user" and mentioned(event)
     return sender in (OWNER, DELEGATE) and mentioned(event)
@@ -727,7 +729,9 @@ def subscribe_filter(start_ms, owner_dm):
     dm = f'(.chat_type == "p2p" and .sender_id == "{OWNER}")' if owner_dm is True else "false"
     auto_groups = ", ".join(map(json.dumps, sorted(AUTO_TOPIC_GROUPS)))
     auto = f'(.sender_id == "{OWNER}" and (.chat_id | IN({auto_groups})))' if AUTO_TOPIC_GROUPS else "false"
-    open_groups = ", ".join(map(json.dumps, sorted(OPEN_MENTION_GROUPS - AUTO_TOPIC_GROUPS)))
+    open_auto_groups = ", ".join(map(json.dumps, sorted(OPEN_AUTO_TOPIC_GROUPS - AUTO_TOPIC_GROUPS)))
+    open_auto = f"(.chat_id | IN({open_auto_groups}))" if open_auto_groups else "false"
+    open_groups = ", ".join(map(json.dumps, sorted(OPEN_MENTION_GROUPS - AUTO_TOPIC_GROUPS - OPEN_AUTO_TOPIC_GROUPS)))
     open_mention = f'((.chat_id | IN({open_groups})) and any(.mentions[]?; .id == "{BOT}"))' if open_groups else "false"
     types = ", ".join(
         map(
@@ -739,6 +743,7 @@ def subscribe_filter(start_ms, owner_dm):
         f'select(.type == "{EVENT}" and (.message_type | IN({types})) and .sender_type == "user" '
         f'and ({dm} or (.chat_type == "group" and ('
         f"{auto} or "
+        f"{open_auto} or "
         f"((.sender_id | IN({principals})) "
         f'and any(.mentions[]?; .id == "{BOT}")) '
         f"or {open_mention} "
@@ -3022,6 +3027,7 @@ def deliver(db, cfg, *, routing=None):
                 with db:
                     db.execute("UPDATE inbox SET state='queued' WHERE ticket=? AND state='intake'", (ticket,))
             revision = None
+            open_auto_reply = False
             if not retry_model and not snapshot and not reopened:
                 revision = approval_revision(event)
                 if serve_switch(db, ticket, command_event, loc, **route_options):
@@ -3041,11 +3047,23 @@ def deliver(db, cfg, *, routing=None):
                 direct_question = event["chat_type"] == "group" and triage.is_direct_pika_question(
                     text, mentioned_pika=mentioned_pika
                 )
-                if ambient(event) and not explicit and not switch_remainder and not inbox_handoff:
+                directed_other = event.get("mentions_other", False) or looks_directed_elsewhere(
+                    text, event.get("mentions")
+                )
+                open_auto_reply = (
+                    event["chat_type"] == "group"
+                    and event["chat_id"] in OPEN_AUTO_TOPIC_GROUPS
+                    and event["chat_id"] not in AUTO_TOPIC_GROUPS
+                    and not directed_other
+                )
+                if (
+                    ambient(event)
+                    and not open_auto_reply
+                    and not explicit
+                    and not switch_remainder
+                    and not inbox_handoff
+                ):
                     pending = conversation.lookup(db, loc, event["message_id"], pending=True)
-                    directed_other = event.get("mentions_other", False) or looks_directed_elsewhere(
-                        text, event.get("mentions")
-                    )
                     classify = partial(routing.result, ticket, triage.classify) if routing else triage.classify
                     classified = classify(
                         text,
@@ -3178,7 +3196,7 @@ def deliver(db, cfg, *, routing=None):
             if (
                 not retry_model
                 and state in ("intake", "queued")
-                and (not ambient(event) or windows.explicit_new(event["content"]))
+                and (not ambient(event) or open_auto_reply or windows.explicit_new(event["content"]))
             ):
                 acknowledge_queued(db, event, cfg)
         except _RoutingPending:
@@ -4793,54 +4811,8 @@ def send_bot_menu(db, intent, event_id):
     return True
 
 
-def _collect_text_fragments(node, out):
-    if isinstance(node, str):
-        text = " ".join(node.split())
-        if text:
-            out.append(text)
-    elif isinstance(node, list):
-        for item in node:
-            _collect_text_fragments(item, out)
-    elif isinstance(node, dict):
-        tag = node.get("tag")
-        if tag == "button":
-            return
-        for key in ("title", "subtitle", "text", "content", "header", "body", "elements", "columns"):
-            if key in node:
-                _collect_text_fragments(node[key], out)
-
-
 def _extract_message_text(source):
-    if not isinstance(source, dict):
-        return ""
-    msg_type = source.get("msg_type") or source.get("message_type") or ""
-    raw = source.get("content", "")
-    if msg_type == "post":
-        post_raw = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
-        extracted = media.extract_post_text({"message_type": "post", "content": post_raw})
-        if extracted:
-            return " ".join(extracted.split())
-    if isinstance(raw, dict):
-        if isinstance(raw.get("text"), str):
-            return " ".join(raw["text"].split())
-        parts = []
-        _collect_text_fragments(raw, parts)
-        if parts:
-            return " ".join(parts)
-        return " ".join(json.dumps(raw, ensure_ascii=False).split())
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict):
-            if isinstance(parsed.get("text"), str):
-                return " ".join(parsed["text"].split())
-            parts = []
-            _collect_text_fragments(parsed, parts)
-            if parts:
-                return " ".join(parts)
-    return " ".join(str(raw or "").split())
+    return _feishu_extract_message_text(source, extract_post_text=media.extract_post_text)
 
 
 def _stronger_retry_model(current_model):
@@ -5503,7 +5475,12 @@ def accept_message(db, event, start, wake, *, received_ms=None):
         return
     wake.set()
     _progress_wake.set()
-    if event["chat_type"] == "p2p" or mentioned(event) or event["chat_id"] in AUTO_TOPIC_GROUPS:
+    if (
+        event["chat_type"] == "p2p"
+        or mentioned(event)
+        or event["chat_id"] in AUTO_TOPIC_GROUPS
+        or event["chat_id"] in OPEN_AUTO_TOPIC_GROUPS
+    ):
 
         def ack():
             with contextlib.closing(open_bridge()) as conn:
@@ -6540,10 +6517,16 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
         if destination == "dismiss":
             text = media.extract_post_text(event) if event["message_type"] == "post" else event.get("content", "")
             mentioned_pika = mentioned(event)
+            directed_other = event.get("mentions_other", False) or looks_directed_elsewhere(text, event.get("mentions"))
             if (
                 mentioned_pika
                 or triage.is_direct_pika_question(text, mentioned_pika=mentioned_pika)
                 or triage._CALLED.search(text or "")
+                or (
+                    event.get("chat_id") in OPEN_AUTO_TOPIC_GROUPS
+                    and event.get("chat_id") not in AUTO_TOPIC_GROUPS
+                    and not directed_other
+                )
             ):
                 raise ValueError("明确@Pika或直接向Pika提问的消息禁止静默结束，必须回复")
             if (

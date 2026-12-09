@@ -37,3 +37,4 @@ def parse_chat_id_set(raw: str | None) -> frozenset[str]:
 
 
 OPEN_MENTION_GROUPS: frozenset[str] = parse_chat_id_set(os.environ.get("PIKA_OPEN_MENTION_CHAT_IDS"))
+OPEN_AUTO_TOPIC_GROUPS: frozenset[str] = parse_chat_id_set(os.environ.get("PIKA_OPEN_AUTO_TOPIC_CHAT_IDS"))
