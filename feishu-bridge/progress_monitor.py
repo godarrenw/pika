@@ -12,6 +12,7 @@ import time
 import uuid
 
 import delivery_retry
+import progress_backoff
 import progress_events
 import progress_reconcile
 import subworker_progress
@@ -1585,7 +1586,7 @@ class ProgressPass:
                 with self.bridge.feishu_direct.request_deadline(self.deadline):
                     entered = True
                     yield acquired
-            if acquired:
+            if acquired and not (phase == "update" and progress_backoff.consume_skipped(self.bridge)):
                 prev_failure = self.failures.pop(key, None)
                 if prev_failure is not None:
                     progress_events.emit_api_recovered(self.bridge, ticket=ticket, phase=phase, attempt=prev_failure[0])
@@ -1911,6 +1912,8 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         if handoff.preserve_snapshot:
             bridge.refresh_progress_translation(db, ticket, locked=True)
             return
+        if progress_backoff.should_skip_quiet_update(bridge):
+            return
         checked = time.strftime("%H:%M:%S", time.localtime(time.time()))
         detail = bridge.telemetry.format_live_detail(
             model,
@@ -1938,42 +1941,20 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         ):
             context = bridge.progress_context(db, ticket, event)
             db.commit()
-            patch_started = time.monotonic()
-            retried = False
-            try:
-                res = bridge.progress.patch_card(
-                    card, display_stage, bridge.lark, bridge.environment(), ticket=ticket, **displayed, **context
-                )
-                retried = isinstance(res, dict) and bool(res.get("retried"))
-            except BaseException as exc:
-                if delivery_retry.is_timeout_error(bridge, exc):
-                    meta = bridge.feishu_direct.last_operation_meta() if hasattr(bridge, "feishu_direct") else {}
-                    progress_events.record_quiet_update(
-                        bridge,
-                        activity,
-                        ticket,
-                        mid=card,
-                        stage=stage,
-                        live=live,
-                        rebound=rebound,
-                        duration_ms=(time.monotonic() - patch_started) * 1000,
-                        recovery_stages=UPSTREAM_BLUE_STAGES,
-                        retried=bool(meta.get("retried")),
-                        timed_out=True,
-                    )
-                raise
-            progress_events.record_quiet_update(
+            if not progress_backoff.patch_quiet_card(
                 bridge,
                 activity,
                 ticket,
-                mid=card,
+                card=card,
+                display_stage=display_stage,
                 stage=stage,
                 live=live,
                 rebound=rebound,
-                duration_ms=(time.monotonic() - patch_started) * 1000,
+                displayed=displayed,
+                context=context,
                 recovery_stages=UPSTREAM_BLUE_STAGES,
-                retried=retried,
-            )
+            ):
+                return
         db.execute(
             "UPDATE progress_cards SET ping_at=? WHERE ticket=?", (time.time() + bridge.progress.QUIET_SECONDS, ticket)
         )
