@@ -74,6 +74,7 @@ import control_status
 import fastpath
 
 from bridge_settings import APP, BOT, COMMAND_CHAT, DELEGATE, HOME, HOOK_ID as HOOK_ID, OWNER, OWNER_DM_CHAT, PRIVATE
+from bridge_settings import OPEN_MENTION_GROUPS
 
 _DEFAULT_PRIVATE = PRIVATE
 CONFIG = PRIVATE / "bridge.json"
@@ -650,8 +651,11 @@ def can_activate_topic(event):
     sender = event.get("sender_id")
     if not sender or event.get("chat_type") != "group":
         return False
-    if event.get("chat_id") in AUTO_TOPIC_GROUPS:
+    chat_id = event.get("chat_id")
+    if chat_id in AUTO_TOPIC_GROUPS:
         return sender == OWNER
+    if chat_id in OPEN_MENTION_GROUPS:
+        return event.get("sender_type") == "user" and mentioned(event)
     return sender in (OWNER, DELEGATE) and mentioned(event)
 
 
@@ -723,6 +727,8 @@ def subscribe_filter(start_ms, owner_dm):
     dm = f'(.chat_type == "p2p" and .sender_id == "{OWNER}")' if owner_dm is True else "false"
     auto_groups = ", ".join(map(json.dumps, sorted(AUTO_TOPIC_GROUPS)))
     auto = f'(.sender_id == "{OWNER}" and (.chat_id | IN({auto_groups})))' if AUTO_TOPIC_GROUPS else "false"
+    open_groups = ", ".join(map(json.dumps, sorted(OPEN_MENTION_GROUPS - AUTO_TOPIC_GROUPS)))
+    open_mention = f'((.chat_id | IN({open_groups})) and any(.mentions[]?; .id == "{BOT}"))' if open_groups else "false"
     types = ", ".join(
         map(
             json.dumps,
@@ -735,6 +741,7 @@ def subscribe_filter(start_ms, owner_dm):
         f"{auto} or "
         f"((.sender_id | IN({principals})) "
         f'and any(.mentions[]?; .id == "{BOT}")) '
+        f"or {open_mention} "
         'or ((.thread_id // "")!="") '
         'or ((.root_id // "")!="")))) '
         f"and (.create_time | tonumber?) >= {start_ms})"
