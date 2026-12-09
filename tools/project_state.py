@@ -156,7 +156,7 @@ def text_list(values, *, location=False):
 
 
 def validate(record, project_id):
-    if not isinstance(record, dict) or set(record) - REMINDER_FIELDS != set(FIELDS) or record["id"] != project_id:
+    if not isinstance(record, dict) or not set(FIELDS).issubset(record) or record["id"] != project_id:
         raise ValueError("项目字段不完整或 ID 与文件名不一致")
     clean_text(record["name"])
     valid_status(record["status"])
@@ -166,6 +166,8 @@ def validate(record, project_id):
         raise ValueError("提前准备天数应为非负整数")
     if record.get("next_remind_at") is not None:
         reminder_datetime(record["next_remind_at"])
+    if "aliases" in record:
+        text_list(record["aliases"])
     clean_text(record["owner"], optional=True)
     clean_text(record["next_action"], optional=True)
     for field in ("stakeholders", "workspace_paths", "blockers"):
@@ -294,6 +296,20 @@ def list_projects(root=ROOT, *, errors=None):
     if errors is not None:
         errors.extend(failures)
     return projects
+
+
+def format_read_error(errors):
+    """Build a privacy-safe diagnostic summary for project read failures."""
+    if not errors:
+        return None
+    parts = []
+    for err in errors[:3]:
+        filename = "<redacted>" if contains_credentials(err["file"]) else err["file"]
+        parts.append(f"{filename}: {err['error']}")
+    detail = ", ".join(parts)
+    if len(errors) > 3:
+        detail = f"{detail} (+{len(errors) - 3})"
+    return f"ProjectReadError ({detail})"
 
 
 def due_reminders(today=None, root=ROOT, *, errors=None):
