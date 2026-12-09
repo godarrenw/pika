@@ -66,6 +66,7 @@ _WORK = re.compile(
     re.I,
 )
 _MENTION = re.compile(r"(?<![a-zA-Z0-9_.+-])@(?:_user_\d+|[^\s，,。！!？?：:]+)\s*[，,：:]?\s*")
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.S)
 _SOCIAL_SEPARATOR = re.compile(r"[，,。！!；;]+")
 _TO_OTHERS = re.compile(
     r"^(?:(?:小[\u4e00-\u9fff]{1,2}|[\u4e00-\u9fff]{1,3}(?:老师|同学)|"
@@ -148,14 +149,18 @@ def _model_decision(context):
         return None
 
 
+def _explicitly_called(text: str) -> bool:
+    unquoted = _CODE_SPAN.sub("", text).strip()
+    plain = _MENTION.sub("", unquoted).strip()
+    return bool(_CALLED.search(unquoted) or _CALLED.search(plain))
+
+
 def explicitly_addresses_bot(message_text) -> bool:
-    text = (message_text or "").strip()
-    plain = _MENTION.sub("", text).strip()
-    return bool(_CALLED.search(text) or _CALLED.search(plain))
+    return _explicitly_called((message_text or "").strip())
 
 
 def looks_directed_elsewhere(text, mentions=None, *, bot_id="") -> bool:
-    text = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", text, flags=re.S)
+    text = _CODE_SPAN.sub("", text)
     other_keys = []
     if isinstance(mentions, list):
         for m in mentions:
@@ -169,7 +174,7 @@ def looks_directed_elsewhere(text, mentions=None, *, bot_id="") -> bool:
         return True
     return bool(
         re.search(
-            r"(?<![a-zA-Z0-9_.])@(?:_user_\d+|[A-Za-z0-9_.-]{1,32}(?=\s|$)|[\u4e00-\u9fff]{1,4}(?=\s|[，,：:]))"
+            r"(?<![a-zA-Z0-9_.])@(?:_user_\d+|(?=[A-Za-z0-9_.-]*[A-Za-z0-9])[A-Za-z0-9_.-]{1,32}(?=\s|$)|[\u4e00-\u9fff]{1,4}(?=\s|[，,：:]))"
             r"|转问|改问|请.{1,12}(?:老师|同学|经理|先生|女士).{0,4}(?:答|看|确认)|^.{1,8}(?:老师|同学|经理)[，,：:]",
             text,
         )
@@ -179,7 +184,7 @@ def looks_directed_elsewhere(text, mentions=None, *, bot_id="") -> bool:
 def is_direct_pika_question(message_text, *, mentioned_pika=False) -> bool:
     text = (message_text or "").strip()
     plain = _MENTION.sub("", text).strip()
-    return bool(mentioned_pika or _CALLED.search(text) or _CALLED.search(plain)) and bool(
+    return bool(mentioned_pika or _explicitly_called(text)) and bool(
         "?" in text or "？" in text or _QUESTION.search(plain)
     )
 
@@ -199,7 +204,7 @@ def classify(
     plain = _MENTION.sub("", text).strip()
     if is_direct_pika_question(text, mentioned_pika=mentioned_pika):
         return _result("reply", "直接@Pika提问，禁止静默丢弃")
-    if mentioned_pika or _CALLED.search(text) or _CALLED.search(plain):
+    if mentioned_pika or _explicitly_called(text):
         return _result("reply", "直接呼叫 Pika")
     social_parts = [part for part in _SOCIAL_SEPARATOR.split(plain) if part.strip()]
     if (text and not plain and mentions_other) or (

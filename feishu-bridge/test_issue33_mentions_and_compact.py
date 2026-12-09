@@ -19,6 +19,8 @@ class Issue33MentionsAndCompactTests(unittest.TestCase):
         self.assertFalse(bridge.looks_directed_elsewhere("@不是之前改的", []))
         self.assertFalse(bridge.looks_directed_elsewhere("@不是之前改的", None))
         self.assertFalse(bridge.looks_directed_elsewhere("这是 @ 符号"))
+        self.assertFalse(bridge.looks_directed_elsewhere("请检查 @- 和配置"))
+        self.assertFalse(bridge.looks_directed_elsewhere("请检查 @. 和 @_ 配置"))
         self.assertFalse(bridge.looks_directed_elsewhere("contact test@example.com"))
         self.assertTrue(bridge.looks_directed_elsewhere("@小王，看下", [{"id": "ou_other", "key": "@小王"}]))
 
@@ -66,6 +68,8 @@ class Issue33MentionsAndCompactTests(unittest.TestCase):
             "@_user_1 pika@example.com",
             "pika@example.com?",
             "@_user_1 要 pika@example.com 吗",
+            "@_user_1 请看代码 `@Pika` 的用法",
+            "@_user_1 示例：\n```\n@Pika 帮我看下\n```",
         ):
             with self.subTest(email_text=email_text):
                 self.assertFalse(triage.explicitly_addresses_bot(email_text))
