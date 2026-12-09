@@ -13,6 +13,7 @@ import uuid
 
 import delivery_retry
 import progress_events
+import progress_reconcile
 import subworker_progress
 import surge_switch
 from tools import pika_observability, state_files
@@ -1646,11 +1647,15 @@ def automatic_first_cards(bridge, db, activity=None, *, cycle=None):
                     continue
                 bridge.progress.prepare(db, ticket, [("card", bridge.progress.FIRST_CARD_TEXT)])
             try:
-                if db.execute(receipt_query, ticket_params).fetchone() is None:
+                if (receipt := db.execute(receipt_query, ticket_params).fetchone()) is None:
                     continue
                 bridge.verify_identity()
                 live = activity(ticket) if activity else {}
                 _auto_bind_worker(bridge, db, ticket, live)
+                if not receipt[0] and progress_reconcile.reconcile_uncarded_orphan(
+                    bridge, db, ticket, live, now=time.time()
+                ):
+                    continue
                 # The context can persist task_origin. Commit it before sending.
                 with db:
                     context = bridge.progress_context(db, ticket, event)
@@ -1834,6 +1839,7 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
     model, tool, call_id = (live.get(key, "") for key in ("model", "action", "call_id"))
     worker = live.get("discovered_worker") or live.get("observed_worker")
     terminal_state = str(live.get("worker_terminal_state") or "").strip().lower()
+    abnormal_terminal = bool(terminal_state and terminal_state not in bridge.NORMAL_WORKER_TERMINAL_STATES)
     handoff = subworker_progress.resolve_handoff_snapshot(
         db, ticket, live, rebound=rebound, normal_terminal_states=bridge.NORMAL_WORKER_TERMINAL_STATES
     )
@@ -1845,10 +1851,11 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
         fp_fields.append(actions_text)
     fingerprint = bridge.progress.digest(json.dumps(fp_fields))
     now = time.time()
+    reconcile = progress_reconcile.find_orphan_reconciliation(
+        bridge, db, ticket, live, stage=stage, recovering=recovering, abnormal_terminal=abnormal_terminal, now=now
+    )
     if (
-        not rebound
-        and not legacy_failure
-        and not silent_legacy_failure
+        not (rebound or legacy_failure or silent_legacy_failure or reconcile)
         and deadline is not None
         and deadline > now
         and (
@@ -1880,7 +1887,6 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
                 text = bridge.NETWORK_INTERRUPTED if bridge.progress_scope(event) else bridge.NETWORK_INTERRUPTED_REPLY
             bridge.finish_progress(db, ticket, text, "orange")
             return
-        abnormal_terminal = bool(terminal_state and terminal_state not in bridge.NORMAL_WORKER_TERMINAL_STATES)
         suspended = (
             recovering
             or live.get("worker_activity_unknown")
@@ -1888,6 +1894,11 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             or bool(live.get("queued"))
             or stage in (UPSTREAM_RETRY_WAITING, SILENT_STALL_RETRY_WAITING)
         )
+        if not suspended and not abnormal_terminal and reconcile:
+            if progress_reconcile.reconcile_orphan_ticket(
+                bridge, db, ticket, event, live, stage=stage, card_mid=card, now=now
+            ):
+                return
         if not suspended and (
             abnormal_terminal
             or (
@@ -2029,6 +2040,8 @@ def _monitor_progress(bridge, wake, log):
                 live = bridge.telemetry.inspect_live(
                     row[0] if row else None, ticket, worker=row[1] if row else None, **kwargs
                 )
+                if not detailed:
+                    progress_reconcile.suppress_private_fallback_turn(bridge, db, ticket, live)
                 model = live.get("model", "")
                 if row and row[1]:
                     if not model or model.startswith(bridge.telemetry.WINDOW_MODEL_PREFIX):
