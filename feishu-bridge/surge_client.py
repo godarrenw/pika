@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import errno
 import http.client
 import ipaddress
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import sys
 import time
 from typing import Any, Literal
 import urllib.error
@@ -19,6 +21,7 @@ import urllib.request
 
 _MAX_KEY_FILE_BYTES = 4096
 _MAX_RESPONSE_BYTES = 262_144
+_READ_CHUNK_BYTES = 8192
 _ALLOWED_KEY_MODES = frozenset({0o600, 0o400})
 
 
@@ -95,16 +98,192 @@ def load_api_key(env: Mapping[str, str] | None = None) -> tuple[str, str]:
     return ("", "invalid_api_key") if any(ord(ch) < 32 for ch in key) else (key, "")
 
 
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Surge API timeout exceeded")
+    return remaining
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> urllib.request.Request | None:
+        if fp is not None:
+            fp.close()
         raise ValueError("Surge API redirects are not allowed")
+
+
+class _DeadlineRequest(urllib.request.Request):
+    def __init__(
+        self,
+        url: str,
+        data: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+        method: str | None = None,
+        *,
+        deadline: float,
+    ) -> None:
+        super().__init__(url, data=data, headers=dict(headers or {}), method=method)
+        self.deadline = deadline
+
+
+class _DeadlineSocket(socket.socket):
+    def __init__(
+        self,
+        family: int = -1,
+        type: int = -1,
+        proto: int = -1,
+        fileno: int | None = None,
+        *,
+        deadline: float,
+    ) -> None:
+        super().__init__(family, type, proto, fileno)
+        self._deadline = deadline
+
+    def _apply_deadline(self) -> float:
+        remaining = _remaining_timeout(self._deadline)
+        super().settimeout(remaining)
+        return remaining
+
+    def connect(self, address: Any, /) -> None:
+        self._apply_deadline()
+        super().connect(address)
+
+    def send(self, data: Any, flags: int = 0, /) -> int:
+        self._apply_deadline()
+        return super().send(data, flags)
+
+    def sendall(self, data: Any, flags: int = 0, /) -> None:
+        view = memoryview(data).cast("B")
+        if not view:
+            self._apply_deadline()
+            return
+        total = 0
+        while total < len(view):
+            self._apply_deadline()
+            sent = super().send(view[total:], flags)
+            if sent <= 0:
+                raise OSError("socket connection broken")
+            total += sent
+
+    def recv(self, bufsize: int, flags: int = 0, /) -> bytes:
+        self._apply_deadline()
+        return super().recv(bufsize, flags)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._apply_deadline()
+        return super().recv_into(buffer, nbytes, flags)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        timeout: float | None = None,
+        source_address: tuple[str, int] | None = None,
+        blocksize: int = 8192,
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        resolved_deadline = (
+            deadline if deadline is not None else time.monotonic() + (float(timeout) if timeout is not None else 3.0)
+        )
+        super().__init__(
+            host,
+            port=port,
+            timeout=_remaining_timeout(resolved_deadline),
+            source_address=source_address,
+            blocksize=blocksize,
+        )
+        self._source_address = source_address
+        self._deadline = resolved_deadline
+
+    def connect(self) -> None:
+        sys.audit("http.client.connect", self, self.host, self.port)
+        _remaining_timeout(self._deadline)
+        last_err: OSError | None = None
+        for af, socktype, proto, _canonname, sa in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            _remaining_timeout(self._deadline)
+            sock: _DeadlineSocket | None = None
+            try:
+                sock = _DeadlineSocket(af, socktype, proto, deadline=self._deadline)
+                if self._source_address:
+                    sock.bind(self._source_address)
+                sock.connect(sa)
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError as err:
+                    if err.errno != errno.ENOPROTOOPT:
+                        raise
+                self.sock = sock
+                return
+            except TimeoutError:
+                if sock is not None:
+                    sock.close()
+                raise
+            except OSError as err:
+                if sock is not None:
+                    sock.close()
+                last_err = err
+        if last_err is not None:
+            raise last_err
+        raise OSError("getaddrinfo returns an empty list")
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        if isinstance(req, _DeadlineRequest):
+            return self.do_open(_DeadlineHTTPConnection, req, deadline=req.deadline)
+        return super().http_open(req)
 
 
 def build_direct_opener() -> Any:
     """Return a urllib opener that bypasses environment proxies and blocks redirects."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler(), _DeadlineHTTPHandler())
+
+
+def _set_response_socket_timeout(response: Any, remaining: float) -> None:
+    fp = getattr(response, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is None:
+        sock = getattr(response, "sock", None)
+    if sock is not None and not isinstance(sock, _DeadlineSocket) and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(remaining)
+        except OSError:
+            pass
+
+
+def _read_response_body(
+    response: Any,
+    *,
+    deadline: float,
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> bytes:
+    read1 = getattr(response, "read1", None)
+    read_chunk = read1 if callable(read1) else response.read
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        remaining = _remaining_timeout(deadline)
+        _set_response_socket_timeout(response, remaining)
+        to_read = min(_READ_CHUNK_BYTES, limit - total)
+        chunk = read_chunk(to_read)
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("Surge API response body must be bytes")
+        if not chunk:
+            break
+        data = bytes(chunk)
+        chunks.append(data)
+        total += len(data)
+        if total > max_bytes:
+            raise ValueError("Surge API response exceeded size limit")
+        _remaining_timeout(deadline)
+    return b"".join(chunks)
 
 
 def request_json(
@@ -117,22 +296,20 @@ def request_json(
     payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send one Surge API JSON request bounded by monotonic deadline."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Surge API timeout exceeded")
+    remaining = _remaining_timeout(deadline)
     headers = {"X-Key": api_key, "Accept": "application/json"}
     data: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    request = _DeadlineRequest(url, data=data, headers=headers, method=method, deadline=deadline)
     with opener.open(request, timeout=remaining) as response:
         status = getattr(response, "status", None)
         if status is None and hasattr(response, "getcode"):
             status = response.getcode()
         if isinstance(status, int) and not 200 <= status < 300:
             raise urllib.error.HTTPError(url, status, "unexpected Surge status", response.headers, None)
-        raw = response.read(_MAX_RESPONSE_BYTES + 1)
+        raw = _read_response_body(response, deadline=deadline)
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise ValueError("Surge API response exceeded size limit")
     if not raw or not raw.strip():

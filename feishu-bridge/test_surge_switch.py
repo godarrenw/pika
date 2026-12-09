@@ -1,5 +1,6 @@
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -27,17 +28,19 @@ class _FakeResponse:
     def __init__(self, payload, *, status=200):
         self.status = status
         self.headers = {}
-        self._raw = (
+        raw = (
             b"" if payload is None else (payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8"))
         )
+        self._stream = io.BytesIO(raw)
 
-    def read(self, _limit=-1):
-        return self._raw
+    def read(self, limit=-1):
+        return self._stream.read(limit)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_exc):
+        self._stream.close()
         return False
 
 

@@ -434,3 +434,40 @@ class SessionErrorRecoveryTests(unittest.TestCase):
         self.assertEqual(cancelled_report["retried"], 0)
         self.assertEqual(cancelled_report["surge_switches"], 0)
         mocked_switch.assert_not_called()
+
+    def test_recheck_exception_rolls_back_claim_while_post_send_keeps_send_unconfirmed(self):
+        # Subcase 1: _still_eligible() raises after claim+Surge -> rollback to pending/0, NEVER send_unconfirmed.
+        self.history.side_effect = [
+            _page(NETWORK),
+            _page(NETWORK),
+            _page(NETWORK),
+            TimeoutError("history rpc timeout"),
+        ]
+        switched = recovery.surge_switch.SurgeSwitchResult(status="switched", reason="network_error", switched=True)
+        self._scan()
+        with patch.object(recovery.surge_switch, "maybe_switch_node", return_value=switched):
+            recheck_err = self._scan(15)
+        self.assertEqual((recheck_err["retried"], recheck_err["surge_switches"]), (0, 1))
+        self.assertEqual(recheck_err["errors"], ["TimeoutError"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self._record(), ("network_error", "pending", 0))
+
+        self.history.side_effect = None
+        self.history.return_value = _page(NETWORK)
+        recovered = self._scan(30)
+        self.assertEqual((recovered["retried"], recovered["errors"]), (1, []))
+        self.assertEqual(self._record(), ("network_error", "retried", 1))
+
+        # Subcase 2: Exception during/after actual send preserves send_unconfirmed.
+        self.rows[0].update(id=OTHER, lastActivityAt=(NOW + 45) * 1000)
+        self.history.return_value = _page(NETWORK, session=OTHER, now=NOW + 45)
+        self._scan(45)
+
+        def fail_after_send(_session, _text, _key, *, timeout, before_send):
+            self.assertTrue(before_send())
+            raise recovery.windows.RecoverySendUncertain("no receipt")
+
+        self.send.side_effect = fail_after_send
+        unconfirmed = self._scan(60)
+        self.assertEqual((unconfirmed["retried"], unconfirmed["errors"]), (0, ["RecoverySendUncertain"]))
+        self.assertEqual(self._record(OTHER, "turn-0"), ("network_error", "send_unconfirmed", 1))

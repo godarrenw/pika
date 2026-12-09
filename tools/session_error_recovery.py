@@ -197,6 +197,20 @@ def _send_retry(db, bridge_path, session, failure, clock, stop_requested, *, rep
         nonlocal claimed
         if not _still_eligible():
             return False
+
+        def _release_claim():
+            nonlocal claimed
+            if not claimed:
+                return
+            with patrol_engine.write_transaction(db):
+                db.execute(
+                    """UPDATE session_error_recoveries
+                    SET status='pending', attempts=0, updated_at=?
+                    WHERE session_id=? AND turn_id=? AND status='dispatching'""",
+                    (clock(), session, turn_id),
+                )
+            claimed = False
+
         with patrol_engine.write_transaction(db):
             claimed = (
                 db.execute(
@@ -209,24 +223,21 @@ def _send_retry(db, bridge_path, session, failure, clock, stop_requested, *, rep
             )
         if not claimed:
             return False
-        switch = surge_switch.maybe_switch_node(
-            reason=failure[1],
-            state_dir=Path(bridge_path).parent,
-            service="sentinel",
-            clock=clock,
-        )
-        if switch.switched and report is not None:
-            report["surge_switches"] += 1
-        if switch.status != "disabled" and not _still_eligible():
-            with patrol_engine.write_transaction(db):
-                db.execute(
-                    """UPDATE session_error_recoveries
-                    SET status='pending', attempts=0, updated_at=?
-                    WHERE session_id=? AND turn_id=? AND status='dispatching'""",
-                    (clock(), session, turn_id),
-                )
-            claimed = False
-            return False
+        try:
+            switch = surge_switch.maybe_switch_node(
+                reason=failure[1],
+                state_dir=Path(bridge_path).parent,
+                service="sentinel",
+                clock=clock,
+            )
+            if switch.switched and report is not None:
+                report["surge_switches"] += 1
+            if switch.status != "disabled" and not _still_eligible():
+                _release_claim()
+                return False
+        except BaseException:
+            _release_claim()
+            raise
         return True
 
     status = "send_unconfirmed"
