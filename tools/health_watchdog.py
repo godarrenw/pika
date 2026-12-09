@@ -31,6 +31,7 @@ if __package__:
     from .sqlite_utils import check_sqlite_runtime_safety, connect
     from .state_files import atomic_write_json
     from .worker_delivery import is_worker_delivered_in_feishu
+    from .worker_liveness import inspect_workers
 else:
     import private_config
     import net_resilience
@@ -39,6 +40,7 @@ else:
     from sqlite_utils import check_sqlite_runtime_safety, connect
     from state_files import atomic_write_json
     from worker_delivery import is_worker_delivered_in_feishu
+    from worker_liveness import inspect_workers
 
 
 ROOT = private_config.HOME
@@ -1172,52 +1174,18 @@ def remote_nodes():
 
 
 def workers(stuck_after=STUCK_WORKER, now=None, stale_after=STALE_FAILURE):
-    command = ("bot", "work", "list", "--bot", "pika")
-    items = orca(*command, local=True, timeout=ORCA_WORKERS_TIMEOUT)["items"]
-    now = time.time() if now is None else now
-    issues = []
-    stale = 0
-    status = "ok"
-    for item in items:
-        state = item.get("state")
-        last = timestamp(item.get("progressUpdatedAt")) or timestamp(item.get("startedAt"))
-        stuck = state == "working" and last is not None and now - last >= stuck_after
-        unknown = state == "working" and (last is None or last > now)
-        if state not in {"failed", "unverifiable"} and not stuck and not unknown:
-            continue
-        if state in {"failed", "unverifiable"} and is_worker_delivered_in_feishu(
-            item.get("dispatchId") or item.get("id")
-        ):
-            continue
-        if state in {"failed", "unverifiable"} and last is not None and now - last >= stale_after:
-            stale += 1
-            continue
-        identifier = str(item["id"])
-        if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", identifier):
-            raise ValueError("invalid worker id")
-        if unknown:
-            reason, label = "unknown_time", "时间戳缺失、无效或在未来，进度待核实"
-            if status == "ok":
-                status = "degraded"
-        else:
-            status = "failed"
-            reason = "stuck" if stuck else state
-            label = (
-                f"已 {int((now - last) // 60)} 分钟没有进度"
-                if stuck
-                else {"failed": "失败", "unverifiable": "失联"}[state]
-            )
-        issues.append(
-            Issue(
-                f"{reason}:{identifier}",
-                f"Worker {identifier} {label}。",
-                shlex.join(["orca", *command, "--environment", "local", "--json"]),
-            )
-        )
-    summary = f"检查 {len(items)} 个 worker，{len(issues)} 个需要关注。"
-    if stale:
-        summary += f"（另有 {stale} 个超过 24 小时的旧失败已归档，不计入告警）"
-    return Result(status, summary, issues)
+    return inspect_workers(
+        orca_fn=orca,
+        timestamp_fn=timestamp,
+        delivered_fn=is_worker_delivered_in_feishu,
+        issue_cls=Issue,
+        result_cls=Result,
+        probe_errors=PROBE_ERRORS,
+        timeout=ORCA_WORKERS_TIMEOUT,
+        stuck_after=stuck_after,
+        now=now,
+        stale_after=stale_after,
+    )
 
 
 PROBE_ERRORS = (
