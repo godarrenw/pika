@@ -15,9 +15,23 @@ import urllib.request
 
 if __package__:
     from . import gemini_decision, private_config
+    from .triage_prefilter import (
+        adapt_triage_client as adapt_triage_client,
+        is_low_info_ack as is_low_info_ack,
+        is_low_info_lark_event as is_low_info_lark_event,
+        mark_open_loops as mark_open_loops,
+        open_tracked_chats as open_tracked_chats,
+    )
 else:
     import gemini_decision
     import private_config
+    from triage_prefilter import (
+        adapt_triage_client as adapt_triage_client,
+        is_low_info_ack as is_low_info_ack,
+        is_low_info_lark_event as is_low_info_lark_event,
+        mark_open_loops as mark_open_loops,
+        open_tracked_chats as open_tracked_chats,
+    )
 
 
 SYSTEMONE_URL = os.environ.get("PIKA_JEV_URL", "http://127.0.0.1:3425/v1/systemone")
@@ -70,36 +84,6 @@ _OWNER_MENTION_RE = private_config.OWNER_MENTION
 _AT_TOKEN_RE = re.compile(r"""(?<![A-Za-z0-9_@])@([^\s@，。！!？?,.:：；;、（）()\[\]【】"'“”‘’]+)""")
 _ASCII_BOT_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_-]+(?:bot|agent|assistant)(?![A-Za-z0-9_])", re.I)
 _CHINESE_BOT_SUFFIX_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9_-]{0,24}(?:机器人|智能体|小助手|助手)")
-_PUNCT_EDGE_RE = re.compile(
-    r"^[\s，。！!~～…、,.·:：;；'\"“”‘’()（）\[\]【】]+|[\s，。！!~～…、,.·:：;；'\"“”‘’()（）\[\]【】]+$"
-)
-_REPEAT_FILLER_RE = re.compile(r"^[哈哦嗯噢呵嘿呀呐哇啦]+$")
-_ACK_PARTS = tuple(
-    "谢谢你 谢谢 感谢 多谢啦 多谢 辛苦了 辛苦啦 辛苦 好的 好哒 好嘞 好呀 好哦 收到 明白 了解 知道了 "
-    "可以 没问题 真不错 太棒了 不错 嗯哼 嗯呢 哈哈哈 哈哈 哦哦 噢 嗯嗯 哦 嗯 好 行 牛 赞 棒 "
-    "okay thanks ok thx np +1 👌 👍 🙏 🤝 👏".split()
-)
-_ACK_PHRASE_RE = re.compile(
-    r"^(?:(?:" + "|".join(re.escape(p) for p in _ACK_PARTS) + r")[\s啦啊呀哦呢嘛!！,.，。~～]*)+$",
-    re.I,
-)
-
-
-def is_low_info_ack(text: str) -> bool:
-    """Return True if a message is clearly a short acknowledgement or banter."""
-    if not isinstance(text, str) or not text.strip():
-        return False
-    raw = text.strip()
-    if _BLOCKING_CUE_RE.search(raw):
-        return False
-    without_mentions = _MENTION_RE.sub(" ", raw)
-    normalized = " ".join(without_mentions.split())
-    core = _PUNCT_EDGE_RE.sub("", normalized).lower()
-    if not core:
-        return not _MENTION_RE.search(raw)
-    if len(core) > 12:
-        return False
-    return bool(_ACK_PHRASE_RE.fullmatch(core) or _REPEAT_FILLER_RE.fullmatch(core))
 
 
 def _known_bot_names():
@@ -329,9 +313,10 @@ def triage_inbox_message(
     sender_type: str | None = None,
     reply_to_sender: str | None = None,
     media_parts: list | tuple | None = None,
+    has_open_loop: bool = False,
 ) -> dict:
     """Decide whether an incoming chat message warrants an inbox card."""
-    if is_low_info_ack(text):
+    if not media_parts and not has_open_loop and is_low_info_ack(text):
         return {"actionable": False, "category": "casual_ack", "source": "rule"}
 
     if decide_fn is None and os.environ.get("PIKA_JEV_TRIAGE", "1") == "0":

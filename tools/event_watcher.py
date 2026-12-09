@@ -63,7 +63,7 @@ if __package__:
         patrol_engine,
         project_state,
     )
-    from . import dream_memory, runtime_hygiene, session_error_recovery, workspace_atlas
+    from . import dream_memory, runtime_hygiene, session_error_recovery, triage_prefilter, workspace_atlas
     from .worker_delivery import is_worker_delivered_in_feishu
 else:
     import pika_observability
@@ -79,6 +79,7 @@ else:
     import project_state
     import runtime_hygiene
     import session_error_recovery
+    import triage_prefilter
     import workspace_atlas
     from worker_delivery import is_worker_delivered_in_feishu
 
@@ -547,78 +548,31 @@ def _chat_key(chat_id, chat_name):
 
 
 def _build_chat_context_index(payload):
-    by_chat = {}
-    by_message_id = {}
-    for seq, (_, row, group) in enumerate(_message_entries(payload, group_order=True)):
-        key = _chat_key(row.get("chat_id") or group.get("chat_id"), row.get("chat_name") or group.get("chat_name"))
-        message_id = row.get("message_id")
-        stamp = health_watchdog.timestamp(row.get("ts"))
-        sender = _text(row.get("sender"))
-        body = _text(row.get("text") or row.get("title"), 120)
-        entry_key = ("id", message_id) if message_id else ("content", stamp, sender, body)
-        timeline = by_chat.setdefault(key, {})
-        entry = timeline.setdefault(
-            entry_key,
-            {
-                "message_id": message_id,
-                "sender": sender,
-                "body": body,
-                "chat_key": key,
-                "stamp": stamp,
-                "seq": seq,
-            },
-        )
-        if sender and not entry["sender"]:
-            entry["sender"] = sender
-        if body and not entry["body"]:
-            entry["body"] = body
-        if message_id:
-            by_message_id[message_id] = entry
-    positions = {}
-    for key, entries in by_chat.items():
-        by_key = positions[key] = {}
-        recent = ()
-        position = 0
-        for entry in sorted(
-            entries.values(), key=lambda e: (e["stamp"] if e["stamp"] is not None else math.inf, e["seq"])
-        ):
-            entry["context"] = (recent, None)
-            entry["position"] = position
-            if entry["message_id"]:
-                by_key[entry["message_id"]] = entry
-            by_key.setdefault((entry["stamp"], entry["sender"], entry["body"]), entry)
-            if entry["body"]:
-                line = f"{entry['sender']}: {entry['body']}" if entry["sender"] else entry["body"]
-                entry["line"] = line
-                recent = (*recent, line)[-RECENT_CONTEXT_LIMIT:]
-                position += 1
-    return positions, by_message_id
+    return triage_prefilter.build_chat_context_index(
+        _message_entries(payload, group_order=True),
+        chat_key_fn=_chat_key,
+        timestamp_fn=health_watchdog.timestamp,
+        text_fn=_text,
+        recent_limit=RECENT_CONTEXT_LIMIT,
+    )
 
 
 def _recent_context_for(index, *, chat_key, message_id, stamp, sender_name, body, reply_to_id):
-    positions, by_message_id = index
-    chat = positions.get(chat_key)
-    entry = chat.get(message_id or (stamp, sender_name, _text(body, 120))) if chat else None
-    context = entry["context"] if entry else ((), None)
-    if not reply_to_id:
-        return context
-    recent = context[0]
-    reply = by_message_id.get(reply_to_id)
-    reply_to_sender = None
-    if reply and reply_to_id != message_id and (not chat_key or not reply["chat_key"] or reply["chat_key"] == chat_key):
-        reply_to_sender = reply["sender"] or None
-        in_context = (
-            entry is not None
-            and reply["chat_key"] == entry["chat_key"]
-            and 0 < entry["position"] - reply["position"] <= RECENT_CONTEXT_LIMIT
-        )
-        if reply["body"] and not in_context:
-            recent = (reply["line"], *(recent[-(RECENT_CONTEXT_LIMIT - 1) :] if RECENT_CONTEXT_LIMIT > 1 else ()))
-    return recent, reply_to_sender
+    return triage_prefilter.recent_context_for(
+        index,
+        chat_key=chat_key,
+        message_id=message_id,
+        stamp=stamp,
+        sender_name=sender_name,
+        body=body,
+        reply_to_id=reply_to_id,
+        body_preview=_text(body, 120),
+        recent_limit=RECENT_CONTEXT_LIMIT,
+    )
 
 
 def _diagnostic(
-    event, message=None, *, error_type=None, count=None, http_status=None, level="WARNING", outcome="error"
+    event, message=None, *, error_type=None, count=None, http_status=None, reason=None, level="WARNING", outcome="error"
 ):
     """Emit sanitized JSON to the service log and launchd's redirected stderr."""
     logger = _WATCH_LOG.get()
@@ -627,13 +581,16 @@ def _diagnostic(
             print(message, file=sys.stderr, flush=True)
         return
     caller = sys._getframe(1)
+    inputs = {"error_type": error_type, "count": count, "status_code": http_status}
+    if reason is not None:
+        inputs["reason"] = reason
     record = logger.emit(
         event,
         level=level,
         outcome=outcome,
         trace_id=_WATCH_TRACE.get(),
         src=f"event_watcher.py:{caller.f_lineno}",
-        inputs={"error_type": error_type, "count": count, "status_code": http_status},
+        inputs=inputs,
     )
     print(pika_observability.format_json(record), file=sys.stderr, flush=True)
 
@@ -846,7 +803,7 @@ def _triage_cache_put(key, decision):
             _JEV_TRIAGE_CACHE.popitem(last=False)
 
 
-def _page_candidates(payload, advanced, since):
+def _page_candidates(payload, advanced, since, *, open_chats=()):
     has_messages = "messages" in advanced
     context_index = _build_chat_context_index(payload) if has_messages else ({}, {})
     entries = list(_message_entries(payload)) if has_messages else []
@@ -920,6 +877,8 @@ def _page_candidates(payload, advanced, since):
                 reasons.append("直接点名")
             if chat_type == "p2p":
                 reasons.append("私聊提问")
+            if chat_id and chat_id in open_chats:
+                reasons.append("开放事项")
         else:
             fields = f"{who}\n{title}\n{body}"
             reasons = [
@@ -1009,6 +968,7 @@ def _page_candidates(payload, advanced, since):
                 "message_ts": stamp,
                 "chat_type": chat_type,
             }
+            scope.update({k: row[k] for k in ("media_parts", "attachments") if row.get(k)})
         item = event(
             "lark_brain_freshness",
             "lark_update",
@@ -1019,7 +979,7 @@ def _page_candidates(payload, advanced, since):
             url=url,
             **scope,
         )
-        yield {"item": item, "cache_key": cache_key, "options": options}
+        yield {"item": item, "cache_key": cache_key, "base_cache_key": cache_key, "options": options}
 
 
 def _triage_page(records, triage, deadline):
@@ -1090,18 +1050,6 @@ def _triage_page(records, triage, deadline):
     return decisions
 
 
-def _triage_client(triage_fn):
-    if triage_fn is None:
-        return jev_client.triage_inbox_message
-    # Older injected clients predate the timeout and optional mention metadata.
-    from inspect import Parameter, signature
-
-    params = signature(triage_fn).parameters
-    if any(param.kind == Parameter.VAR_KEYWORD for param in params.values()):
-        return triage_fn
-    return lambda **kwargs: triage_fn(**{name: value for name, value in kwargs.items() if name in params})
-
-
 def _brain_events(
     payload,
     advanced,
@@ -1113,9 +1061,13 @@ def _brain_events(
     triage_deadline=None,
     triage_state=None,
     pending_candidates=(),
+    inbox_db=None,
+    loops_db=None,
 ):
+    open_statuses = inbox_cards.OPEN_STATUSES + ("focus_held",)
+    open_chats = jev_client.open_tracked_chats(inbox_db, loops_db, inbox_statuses=open_statuses)
     records = {record["item"]["fingerprint"]: record for record in pending_candidates}
-    for record in _page_candidates(payload, advanced, since):
+    for record in _page_candidates(payload, advanced, since, open_chats=open_chats):
         records.setdefault(record["item"]["fingerprint"], record)
     stamps = {
         item["message_id"]: item.get("message_ts")
@@ -1124,8 +1076,12 @@ def _brain_events(
     }
     handled = _bridge_handled_ids(stamps, db_path=bridge_db, now=now)
     live = [r for r in records.values() if r["item"].get("message_id") not in handled]
+    jev_client.mark_open_loops(
+        live, inbox_db, loops_db, open_statuses, open_chats=open_chats, digest_fn=patrol_engine._digest
+    )
     deadline = time.monotonic() + JEV_TRIAGE_BUDGET if triage_deadline is None else triage_deadline
-    decisions = _triage_page((r for r in live if r["options"] is not None), _triage_client(triage_fn), deadline)
+    client = jev_client.adapt_triage_client(triage_fn, jev_client.triage_inbox_message)
+    decisions = _triage_page((r for r in live if r["options"] is not None), client, deadline)
     for record in live:
         item = record["item"]
         if record["options"] is not None:
@@ -1218,7 +1174,7 @@ def _message_pages(payload, since, *, deadline=None):
         since = next_since
 
 
-def _brain(previous, now, heal, *, initializing=False, pending_candidates=()):
+def _brain(previous, now, heal, *, initializing=False, pending_candidates=(), db_path=DEFAULT_DB):
     started = time.monotonic()
     deadline = started + BRAIN_SCAN_BUDGET
     fetch_deadline = max(started + 1.0, deadline - JEV_TRIAGE_BUDGET)
@@ -1316,7 +1272,15 @@ def _brain(previous, now, heal, *, initializing=False, pending_candidates=()):
                 errors.append(type(exc).__name__)
     triage_deadline = min(deadline, time.monotonic() + JEV_TRIAGE_BUDGET)
     triage_state = {}
-    triage_options = dict(now=now, triage_deadline=triage_deadline, triage_state=triage_state)
+    inbox_db = Path(db_path) if db_path is not None else DEFAULT_DB
+    loops_db = inbox_cards.LOOPS_DB if inbox_db == Path(DEFAULT_DB) else inbox_db.with_name(inbox_cards.LOOPS_DB.name)
+    triage_options = dict(
+        now=now,
+        triage_deadline=triage_deadline,
+        triage_state=triage_state,
+        inbox_db=inbox_db,
+        loops_db=loops_db,
+    )
     items = list(_brain_events(payload, advanced, floor, pending_candidates=pending_candidates, **triage_options))
     for page in pages:
         items.extend(_brain_events(page, {"messages": advanced["messages"]}, floor, **triage_options))
@@ -2299,9 +2263,11 @@ def _probe_inputs(db, name, raw, changed_at, db_path, init_only, errors):
         kwargs["last_scan"] = _last_worker_scan(clock, changed_at)
     elif name == "health_alerts":
         kwargs["repair_runs"] = _repair_run_snapshot(db)
-    elif name == "lark_brain_freshness" and not init_only:
-        if backlog := _candidate_backlog(db, errors):
-            kwargs["pending_candidates"] = backlog
+    elif name == "lark_brain_freshness":
+        kwargs["db_path"] = db_path
+        if not init_only:
+            if backlog := _candidate_backlog(db, errors):
+                kwargs["pending_candidates"] = backlog
     if init_only and name in {"lark_brain_freshness", "health_alerts"}:
         kwargs["initializing"] = True
     return cursor, kwargs
@@ -2959,9 +2925,13 @@ def _collect_usage_ledger():
     process = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=USAGE_LEDGER_TIMEOUT)
     report = json.loads(process.stdout)
     _diagnostic("maintenance.usage_ledger", level="INFO", outcome="ok", count=report["inserted_events"])
-    pagination = report["magpie_pagination"]
-    if pagination["truncated"]:
-        _diagnostic("maintenance.usage_ledger.magpie", outcome="incomplete", count=pagination["pages"])
+    if (pagination := report["magpie_pagination"])["truncated"]:
+        _diagnostic(
+            "maintenance.usage_ledger.magpie",
+            outcome="incomplete",
+            count=pagination["pages"],
+            reason=pagination.get("reason") or "unknown",
+        )
 
 
 def _recover_failed_sessions(stop):

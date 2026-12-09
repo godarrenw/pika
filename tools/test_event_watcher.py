@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -107,6 +108,126 @@ class EventWatcherContextTests(unittest.TestCase):
         self.assertEqual(kwargs["recent_context"][0], "同事: 历史背景3")
         self.assertEqual(kwargs["recent_context"][-1], "同事: 历史背景27")
         self.assertEqual(kwargs["media_parts"], media)
+
+    def test_collect_usage_ledger_emits_truncation_reason_in_diagnostic(self):
+        emitted = []
+        logger = Mock()
+        logger.emit.side_effect = lambda event, **kw: emitted.append((event, kw)) or {"event": event, **kw}
+        proc = Mock(
+            stdout=json.dumps(
+                {
+                    "inserted_events": 100,
+                    "magpie_pagination": {"truncated": True, "reason": "time_budget", "pages": 60},
+                }
+            )
+        )
+        token = nerve._WATCH_LOG.set(logger)
+        try:
+            with (
+                patch.object(nerve.subprocess, "run", return_value=proc),
+                patch.object(nerve.pika_observability, "format_json", return_value="{}"),
+            ):
+                nerve._collect_usage_ledger()
+        finally:
+            nerve._WATCH_LOG.reset(token)
+        self.assertEqual([name for name, _ in emitted], ["maintenance.usage_ledger", "maintenance.usage_ledger.magpie"])
+        self.assertEqual(emitted[0][1]["inputs"], {"error_type": None, "count": 100, "status_code": None})
+        self.assertEqual(
+            emitted[1][1]["inputs"],
+            {"error_type": None, "count": 60, "status_code": None, "reason": "time_budget"},
+        )
+
+    def test_brain_events_respects_open_tracked_loop_for_short_chatter(self):
+        base = 1700000000
+        for chat_type in ("p2p", "group"):
+            msg_id = f"msg_short_{chat_type}"
+            payload = {
+                "groups": [
+                    {
+                        "kind": "messages",
+                        "chat_id": f"oc_loop_{chat_type}",
+                        "chat_name": "项目群",
+                        "items": [
+                            {
+                                "message_id": msg_id,
+                                "sender": "示例同事",
+                                "sender_id": "ou_colleague",
+                                "chat_type": chat_type,
+                                "text": "抓紧来了",
+                                "ts": base + 5,
+                                "chat_id": f"oc_loop_{chat_type}",
+                                "chat_name": "项目群",
+                            }
+                        ],
+                    }
+                ]
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                loops_db = Path(tmp) / "open_loops.sqlite"
+                nerve._JEV_TRIAGE_CACHE.clear()
+                # Without open loop, default triage_inbox_message filters short chatter without calling decide.
+                with patch.object(
+                    nerve.jev_client,
+                    "decide",
+                    return_value={
+                        "answers": {
+                            "needs_owner_action": {"noul": 0.8},
+                            "category": {"choice": "actionable", "confidence": 0.9},
+                        }
+                    },
+                ) as mock_decide:
+                    items_no_loop = list(nerve._brain_events(payload, {"messages": base}, loops_db=loops_db))
+                    self.assertEqual(items_no_loop, [])
+                    mock_decide.assert_not_called()
+
+                    # With an open loop in that chat, the same message is re-evaluated (cache key differs) and kept.
+                    nerve.open_loops.add_loop(
+                        loops_db,
+                        kind="waiting_reply",
+                        chat_id=f"oc_loop_{chat_type}",
+                        chat_name="项目群",
+                        target_person="王老师",
+                        topic_summary="确认材料",
+                        source_message_id="msg_root",
+                        now=base,
+                        remind_at=base + 3600,
+                    )
+                    items_with_loop = list(nerve._brain_events(payload, {"messages": base}, loops_db=loops_db))
+                    mock_decide.assert_called_once()
+                    self.assertEqual([item["message_id"] for item in items_with_loop], [msg_id])
+                    self.assertTrue(items_with_loop[0].get("has_open_loop"))
+                    self.assertEqual(items_with_loop[0].get("triage_category"), "actionable")
+
+    def test_brain_events_preserves_media_parts_on_output_event(self):
+        base = 1700000000
+        media = [{"mime_type": "image/png", "data": "abc"}]
+        payload = {
+            "groups": [
+                {
+                    "kind": "messages",
+                    "chat_id": "oc_media",
+                    "chat_name": "私聊",
+                    "items": [
+                        {
+                            "message_id": "msg_media",
+                            "sender": "示例同事",
+                            "sender_id": "ou_colleague",
+                            "chat_type": "p2p",
+                            "text": "[看]",
+                            "ts": base + 5,
+                            "chat_id": "oc_media",
+                            "chat_name": "私聊",
+                            "media_parts": media,
+                        }
+                    ],
+                }
+            ]
+        }
+        nerve._JEV_TRIAGE_CACHE.clear()
+        decide = Mock(return_value={"actionable": True, "category": "actionable"})
+        items = list(nerve._brain_events(payload, {"messages": base}, triage_fn=decide))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].get("media_parts"), media)
 
 
 if __name__ == "__main__":
