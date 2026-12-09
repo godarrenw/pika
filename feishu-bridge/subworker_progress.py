@@ -52,13 +52,11 @@ def format_subworker_plan(
 def empty_inspect_result() -> dict[str, Any]:
     """Return a fresh default telemetry inspection payload."""
     return {
-        **{k: "" for k in ("model", "action", "actions_text", "plan", "milestone", "call_id")},
+        **{k: "" for k in ("model", "action", "actions_text", "plan", "milestone", "call_id", "fallback_turn_ticket")},
         **{k: "" for k in ("discovered_worker", "worker_terminal_state", "recovery_reason", "queue_summary")},
         **{k: [] for k in ("actions", "background_tasks")},
-        **{
-            k: False
-            for k in ("worker_activity_unknown", "worker_active", "upstream_network_error", "silent_stall", "queued")
-        },
+        **{k: False for k in ("worker_activity_unknown", "worker_active", "upstream_network_error")},
+        **{k: False for k in ("silent_stall", "queued", "session_has_pending_work", "cross_turn_fallback")},
         "session_idle_seconds": None,
         "queue_position": None,
         "queue_total": 0,

@@ -14,6 +14,7 @@ import time
 
 import orca_runtime
 from progress import QUIET_TEXT
+import progress_reconcile
 import session_background
 import subworker_progress
 import subworker_siblings
@@ -790,39 +791,67 @@ def _model_label(current, turn, *, worker):
     return (EXEC_MODEL_PREFIX if actual else WINDOW_MODEL_PREFIX) + label
 
 
-def _user_matches_ticket(body, ticket):
-    if not ticket or body.get("kind") not in (None, "message") or body.get("role") not in (None, "user"):
-        return False
-    texts = [
+_FEISHU_TICKET_PREFIX = re.compile(r"飞书收件 ([^\s/]+)/")
+_SUPPLEMENT_TICKET_RE = re.compile(r"飞书原任务收到补充[^\n]*?票据\s+([^\s。.]+)[\s。.]*")
+
+
+def _visible_user_texts(body):
+    if (
+        not isinstance(body, dict)
+        or body.get("kind") not in (None, "message")
+        or body.get("role") not in (None, "user")
+    ):
+        return []
+    return [
         str(block.get("text", "")).strip()
         for block in body.get("blocks", [])
         if _visible_text_block(block, legacy=True) and str(block.get("text", "")).strip()
     ]
+
+
+def _extract_body_ticket(body, *, texts=None):
+    texts = _visible_user_texts(body) if texts is None else texts
     if not texts:
-        return False
-    if any(text.startswith("飞书收件 ") for text in texts):
-        return any(text.startswith(f"飞书收件 {ticket}/") for text in texts)
+        return ""
+    for text in texts:
+        if text.startswith("飞书收件 "):
+            match = _FEISHU_TICKET_PREFIX.match(text)
+            return match.group(1) if match else ""
     if len(texts) != 1:
-        return False
-    text = texts[0]
-    if re.fullmatch(rf"飞书原任务收到补充[^\n]*?票据\s+{re.escape(ticket)}[\s。.]*", text):
-        return True
-    if text.startswith("同一飞书对话的补充已写入原请求。"):
-        _, _, tail = text.partition("\n")
+        return ""
+    if match := _SUPPLEMENT_TICKET_RE.fullmatch(texts[0]):
+        return match.group(1)
+    if texts[0].startswith("同一飞书对话的补充已写入原请求。"):
+        _, _, tail = texts[0].partition("\n")
         try:
             payload = json.loads(tail.strip()) if tail.strip() else {}
         except ValueError:
             payload = {}
-        return isinstance(payload, dict) and payload.get("original_ticket") == ticket
-    return False
+        original = payload.get("original_ticket") if isinstance(payload, dict) else ""
+        return original if isinstance(original, str) else ""
+    return ""
+
+
+def _turn_user_body(items, turn):
+    uid = turn.get("userItemId") if isinstance(turn, dict) else None
+    return next(((item.get("body") or {}) for item in items if item.get("itemId") == uid), {}) if uid else {}
+
+
+def _extract_turn_ticket(items, turn):
+    return _extract_body_ticket(_turn_user_body(items, turn))
+
+
+def _user_matches_ticket(body, ticket):
+    if not ticket:
+        return False
+    texts = _visible_user_texts(body)
+    if sum(text.startswith("飞书收件 ") for text in texts) > 1:
+        return any(text.startswith(f"飞书收件 {ticket}/") for text in texts)
+    return _extract_body_ticket(body, texts=texts) == ticket
 
 
 def _in_ticket(items, turn, ticket):
-    user_item = turn.get("userItemId")
-    if not user_item:
-        return False
-    delivery = next(((item.get("body") or {}) for item in items if item.get("itemId") == user_item), {})
-    return _user_matches_ticket(delivery, ticket)
+    return _user_matches_ticket(_turn_user_body(items, turn), ticket)
 
 
 def _ticket_turn_ids(items, latest, ticket):
@@ -1669,15 +1698,145 @@ def _read_history(session, deadline, limit, *, ticket=None):
         return {}
 
 
-def _history_has_work(history):
+def _has_active_queued_messages(history):
+    queue = history.get("queuedMessages") if isinstance(history, dict) else None
+    return isinstance(queue, list) and any(
+        isinstance(i, dict) and str(i.get("state") or "").strip().lower() not in session_background._SKIP_QUEUE_STATES
+        for i in queue
+    )
+
+
+def _history_has_work(history, *, ignore_skipped_queue=False):
+    if not isinstance(history, dict):
+        return False
     turn = (history.get("latestTurn") or {}).get("turn") or {}
+    queued = _has_active_queued_messages(history) if ignore_skipped_queue else bool(history.get("queuedMessages"))
     return bool(
         history.get("working") is True
-        or history.get("queuedMessages")
+        or queued
         or history.get("actionablePromptIds")
         or turn.get("state") == "running"
         or session_background.has_active_background_tasks(history)
     )
+
+
+def _session_has_pending_work(history):
+    return (
+        isinstance(history, dict)
+        and isinstance(history.get("working"), bool)
+        and _history_has_work(history, ignore_skipped_queue=True)
+    )
+
+
+def _ticket_seen_in_older_pages(session, history, ticket, deadline, *, max_pages=2):
+    if not session or not isinstance(history, dict) or history.get("hasOlder") is not True:
+        return False
+    page, seen = history, set()
+    for _ in range(max_pages):
+        cursor = (page.get("window") or {}).get("oldest")
+        if not isinstance(cursor, str) or not cursor or cursor in seen or time.monotonic() >= deadline:
+            return False
+        seen.add(cursor)
+        try:
+            reply = _read("agentSession.history", session, deadline, direction="before", cursor=cursor, limit=100)
+        except _READ_ERRORS:
+            return False
+        page = reply.get("page") if isinstance(reply, dict) else None
+        if not isinstance(page, dict):
+            return False
+        if any(_user_matches_ticket(item.get("body") or {}, ticket) for item in page.get("items", ())):
+            return True
+        if page.get("hasOlder") is not True:
+            return False
+    return False
+
+
+def _can_fallback_to_active_latest_turn(session, history, items, latest, ticket, deadline):
+    turn_id = latest.get("itemId") if isinstance(latest, dict) else None
+    if not isinstance(history, dict) or history.get("working") is not True or not isinstance(turn_id, str):
+        return False
+    if not turn_id or _is_compact_turn(history):
+        return False
+    first_idx = next((i for i, item in enumerate(items) if _user_matches_ticket(item.get("body") or {}, ticket)), None)
+    if first_idx is None:
+        return _ticket_seen_in_older_pages(session, history, ticket, deadline)
+    latest_uid = (latest.get("turn") or {}).get("userItemId")
+    latest_uidx = next((i for i, item in enumerate(items) if latest_uid and item.get("itemId") == latest_uid), None)
+    turn_last_idx = max(
+        (
+            i
+            for i, x in enumerate(items)
+            if x.get("itemId") == turn_id or (x.get("turnScope") or {}).get("turnItemId") == turn_id
+        ),
+        default=None,
+    )
+    if latest_uidx is not None:
+        return latest_uidx >= first_idx or (turn_last_idx is not None and turn_last_idx > first_idx)
+    return turn_last_idx is None or turn_last_idx >= first_idx
+
+
+def _resolve_turn_display(items, turn_id, alt_turn, cfg, *, want_actions=True):
+    max_steps, include_plan, detailed = cfg
+    alt = alt_turn if alt_turn and alt_turn != turn_id else ""
+    action, call_id, actions = "", "", []
+    if want_actions and max_steps > 0:
+        action, call_id = _latest_action(items, turn_id, detailed=detailed)
+        actions = _recent_actions(items, turn_id, limit=5, detailed=detailed)
+        if not actions and not action and alt:
+            actions = _recent_actions(items, alt, limit=5, detailed=detailed)
+            action, call_id = _latest_action(items, alt, detailed=detailed)
+    raw_plan, milestone = None, ""
+    if include_plan:
+        raw_plan = _latest_plan(items, turn_id, detailed=detailed)
+        if raw_plan is None and alt:
+            raw_plan = _latest_plan(items, alt, detailed=detailed)
+        milestone = _latest_milestone(items, turn_id, detailed=detailed) or (
+            _latest_milestone(items, alt, detailed=detailed) if alt else ""
+        )
+    return action, call_id, actions, raw_plan, milestone
+
+
+def _apply_bg_and_subworkers(result, bg_tasks, subworkers, cfg):
+    max_steps, include_plan, detailed = cfg
+    if bg_tasks:
+        result["background_tasks"], result["worker_active"] = bg_tasks, True
+        result["session_idle_seconds"] = None
+        if max_steps > 0 and not result["action"]:
+            result["action"] = "▶ 正在运行后台任务"
+        if include_plan:
+            result["plan"] = session_background.format_background_tasks_plan(bg_tasks, extra_plan=result["plan"])
+    if include_plan and subworkers:
+        result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
+
+
+def _apply_queued_ticket(result, queued, subworkers, cfg, source_ticket=""):
+    _, include_plan, detailed = cfg
+    updates, plan_body = progress_reconcile.queued_telemetry_fields(
+        queued, detailed=detailed, source_ticket=source_ticket
+    )
+    result.update(updates)
+    if include_plan:
+        sub_plan = _format_subworker_plan(subworkers, detailed=detailed) if subworkers else ""
+        result["plan"] = f"{plan_body}\n\n{sub_plan}" if sub_plan else plan_body
+    return result
+
+
+def _populate_active_turn_progress(
+    result, history, current, turn, turn_id, items, cfg, *, subworkers=(), fallback_scope_turn=""
+):
+    max_steps, include_plan, detailed = cfg
+    result["session_idle_seconds"] = None
+    result["model"] = _model_label(current, turn, worker=False) or result["model"]
+    bg_tasks = session_background.extract_active_background_tasks(
+        history, detailed=detailed, telemetry_mod=sys.modules[__name__]
+    )
+    action, call_id, actions, raw_plan, milestone = _resolve_turn_display(items, turn_id, fallback_scope_turn, cfg)
+    if max_steps > 0:
+        result["action"], result["call_id"] = action, call_id
+        result["actions"], result["actions_text"] = actions, _format_actions_text(actions)
+    if include_plan:
+        result["plan"], result["milestone"] = raw_plan or "", milestone
+    _apply_bg_and_subworkers(result, bg_tasks, subworkers, cfg)
 
 
 def active_background_tasks(session, *, ticket="", detailed=False, timeout=1.5):
@@ -1937,16 +2096,13 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             return result
         current = _current_options(session, min(deadline, time.monotonic() + _OPTIONS_LOOKUP_SECONDS))
         result["model"] = _model_label(current, {}, worker=False)
-        history = _read_history(
-            session,
-            _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline),
-            100,
-            ticket=ticket,
-        )
+        hist_deadline = _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline)
+        history = _read_history(session, hist_deadline, 100, ticket=ticket)
         result["owner_turn_identity"] = history_turn_identity(history)
         latest, items = history.get("latestTurn") or {}, history.get("items", [])
         turn, turn_id = latest.get("turn") or {}, latest.get("itemId")
-        result["session_idle_seconds"] = _session_idle_seconds(history)
+        result["session_has_pending_work"] = _session_has_pending_work(history)
+        result["session_idle_seconds"] = None if result["session_has_pending_work"] else _session_idle_seconds(history)
         ticket_turns = _ticket_turn_ids(items, latest, ticket)
         latest_in_ticket = bool(turn_id and turn_id in ticket_turns)
         spawned = _extract_spawned_workers(items, turn_ids=ticket_turns) if ticket_turns else []
@@ -1979,43 +2135,32 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             result["session_idle_seconds"] = None
             return result
         if not latest_in_ticket:
-            queued = session_background.inspect_queued_ticket(
+            if queued := session_background.inspect_queued_ticket(
                 history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
-            )
-            if queued:
-                result.update(
-                    queued=True,
-                    queue_position=queued["queue_position"],
-                    queue_total=queued["queue_total"],
-                    queue_summary=queued["queue_summary"],
-                    action=queued["action"],
-                    background_tasks=queued["background_tasks"],
-                    session_idle_seconds=None,
+            ):
+                return _apply_queued_ticket(result, queued, subworkers, cfg, _extract_turn_ticket(items, turn))
+            if _can_fallback_to_active_latest_turn(session, history, items, latest, ticket, hist_deadline):
+                alt = subworker_progress.latest_turn_id_in_scope(items, latest, ticket_turns)
+                _populate_active_turn_progress(
+                    result, history, current, turn, turn_id, items, cfg, subworkers=subworkers, fallback_scope_turn=alt
                 )
-                if include_plan:
-                    sub_plan = _format_subworker_plan(subworkers, detailed=detailed) if subworkers else ""
-                    result["plan"] = f"{queued['plan']}\n\n{sub_plan}" if sub_plan else queued["plan"]
+                result["cross_turn_fallback"] = True
+                result["fallback_turn_ticket"] = _extract_turn_ticket(items, turn)
             elif include_plan and subworkers:
                 result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
+            return result
+        if history.get("working") is True:
+            _populate_active_turn_progress(result, history, current, turn, turn_id, items, cfg, subworkers=subworkers)
+            _record_network_status(result, history, session)
             return result
         bg_tasks = session_background.extract_active_background_tasks(
             history, detailed=detailed, telemetry_mod=sys.modules[__name__]
         )
         if bg_tasks:
-            result["background_tasks"] = bg_tasks
             result["worker_active"] = True
             result["session_idle_seconds"] = None
         _record_network_status(result, history, session)
-        if history.get("working") is True:
-            result["model"] = _model_label(current, turn, worker=False) or result["model"]
-            if max_steps > 0:
-                result["action"], result["call_id"] = _latest_action(items, turn_id, detailed=detailed)
-                result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
-                result["actions_text"] = _format_actions_text(result["actions"])
-            if include_plan:
-                result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
-                result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
-        elif not result["upstream_network_error"] and not result["silent_stall"]:
+        if not result["upstream_network_error"] and not result["silent_stall"]:
             if max_steps > 0:
                 result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
                 result["actions_text"] = _format_actions_text(result["actions"])
@@ -2023,13 +2168,7 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
                 if (subworkers or bg_tasks) and not result["milestone"]:
                     result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
-        if bg_tasks:
-            if max_steps > 0 and not result["action"]:
-                result["action"] = "▶ 正在运行后台任务"
-            if include_plan:
-                result["plan"] = session_background.format_background_tasks_plan(bg_tasks, extra_plan=result["plan"])
-        if include_plan and subworkers:
-            result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
+        _apply_bg_and_subworkers(result, bg_tasks, subworkers, cfg)
         return result
 
     _WORKER_STATE_LOCAL.terminal_state = ""
@@ -2055,11 +2194,12 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     worker_items, worker_turn_id = items, turn_id
     result["model"] = _chain_model_label("", _model_label(current, latest.get("turn") or {}, worker=True))
     worker_working = history.get("working") is True
+    result["session_has_pending_work"] = _session_has_pending_work(history)
     result["worker_active"] = _history_has_work(history)
     result["worker_activity_unknown"] = (
         worker.startswith("dispatch:") and not worker_terminal and not isinstance(history.get("working"), bool)
     )
-    result["session_idle_seconds"] = _session_idle_seconds(history)
+    result["session_idle_seconds"] = None if result["session_has_pending_work"] else _session_idle_seconds(history)
     worker_plan = None
     child_bg = session_background.extract_active_background_tasks(
         history, detailed=detailed, telemetry_mod=sys.modules[__name__]
@@ -2130,16 +2270,8 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
         return result
 
-    owner_history = (
-        _read_history(
-            session,
-            _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline),
-            100,
-            ticket=ticket,
-        )
-        if session
-        else {}
-    )
+    owner_hist_deadline = _phase_deadline(deadline, _MIN_HISTORY_SECONDS, total_deadline=total_deadline)
+    owner_history = _read_history(session, owner_hist_deadline, 100, ticket=ticket) if session else {}
     result["worker_activity_unknown"] |= bool(session) and not isinstance(owner_history.get("working"), bool)
     result["owner_turn_identity"] = history_turn_identity(owner_history)
     latest = owner_history.get("latestTurn") or {}
@@ -2192,26 +2324,44 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             _apply_child_takeover(result, owner_subworkers, owner_active, items, owner_scope_turn, cfg, parent=("", ""))
             return result
     owner_scope_turn = subworker_progress.latest_turn_id_in_scope(items, latest, owner_turns)
-    if owner_history.get("working") and _in_ticket(items, latest.get("turn") or {}, ticket):
+    owner_turn = latest.get("turn") or {}
+    owner_in_ticket = _in_ticket(items, owner_turn, ticket)
+    owner_queued = None
+    if not owner_in_ticket:
+        owner_queued = session_background.inspect_queued_ticket(
+            owner_history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
+        )
+        if owner_queued and not worker_working:
+            return _apply_queued_ticket(result, owner_queued, subworkers, cfg, _extract_turn_ticket(items, owner_turn))
+    owner_fallback = not (owner_in_ticket or owner_queued) and _can_fallback_to_active_latest_turn(
+        session, owner_history, items, latest, ticket, owner_hist_deadline
+    )
+    if owner_history.get("working") and (owner_in_ticket or owner_fallback):
         result["session_idle_seconds"] = None
+        result["session_has_pending_work"] = True
         turn_id = latest.get("itemId")
+        alt_turn = owner_scope_turn if owner_fallback else ""
+        if owner_fallback:
+            result["cross_turn_fallback"] = True
+            result["fallback_turn_ticket"] = _extract_turn_ticket(items, owner_turn)
+        action, call_id, actions, raw_plan, milestone = _resolve_turn_display(
+            items, turn_id, alt_turn, cfg, want_actions=(not worker_working)
+        )
         if include_plan:
             if worker_plan is None and not result["plan"]:
-                result["plan"] = _latest_plan(items, turn_id, detailed=detailed) or ""
+                result["plan"] = raw_plan or ""
             if not result["milestone"]:
-                result["milestone"] = _latest_milestone(items, turn_id, detailed=detailed)
+                result["milestone"] = milestone
         if not worker_working and max_steps > 0:
-            result["action"], result["call_id"] = _latest_action(items, turn_id, detailed=detailed)
-            result["actions"] = _recent_actions(items, turn_id, limit=5, detailed=detailed)
-            result["actions_text"] = _format_actions_text(result["actions"])
+            result["action"], result["call_id"] = action, call_id
+            result["actions"], result["actions_text"] = actions, _format_actions_text(actions)
     else:
-        owner_turn = latest.get("turn") or {}
         _record_network_status(result, history, child, terminal=bool(worker_terminal))
         if (
             not result["upstream_network_error"]
             and not result["silent_stall"]
             and not worker_working
-            and _in_ticket(items, owner_turn, ticket)
+            and owner_in_ticket
         ):
             _record_network_status(result, owner_history, session)
         if worker_working and include_plan and owner_scope_turn:
@@ -2239,7 +2389,12 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
                 result["actions_text"] = _format_actions_text(result["actions"])
         elif subworkers and include_plan:
             result["plan"] = _format_subworker_plan(subworkers, detailed=detailed)
-        if not worker_working and result["session_idle_seconds"] is None:
+        result["session_has_pending_work"] = result["session_has_pending_work"] or _session_has_pending_work(
+            owner_history
+        )
+        if result["session_has_pending_work"]:
+            result["session_idle_seconds"] = None
+        elif not worker_working and result["session_idle_seconds"] is None:
             result["session_idle_seconds"] = _session_idle_seconds(owner_history)
     return result
 

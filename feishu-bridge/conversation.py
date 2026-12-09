@@ -123,11 +123,20 @@ def forward(db, ticket, event, loc, prior_mid, quote, acknowledge, media=None):
     if created > int(event["create_time"]):
         raise ValueError("不能把请求关联到之后的事项")
     acknowledge()
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    linked = db.execute(
+        """UPDATE work SET parent=? WHERE ticket=?
+        AND EXISTS(SELECT 1 FROM inbox WHERE ticket=? AND state IN ('queued','sent','claimed','owner_only','await_choice'))""",
+        (parent, ticket, parent),
+    ).rowcount
+    if not linked:
+        db.rollback()
+        raise ValueError("事项已完成或不在当前对话；请核对既有结果")
     db.execute(
         "INSERT OR REPLACE INTO supplement_sources VALUES (?,?,?)",
         (ticket, event["sender_id"], json.dumps(media) if media else None),
     )
-    db.execute("UPDATE work SET parent=? WHERE ticket=?", (parent, ticket))
     db.execute(
         """INSERT OR IGNORE INTO routes(ticket,marker,method,created,brief)
         SELECT ?,marker,'follow',?,? FROM routes WHERE ticket=?""",
