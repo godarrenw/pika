@@ -276,6 +276,8 @@ def find_orphan_reconciliation(
         return None
 
     owner_chat, worker, scope, mid, created, rowid = row
+    if not _is_valid_scope(_parse_scope(scope)):
+        return None
     has_newer_done = _has_newer_done_ticket(bridge, db, ticket, owner_chat, scope, mid, int(created), int(rowid))
     has_asset, asset_ts = _sent_asset_timestamp(bridge, db, ticket)
     if not has_newer_done and not has_asset:

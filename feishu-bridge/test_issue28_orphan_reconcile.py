@@ -176,10 +176,8 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         self._seed(uncarded, _event("om_dm4", content="未建卡单图"), state="claimed", created=1800000000000)
         with self.db:
             bridge.progress.schema(self.db)
-            self.db.execute(
-                "INSERT INTO progress_posts VALUES (?,'send-image-u1','图片',?,?,NULL)",
-                (uncarded, 1800000005, "om_imguncarded"),
-            )
+            sql_post = "INSERT INTO progress_posts VALUES (?,'send-image-u1','图片',?,?,NULL)"
+            self.db.execute(sql_post, (uncarded, 1800000005, "om_imguncarded"))
         with (
             patch.object(bridge.feishu_direct, "cli_check_output", side_effect=AssertionError("must not send card")),
             patch.object(progress_monitor.time, "time", return_value=1800000040.0),
@@ -195,14 +193,10 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         )
         with self.db:
             bridge.sent_schema(self.db)
-            self.db.execute(
-                "INSERT INTO sent_messages VALUES ('om_float',?,?, 'progress', ?)",
-                (T1, "om_single", bridge.OWNER_DM_CHAT),
-            )
-            self.db.execute(
-                "INSERT INTO progress_posts VALUES (?,'send-image-k1','图片',?,?,NULL)",
-                (T1, 1800000005, "om_imgpost"),
-            )
+            sql_sent = "INSERT INTO sent_messages VALUES ('om_float',?,?, 'progress', ?)"
+            self.db.execute(sql_sent, (T1, "om_single", bridge.OWNER_DM_CHAT))
+            sql_img = "INSERT INTO progress_posts VALUES (?,'send-image-k1','图片',?,?,NULL)"
+            self.db.execute(sql_img, (T1, 1800000005, "om_imgpost"))
         patched, fake_cli = self._patch_collector()
         self._run_quiet(
             {"session_idle_seconds": 10.0, "session_has_pending_work": False}, now=1800000015.0, fake_cli=fake_cli
@@ -245,15 +239,9 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         )
         for label, live_snap, mode, worker_ref in guards:
             with self.subTest(guard=label):
+                tables = ("inbox", "work", "thread_roots", "progress_cards", "progress_posts", "upstream_recoveries")
                 with self.db:
-                    for table in (
-                        "inbox",
-                        "work",
-                        "thread_roots",
-                        "progress_cards",
-                        "progress_posts",
-                        "upstream_recoveries",
-                    ):
+                    for table in tables:
                         if bridge.windows._has_table(self.db, table):
                             self.db.execute(f"DELETE FROM {table}")
                 ev1 = _event("om_g1", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thread1", content="主任务")
@@ -261,7 +249,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
                 self._seed(T1, ev1, card_mid="om_gc1", worker=worker_ref, ping_at=0.0)
                 if mode == "other_thread":
                     ev2 = _event(
-                        "om_g2other", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thread2", content="别的话题"
+                        "om_g2other", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thread2", content="别话题"
                     )
                     self._seed(T2, ev2, state="done", created=1800000002000)
                 elif mode == "other_session":
@@ -301,16 +289,13 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
 
         # Positive control + bound-worker asset grace (60s) + abnormal terminal precedence.
         with self.db:
-            self.db.execute("DELETE FROM inbox")
-            self.db.execute("DELETE FROM work")
-            self.db.execute("DELETE FROM progress_cards")
+            for table in ("inbox", "work", "progress_cards"):
+                self.db.execute(f"DELETE FROM {table}")
         ev_ctrl = _event("om_ctrl1", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thread1", content="控制组")
         self._seed(T1, ev_ctrl, card_mid="om_gcctrl", worker="dispatch:ctx_w1", created=1800000000000, ping_at=0.0)
         with self.db:
-            self.db.execute(
-                "INSERT INTO progress_posts VALUES (?,'send-image-w1','图片',?,?,NULL)",
-                (T1, 1800000005, "om_imgworker"),
-            )
+            sql_w = "INSERT INTO progress_posts VALUES (?,'send-image-w1','图片',?,?,NULL)"
+            self.db.execute(sql_w, (T1, 1800000005, "om_imgworker"))
         patched, fake_cli = self._patch_collector()
         self._run_quiet({"session_idle_seconds": 45.0}, now=1800000050.0, fake_cli=fake_cli)
         self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",))
@@ -331,6 +316,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
 
     def test_marker_shortcut_requires_valid_scopes_on_both_sides(self) -> None:
         bridge.windows.schema(self.db)
+        bridge.progress.schema(self.db)
         ev_a = _event("om_mka", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrA", content="票据A")
         ev_b = _event("om_mkb", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrB", content="票据B")
         invalid_cases = (
@@ -348,20 +334,14 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
                 with self.db:
                     self.db.execute("UPDATE work SET scope=? WHERE ticket=?", (scope_a, T1))
                     self.db.execute("UPDATE work SET scope=? WHERE ticket=?", (scope_b, T2))
-                    self.db.execute(
-                        "INSERT INTO routes(ticket,marker,method,created,brief) VALUES (?,'mk_shared','new',1,'A')",
-                        (T1,),
-                    )
-                    self.db.execute(
-                        "INSERT INTO routes(ticket,marker,method,created,brief) VALUES (?,'mk_shared','new',2,'B')",
-                        (T2,),
-                    )
+                    for tk, brief in ((T1, "A"), (T2, "B")):
+                        sql = "INSERT INTO routes(ticket,marker,method,created,brief) VALUES (?,'mk_shared','new',1,?)"
+                        self.db.execute(sql, (tk, brief))
                 self._run_quiet({"session_idle_seconds": 40.0}, now=1800000100.0)
                 self.assertEqual(
                     self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",)
                 )
 
-        # Valid group scopes on both sides still reconcile via identical routes.marker across different thread roots.
         with self.db:
             self.db.execute(
                 "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrA"]), T1)
@@ -374,6 +354,31 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("done",))
         self.assertEqual(patched[-1]["header"]["template"], "green")
         self.assertIn(progress_reconcile.STAGE_SUPERSEDED, json.dumps(patched[-1], ensure_ascii=False))
+
+        # Confirmed-asset branch also fails closed when scope is NULL/invalid, across carded & uncarded paths.
+        ev3 = _event("om_mkc", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrC", content="附件图")
+        self._seed(T3, ev3, card_mid="om_cmkc", ping_at=0.0, created=1800000003000)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_posts VALUES (?,'send-image-inv','图片',?,?,NULL)", (T3, 1800000005, "om_imginv")
+            )
+        for bad_scope in (None, "not-json"):
+            with self.subTest(asset_invalid_scope=str(bad_scope)):
+                with self.db:
+                    self.db.execute("UPDATE work SET scope=? WHERE ticket=?", (bad_scope, T3))
+                self.assertFalse(
+                    progress_reconcile.reconcile_uncarded_orphan(bridge, self.db, T3, {"session_idle_seconds": 40.0})
+                )
+                self._run_quiet({"session_idle_seconds": 40.0}, now=1800000100.0)
+                row = self.db.execute("SELECT state,event FROM inbox WHERE ticket=?", (T3,)).fetchone()
+                self.assertEqual((row[0], json.loads(row[1])["message_id"]), ("claimed", "om_mkc"))
+        with self.db:
+            self.db.execute(
+                "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrC"]), T3)
+            )
+        self._run_quiet({"session_idle_seconds": 40.0}, now=1800000100.0, fake_cli=fake_cli)
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T3,)).fetchone(), ("done",))
+        self.assertIn(progress_reconcile.STAGE_ASSET_IDLE, json.dumps(patched[-1], ensure_ascii=False))
 
     def test_close_orphan_inbox_and_supplement_link_mutually_exclusive(self) -> None:
         ev1 = _event("om_par1", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrrace", content="父任务")
@@ -390,18 +395,19 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         def inject_unseen_child(*args: object, **kwargs: object) -> object:
             decision = orig_find(*args, **kwargs)  # type: ignore[arg-type]
             self.assertIsNotNone(decision)
+            sup_row = (
+                T3,
+                "om_suprace",
+                json.dumps(["group", GROUP_CHAT, "om_thrrace"]),
+                1800000002000,
+                "补充",
+                SESSION,
+                T1,
+            )
             with self.db:
                 self.db.execute(
                     "INSERT INTO work(ticket,mid,scope,created,question,owner_chat,parent,seen) VALUES (?,?,?,?,?,?,?,0)",
-                    (
-                        T3,
-                        "om_suprace",
-                        json.dumps(["group", GROUP_CHAT, "om_thrrace"]),
-                        1800000002000,
-                        "补充",
-                        SESSION,
-                        T1,
-                    ),
+                    sup_row,
                 )
             return decision
 
