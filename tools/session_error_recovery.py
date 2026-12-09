@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "feishu-bridge"), str(ROOT)]
 try:
     import orca_runtime
-    import telemetry
+    import surge_switch
+    import upstream_errors
     import windows
 finally:
     del sys.path[:2]
@@ -97,39 +98,7 @@ def _managed_sessions(path):
 
 
 def _turn_error(items, turn_item_id, turn):
-    outcome = turn.get("outcome")
-    verdict = outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
-    if turn.get("state") == "running" or verdict in (
-        "cancellation",
-        "cancelled",
-        "canceled",
-        "interruption",
-        "interrupted",
-    ):
-        return ""
-    user_id = turn.get("userItemId")
-    user = next(
-        (
-            item["body"]
-            for item in items
-            if user_id and item.get("itemId") == user_id and (item.get("body") or {}).get("role") == "user"
-        ),
-        None,
-    )
-    if user is None:
-        return ""
-    answer = "\n".join(
-        filter(
-            None,
-            (
-                telemetry._visible_message_text(item["body"])
-                for item in items
-                if (item.get("turnScope") or {}).get("turnItemId") == turn_item_id
-                and (item.get("body") or {}).get("role") == "assistant"
-            ),
-        )
-    )
-    return telemetry.literal_upstream_error(answer, telemetry._visible_message_text(user))
+    return upstream_errors.turn_error_kind(items, turn_item_id, turn)
 
 
 def _failed_turn(session):
@@ -210,21 +179,38 @@ def _observe(db, session, failure, now):
         return "retry" if now - first_seen >= RETRY_DELAY else ""
 
 
-def _send_retry(db, bridge_path, session, failure, clock, stop_requested):
+def _send_retry(db, bridge_path, session, failure, clock, stop_requested, *, report=None):
     turn_id = failure[0]
     request_id = "sentinel-recovery-" + hashlib.sha256(f"{session}/{turn_id}".encode()).hexdigest()
     claimed = False
 
-    def before_send():
-        nonlocal claimed
-        if (
+    def _still_eligible():
+        return not (
             stop_requested()
             or session not in _eligible_sessions(clock())
             or _failed_turn(session) != failure
             or session in _managed_sessions(bridge_path)
             or stop_requested()
-        ):
+        )
+
+    def before_send():
+        nonlocal claimed
+        if not _still_eligible():
             return False
+
+        def _release_claim():
+            nonlocal claimed
+            if not claimed:
+                return
+            with patrol_engine.write_transaction(db):
+                db.execute(
+                    """UPDATE session_error_recoveries
+                    SET status='pending', attempts=0, updated_at=?
+                    WHERE session_id=? AND turn_id=? AND status='dispatching'""",
+                    (clock(), session, turn_id),
+                )
+            claimed = False
+
         with patrol_engine.write_transaction(db):
             claimed = (
                 db.execute(
@@ -235,7 +221,24 @@ def _send_retry(db, bridge_path, session, failure, clock, stop_requested):
                 ).rowcount
                 == 1
             )
-        return claimed
+        if not claimed:
+            return False
+        try:
+            switch = surge_switch.maybe_switch_node(
+                reason=failure[1],
+                state_dir=Path(bridge_path).parent,
+                service="sentinel",
+                clock=clock,
+            )
+            if switch.switched and report is not None:
+                report["surge_switches"] += 1
+            if switch.status != "disabled" and not _still_eligible():
+                _release_claim()
+                return False
+        except BaseException:
+            _release_claim()
+            raise
+        return True
 
     status = "send_unconfirmed"
     try:
@@ -258,7 +261,7 @@ def scan(db, bridge_path, *, now=None, stop_requested=lambda: False):
     clock = time.time if now is None else lambda: now
     db.execute("PRAGMA synchronous=FULL")
     managed = _managed_sessions(bridge_path)
-    report = {"checked": 0, "retried": 0, "alerts": 0, "errors": []}
+    report = {"checked": 0, "retried": 0, "alerts": 0, "surge_switches": 0, "errors": []}
     for session in _eligible_sessions(clock()):
         if stop_requested():
             break
@@ -274,7 +277,9 @@ def scan(db, bridge_path, *, now=None, stop_requested=lambda: False):
             observed_at = clock()
             decision = _observe(db, session, failure, observed_at)
             if decision == "retry":
-                report["retried"] += _send_retry(db, bridge_path, session, failure, clock, stop_requested)
+                report["retried"] += _send_retry(
+                    db, bridge_path, session, failure, clock, stop_requested, report=report
+                )
             elif decision == "alert":
                 approval_cards._send_message(
                     "--chat-id",

@@ -94,3 +94,13 @@ PIKA_ORCA_BOT_ID = ""
 # PIKA_COMPACT_WINDOW_RATIO = "0.7"         # Fraction of the context window.
 # PIKA_COMPACT_COOLDOWN_SECONDS = "300"     # Minimum delay between compactions.
 # PIKA_COMPACT_WAIT_TIMEOUT_SECONDS = "45"  # Maximum wait for compaction to complete.
+
+# Optional Surge HTTP API node switching before upstream error retry.
+# Keep API keys and real policy/node names in private deployment files only.
+# PIKA_SURGE_API_URL = "http://127.0.0.1:6171"        # Loopback HTTP API URL only.
+# PIKA_SURGE_API_KEY_FILE = "/absolute/path/to/surge.key"  # Mode 0600 file containing X-Key.
+# PIKA_SURGE_API_KEY = ""                             # Optional env override for X-Key.
+# PIKA_SURGE_AI_GROUP = "AI-Proxy"                    # Target Surge select policy group name.
+# PIKA_SURGE_FALLBACK_NODES = "Node-A,Node-B,Node-C"  # Optional ordered candidate policies.
+# PIKA_SURGE_EXCLUDE_PATTERNS = "DIRECT,REJECT"       # Optional case-insensitive substrings to skip.
+# PIKA_SURGE_SWITCH_COOLDOWN_SECONDS = "180"          # Minimum seconds between switches.

@@ -18,6 +18,7 @@ import session_background
 import subworker_progress
 import subworker_siblings
 from tools import pika_observability
+import upstream_errors
 
 
 MODEL_LABELS = {
@@ -221,42 +222,13 @@ _PLAN_OPAQUE = re.compile(
 _PLAN_MARKUP = re.compile(r"([\\`*_{}\[\]()#+!|~$])")
 _PLAN_STATUS = {"done": "✅", "completed": "✅", "in_progress": "🔄", "pending": "⬜", "skipped": "⏭️", "failed": "⚠️"}
 _MILESTONE_PLACEHOLDER = re.compile(r"(?i)\s*(?:NO_REPLY|就绪|待命(?:（等待飞书投递）|\(等待飞书投递\))?)[\s。.!！]*")
-_UPSTREAM_NETWORK_ERROR = re.compile(
-    r"There was a network issue connecting to the server(?:, please try again\.)?|"
-    r"There was a network issue connecting to the server[.!]"
-)
-UPSTREAM_NETWORK_ERROR_TEXT = "There was a network issue connecting to the server, please try again."
-_ANTIGRAVITY_NETWORK_BANNER = "⚠ " + UPSTREAM_NETWORK_ERROR_TEXT
-_ANTIGRAVITY_LOCATION_BANNER = "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."
-_ECHO_REQUEST = re.compile(
-    r"(?i)^(?:(?:please|can you|could you)\s+)*(?:repeat|echo|quote|recite|reproduce|copy)\b"
-    r"[^:。？！?]{0,70}\b(?:network|error|sentence|line|verbatim|exactly)\b"
-    r"|^(?:请|帮我|能否|能不能|把|将|\s)*(?:逐字|原样|原封不动|一字不差)?"
-    r"(?:复述|重复|照抄|照读|念出)[^。？！?]{0,50}(?:报错|错误|句|这段|这行)"
-    r"|^(?:请|帮我|\s)*(?:把|将)[^。？！?]{0,30}(?:报错|错误|那句|这句话)"
-    r"[^。？！?]{0,15}(?:原样|逐字|原封不动)(?:回复|输出|复述|写出)"
-)
-_ECHO_LITERAL = re.compile(
-    r"(?i)^(?:(?:please|can you|could you)\s+)*"
-    r"(?:repeat|echo|quote|say|output|print|return|write|respond|reply|recite|reproduce|copy|display|type|show)"
-    r"(?:\s+(?:with|exactly|verbatim|only|the following|this|the sentence|the line))*\s*[:：]?\s*[\"'`“「]?$"
-    r"|^(?:请|帮我|\s)*(?:(?:逐字|原样|只|仅|原封不动)\s*)?"
-    r"(?:复述|重复|照抄|输出|回复|念出|回一句|写出|打印)(?:下面|以下|这句|这一句)?\s*[:：]?\s*[\"'`“「]?$"
-)
-_NETWORK_ERROR_CODES = frozenset(
-    {
-        "network_error",
-        "network_issue",
-        "network_connection_error",
-        "upstream_network_error",
-        "transient_network_error",
-        "econnreset",
-        "econnrefused",
-        "enetunreach",
-        "ehostunreach",
-        "eai_again",
-    }
-)
+_UPSTREAM_NETWORK_ERROR = upstream_errors._UPSTREAM_NETWORK_ERROR
+UPSTREAM_NETWORK_ERROR_TEXT = upstream_errors.UPSTREAM_NETWORK_ERROR_TEXT
+_ANTIGRAVITY_NETWORK_BANNER = upstream_errors.ANTIGRAVITY_NETWORK_BANNER
+_ANTIGRAVITY_LOCATION_BANNER = upstream_errors.ANTIGRAVITY_LOCATION_BANNER
+_ECHO_REQUEST = upstream_errors._ECHO_REQUEST
+_ECHO_LITERAL = upstream_errors._ECHO_LITERAL
+_NETWORK_ERROR_CODES = upstream_errors._NETWORK_ERROR_CODES
 _MILESTONE_UNSAFE = re.compile(
     rf"(?ix){_PATH_ROOT}|(?<![a-z0-9_-]){_SECRET_NAME}\s*[=:：]"
     rf"|(?<![a-z0-9_-]){_SECRET_NAME}[ \t]+[a-z0-9_/-]+"
@@ -1259,137 +1231,14 @@ def _latest_plan(items, turn_id, *, detailed=False):
     return None
 
 
-def _visible_text_block(block, *, legacy=False):
-    if not isinstance(block, dict):
-        return False
-    block_type, kind = block.get("type"), block.get("kind")
-    return (
-        (block_type == "text" or kind == "text" or legacy)
-        and block_type in (None, "text")
-        and kind in (None, "text")
-        and block.get("visibility") in (None, "public", "visible")
-        and block.get("hidden") is not True
-    )
-
-
-def _visible_message_text(body):
-    if body.get("visibility") not in (None, "public", "visible") or body.get("hidden") is True:
-        return ""
-    return "".join(
-        block["text"]
-        for block in body.get("blocks", [])
-        if _visible_text_block(block, legacy=True) and isinstance(block.get("text"), str)
-    ).strip()
-
-
-def _network_error_text(text):
-    clean = " ".join(text.split())
-    clean = re.sub(r"^⚠\ufe0f?\s*", "", clean, count=1)
-    return bool(_UPSTREAM_NETWORK_ERROR.fullmatch(clean))
-
-
-def _structured_network_error(error):
-    if isinstance(error, str):
-        code = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", error.strip()).replace("-", "_").lower()
-        return code in _NETWORK_ERROR_CODES or _network_error_text(error)
-    if isinstance(error, dict):
-        return any(
-            _structured_network_error(error.get(key))
-            for key in ("code", "kind", "type", "reason", "message", "error", "detail", "text")
-        )
-    return False
-
-
-def _network_request_text(text):
-    if text.startswith("飞书收件 "):
-        for line in reversed(text.splitlines()):
-            if line.startswith("{"):
-                try:
-                    payload = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(payload, dict) and "content" in payload:
-                    additions = payload.get("supplements")
-                    supplements = [
-                        item.get("text", "")
-                        for item in (additions if isinstance(additions, list) else [])
-                        if isinstance(item, dict)
-                    ]
-                    text = "\n".join(str(part or "") for part in (payload["content"], *supplements))
-                    break
-    return " ".join(text.split())
-
-
-def literal_upstream_error(answer, user):
-    banner = " ".join(answer.split())
-    if banner not in (_ANTIGRAVITY_LOCATION_BANNER, _ANTIGRAVITY_NETWORK_BANNER):
-        return ""
-    if banner in _network_request_text(user):
-        return ""
-    return "location_400" if banner == _ANTIGRAVITY_LOCATION_BANNER else "network_error"
-
-
-def _requested_network_message(text):
-    prefix, separator, literal = text.partition("There was a network issue connecting to the server")
-    if (
-        separator
-        and _network_error_text(separator + literal.rstrip("\"'`”」"))
-        and (not prefix.strip() or _ECHO_LITERAL.fullmatch(prefix.strip()))
-    ):
-        return True
-    return _network_error_text(text) or bool(_ECHO_REQUEST.search(text))
-
-
-def _upstream_failure_turn(history, *, terminal=False):
-    if history.get("working") is not False and not (terminal and history.get("working") is not True):
-        return ""
-    latest = history.get("latestTurn") or {}
-    turn_id = latest.get("itemId")
-    if not turn_id:
-        return ""
-    turn = latest.get("turn") or {}
-    outcome = turn.get("outcome") or latest.get("outcome")
-    verdict = outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
-    if turn.get("state") == "running" or verdict in ("cancellation", "cancelled", "interruption", "interrupted"):
-        return ""
-    failed = verdict in ("failure", "failed") or (not verdict and turn.get("state") in ("failure", "failed"))
-    items = history.get("items", [])
-    turn_items = [
-        item.get("body") or {}
-        for item in items
-        if (item.get("turnScope") or {}).get("turnItemId") == turn_id and not item.get("agentId")
-    ]
-    error = turn.get("error") or latest.get("error")
-    if verdict != "success":
-        if _structured_network_error(error) or _structured_network_error(outcome):
-            return turn_id
-        if error:
-            return ""
-    user_id = turn.get("userItemId")
-    user = next((item.get("body") or {} for item in items if item.get("itemId") == user_id), {})
-    fallback_text = ""
-    for body in reversed(turn_items):
-        fact = body.get("failure") or body.get("error")
-        if isinstance(fact, dict) and fact.get("kind") == "providerRetrying":
-            continue
-        if verdict != "success" and (fact or body.get("kind") in ("error", "turn-error")):
-            return turn_id if _structured_network_error(fact or body) else ""
-        if not fallback_text and body.get("kind") == "message" and body.get("role") == "assistant":
-            fallback_text = _visible_message_text(body)
-            if fallback_text and not failed:
-                break
-    user_message = _visible_message_text(user)
-    literal = literal_upstream_error(fallback_text, user_message)
-    if literal == "location_400":
-        return turn_id
-    native_banner = verdict in (None, "", "success") and literal == "network_error"
-    legacy_error = failed and _network_error_text(fallback_text)
-    if not (native_banner or legacy_error):
-        return ""
-    user_text = _network_request_text(user_message)
-    if _ANTIGRAVITY_NETWORK_BANNER in user_text:
-        return ""
-    return turn_id if native_banner or not _requested_network_message(user_text) else ""
+_visible_text_block = upstream_errors.visible_text_block
+_visible_message_text = upstream_errors.visible_message_text
+_network_error_text = upstream_errors.network_error_text
+_structured_network_error = upstream_errors.structured_network_error
+_network_request_text = upstream_errors.network_request_text
+literal_upstream_error = upstream_errors.literal_upstream_error
+_requested_network_message = upstream_errors.requested_network_message
+_upstream_failure_turn = upstream_errors.upstream_failure_turn
 
 
 def _turn_output_tokens(turn, latest):
@@ -1435,7 +1284,7 @@ def _silent_stall_turn(history, *, terminal=False):
     turn = latest.get("turn") or {}
     outcome = turn.get("outcome") or latest.get("outcome")
     verdict = outcome.get("status", outcome.get("kind")) if isinstance(outcome, dict) else outcome
-    if turn.get("state") == "running" or verdict in ("cancellation", "cancelled", "interruption", "interrupted"):
+    if upstream_errors.is_cancelled_or_running(turn, verdict):
         return ""
     if _turn_output_tokens(turn, latest) != 0:
         return ""
@@ -1444,12 +1293,8 @@ def _silent_stall_turn(history, *, terminal=False):
     if turn.get("error") or latest.get("error"):
         return ""
     items = history.get("items", [])
-    turn_items = [
-        item.get("body") or {}
-        for item in items
-        if (item.get("turnScope") or {}).get("turnItemId") == turn_id and not item.get("agentId")
-    ]
     user_id = turn.get("userItemId")
+    turn_items = upstream_errors.turn_bodies(items, turn_id, user_id)
     if (
         not turn_items
         and history.get("hasOlder") is True
