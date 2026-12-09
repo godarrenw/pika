@@ -3396,7 +3396,13 @@ def link_supplement(db, ticket, event, silent=False, *, related=False):
             return False
         (parent,) = db.execute("SELECT ticket FROM work WHERE mid=?", (parent_mid,)).fetchone()
         if _runtime_wake:
-            db.execute("UPDATE work SET parent=? WHERE ticket=?", (parent, ticket))
+            linked = db.execute(
+                """UPDATE work SET parent=? WHERE ticket=?
+                AND EXISTS(SELECT 1 FROM inbox WHERE ticket=? AND state IN ('claimed','await_choice'))""",
+                (parent, ticket, parent),
+            ).rowcount
+            if not linked:
+                return False
             db.execute(
                 "INSERT OR REPLACE INTO supplement_sources VALUES (?,?,?)",
                 (ticket, event["sender_id"], json.dumps(extracted) if extracted else None),

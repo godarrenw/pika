@@ -346,6 +346,45 @@ class CrossTurnLatestTurnProgressTests(unittest.TestCase):
         self.assertIn("主人会话续跑步骤", live["plan"])
         self.assertEqual(live["action"], "▶ 正在运行 pytest")
 
+    def test_bound_worker_owner_queued_ticket_blocks_cross_turn_fallback(self) -> None:
+        worker_page = _page(False, "w_t1", "wu1", [])
+        owner_page = _page(
+            True,
+            "turn_2",
+            "u2",
+            [
+                _user("u1", T1),
+                _user("u2", T2),
+                _plan([{"title": "当前票据B步骤", "status": "in_progress"}], scope="turn_2"),
+                _tool("execute", "running", scope="turn_2", call_id="c2", inputs={"cmd": "pytest -q"}),
+            ],
+            queuedMessages=[{"messageId": "q_sup1", "state": "queued", "body": _user("q_sup1", T1)["body"]}],
+        )
+
+        def fake_rpc(method: str, params: dict, **_kw: object) -> dict:
+            return (
+                MODELS_OK
+                if method == "sessionOptions.getCurrent"
+                else (worker_page if params.get("sessionId") == WORKER_SESSION else owner_page)
+            )
+
+        worker_show = {
+            "dispatch": {"dispatchId": "ctx_w1", "sessionId": WORKER_SESSION, "status": "completed"},
+            "projection": {"outcome": "succeeded"},
+        }
+        with (
+            patch("telemetry._cli", return_value=worker_show),
+            patch("telemetry.orca_runtime.call", side_effect=fake_rpc),
+        ):
+            live = telemetry.inspect_live(SESSION, T1, worker="dispatch:ctx_w1", detailed=True)
+        self.assertTrue(live["queued"])
+        self.assertEqual(live["queue_position"], 1)
+        self.assertFalse(live["cross_turn_fallback"])
+        self.assertTrue(live["session_has_pending_work"])
+        self.assertIsNone(live["session_idle_seconds"])
+        self.assertNotIn("当前票据B步骤", live["plan"])
+        self.assertNotIn("pytest", live["action"])
+
     def test_private_fallback_suppressed_and_public_fallback_renders_card(self) -> None:
         self._seed(
             T1,

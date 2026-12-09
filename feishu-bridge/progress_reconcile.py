@@ -84,10 +84,17 @@ def _parse_scope(raw: Any) -> list[str] | None:
     return [str(part) for part in parsed] if isinstance(parsed, list) and parsed else None
 
 
+def _is_valid_scope(parsed: list[str] | None) -> bool:
+    if not parsed:
+        return False
+    return parsed[0] == "p2p" or (parsed[0] == "group" and len(parsed) >= 2 and bool(parsed[1]))
+
+
 def _scopes_compatible(scope1: Any, mid1: str | None, scope2: Any, mid2: str | None) -> bool:
     s1, s2 = _parse_scope(scope1), _parse_scope(scope2)
-    if s1 is None or s2 is None:
+    if not (_is_valid_scope(s1) and _is_valid_scope(s2)):
         return False
+    assert s1 is not None and s2 is not None
     if s1[0] != s2[0]:
         return False
     if s1[0] == "p2p":
@@ -115,6 +122,8 @@ def _has_newer_done_ticket(
     created: int,
     rowid: int,
 ) -> bool:
+    if not _is_valid_scope(_parse_scope(scope)):
+        return False
     has_routes = bridge.windows._has_table(db, "routes")
     ticket_marker = ""
     if has_routes:
@@ -127,6 +136,8 @@ def _has_newer_done_ticket(
         (ticket, owner_chat, created, created, rowid),
     ).fetchall()
     for cand_ticket, cand_scope, cand_mid in candidates:
+        if not _is_valid_scope(_parse_scope(cand_scope)):
+            continue
         if has_routes and ticket_marker:
             cand_row = db.execute("SELECT marker FROM routes WHERE ticket=?", (cand_ticket,)).fetchone()
             cand_marker = str(cand_row[0] or "") if cand_row else ""
@@ -183,6 +194,10 @@ def find_orphan_reconciliation(
     """Return a reconciliation decision if an active ticket was orphaned on an idle session."""
     if not isinstance(live, dict) or not live:
         return None
+    terminal_state = str(live.get("worker_terminal_state") or "").strip().lower()
+    normal_states = getattr(bridge, "NORMAL_WORKER_TERMINAL_STATES", ())
+    if terminal_state and terminal_state not in normal_states:
+        abnormal_terminal = True
     if (
         recovering
         or abnormal_terminal
@@ -249,18 +264,14 @@ def find_orphan_reconciliation(
 
 
 def _close_orphan_inbox(bridge: Any, db: Any, ticket: str) -> bool:
+    clauses = ["ticket=?", "state='claimed'"]
     if bridge.windows._has_table(db, "final_intents"):
-        changed = db.execute(
-            """UPDATE inbox SET state='done', event='{}'
-            WHERE ticket=? AND state='claimed'
-            AND NOT EXISTS(SELECT 1 FROM final_intents f WHERE f.ticket=inbox.ticket)""",
-            (ticket,),
-        ).rowcount
-    else:
-        changed = db.execute(
-            "UPDATE inbox SET state='done', event='{}' WHERE ticket=? AND state='claimed'",
-            (ticket,),
-        ).rowcount
+        clauses.append("NOT EXISTS(SELECT 1 FROM final_intents f WHERE f.ticket=inbox.ticket)")
+    if bridge.windows._has_table(db, "work"):
+        clauses.append("NOT EXISTS(SELECT 1 FROM work w WHERE w.parent=inbox.ticket AND w.seen=0)")
+    changed = db.execute(
+        f"UPDATE inbox SET state='done', event='{{}}' WHERE {' AND '.join(clauses)}", (ticket,)
+    ).rowcount
     if not changed:
         return False
     if bridge.windows._has_table(db, "notices"):

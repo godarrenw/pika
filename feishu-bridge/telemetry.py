@@ -1808,6 +1808,16 @@ def _apply_bg_and_subworkers(result, bg_tasks, subworkers, cfg):
         result["plan"] = _format_subworker_plan(subworkers, extra_plan=result["plan"], detailed=detailed)
 
 
+def _apply_queued_ticket(result, queued, subworkers, cfg):
+    _, include_plan, detailed = cfg
+    keys = ("queue_position", "queue_total", "queue_summary", "action", "background_tasks")
+    result.update(queued=True, session_idle_seconds=None, session_has_pending_work=True, **{k: queued[k] for k in keys})
+    if include_plan:
+        sub_plan = _format_subworker_plan(subworkers, detailed=detailed) if subworkers else ""
+        result["plan"] = f"{queued['plan']}\n\n{sub_plan}" if sub_plan else queued["plan"]
+    return result
+
+
 def _populate_active_turn_progress(
     result, history, current, turn, turn_id, items, cfg, *, subworkers=(), fallback_scope_turn=""
 ):
@@ -2122,23 +2132,11 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
             result["session_idle_seconds"] = None
             return result
         if not latest_in_ticket:
-            queued = session_background.inspect_queued_ticket(
+            if queued := session_background.inspect_queued_ticket(
                 history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
-            )
-            if queued:
-                result.update(
-                    queued=True,
-                    queue_position=queued["queue_position"],
-                    queue_total=queued["queue_total"],
-                    queue_summary=queued["queue_summary"],
-                    action=queued["action"],
-                    background_tasks=queued["background_tasks"],
-                    session_idle_seconds=None,
-                )
-                if include_plan:
-                    sub_plan = _format_subworker_plan(subworkers, detailed=detailed) if subworkers else ""
-                    result["plan"] = f"{queued['plan']}\n\n{sub_plan}" if sub_plan else queued["plan"]
-            elif _can_fallback_to_active_latest_turn(session, history, items, latest, ticket, hist_deadline):
+            ):
+                return _apply_queued_ticket(result, queued, subworkers, cfg)
+            if _can_fallback_to_active_latest_turn(session, history, items, latest, ticket, hist_deadline):
                 alt = subworker_progress.latest_turn_id_in_scope(items, latest, ticket_turns)
                 _populate_active_turn_progress(
                     result, history, current, turn, turn_id, items, cfg, subworkers=subworkers, fallback_scope_turn=alt
@@ -2325,7 +2323,14 @@ def _inspect(session, ticket, worker, max_steps, *, include_plan, detailed=False
     owner_scope_turn = subworker_progress.latest_turn_id_in_scope(items, latest, owner_turns)
     owner_turn = latest.get("turn") or {}
     owner_in_ticket = _in_ticket(items, owner_turn, ticket)
-    owner_fallback = not owner_in_ticket and _can_fallback_to_active_latest_turn(
+    owner_queued = None
+    if not owner_in_ticket:
+        owner_queued = session_background.inspect_queued_ticket(
+            owner_history, ticket, detailed=detailed, telemetry_mod=sys.modules[__name__]
+        )
+        if owner_queued and not worker_working:
+            return _apply_queued_ticket(result, owner_queued, subworkers, cfg)
+    owner_fallback = not (owner_in_ticket or owner_queued) and _can_fallback_to_active_latest_turn(
         session, owner_history, items, latest, ticket, owner_hist_deadline
     )
     if owner_history.get("working") and (owner_in_ticket or owner_fallback):

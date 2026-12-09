@@ -329,6 +329,153 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         self.assertEqual(patched[-1]["header"]["template"], "orange")
         self.assertIn("处理已中断", json.dumps(patched[-1], ensure_ascii=False))
 
+    def test_marker_shortcut_requires_valid_scopes_on_both_sides(self) -> None:
+        bridge.windows.schema(self.db)
+        ev_a = _event("om_mka", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrA", content="票据A")
+        ev_b = _event("om_mkb", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrB", content="票据B")
+        invalid_cases = (
+            ("a_null_scope", None, json.dumps(["group", GROUP_CHAT, "om_thrB"])),
+            ("a_bad_json", "not-json", json.dumps(["group", GROUP_CHAT, "om_thrB"])),
+            ("b_bad_json", json.dumps(["group", GROUP_CHAT, "om_thrA"]), "not-json"),
+        )
+        for label, scope_a, scope_b in invalid_cases:
+            with self.subTest(case=label):
+                with self.db:
+                    for tbl in ("inbox", "work", "progress_cards", "routes"):
+                        self.db.execute(f"DELETE FROM {tbl}")
+                self._seed(T1, ev_a, card_mid="om_cmka", ping_at=0.0, created=1800000000000)
+                self._seed(T2, ev_b, state="done", created=1800000002000)
+                with self.db:
+                    self.db.execute("UPDATE work SET scope=? WHERE ticket=?", (scope_a, T1))
+                    self.db.execute("UPDATE work SET scope=? WHERE ticket=?", (scope_b, T2))
+                    self.db.execute(
+                        "INSERT INTO routes(ticket,marker,method,created,brief) VALUES (?,'mk_shared','new',1,'A')",
+                        (T1,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO routes(ticket,marker,method,created,brief) VALUES (?,'mk_shared','new',2,'B')",
+                        (T2,),
+                    )
+                self._run_quiet({"session_idle_seconds": 40.0}, now=1800000100.0)
+                self.assertEqual(
+                    self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",)
+                )
+
+        # Valid group scopes on both sides still reconcile via identical routes.marker across different thread roots.
+        with self.db:
+            self.db.execute(
+                "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrA"]), T1)
+            )
+            self.db.execute(
+                "UPDATE work SET scope=? WHERE ticket=?", (json.dumps(["group", GROUP_CHAT, "om_thrB"]), T2)
+            )
+        patched, fake_cli = self._patch_collector()
+        self._run_quiet({"session_idle_seconds": 40.0}, now=1800000100.0, fake_cli=fake_cli)
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("done",))
+        self.assertEqual(patched[-1]["header"]["template"], "green")
+        self.assertIn(progress_reconcile.STAGE_SUPERSEDED, json.dumps(patched[-1], ensure_ascii=False))
+
+    def test_close_orphan_inbox_and_supplement_link_mutually_exclusive(self) -> None:
+        ev1 = _event("om_par1", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrrace", content="父任务")
+        ev2 = _event("om_don2", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrrace", content="后续")
+        self._seed(T1, ev1, card_mid="om_cpar", ping_at=0.0, created=1800000000000)
+        self._seed(T2, ev2, state="done", created=1800000001000)
+        self.assertIsNotNone(
+            progress_reconcile.find_orphan_reconciliation(bridge, self.db, T1, {"session_idle_seconds": 40.0})
+        )
+
+        # Concurrent unread supplement blocks closing UPDATE in the same SQL statement.
+        with self.db:
+            self.db.execute(
+                "INSERT INTO work(ticket,mid,scope,created,question,owner_chat,parent,seen) VALUES (?,?,?,?,?,?,?,0)",
+                (
+                    T3,
+                    "om_suprace",
+                    json.dumps(["group", GROUP_CHAT, "om_thrrace"]),
+                    1800000002000,
+                    "补充",
+                    SESSION,
+                    T1,
+                ),
+            )
+        self.assertFalse(
+            progress_reconcile.reconcile_orphan_ticket(bridge, self.db, T1, ev1, {"session_idle_seconds": 40.0})
+        )
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",))
+
+        # Race on conversation.forward: if parent closes concurrently before BEGIN IMMEDIATE, linking rolls back.
+        with self.db:
+            self.db.execute("DELETE FROM work WHERE ticket=?", (T3,))
+        sup_ev = _event("om_supfwd", chat_type="group", chat_id=GROUP_CHAT, root_id="om_thrrace", content="补充继续")
+        sup_ev["create_time"] = "1800000003000"
+        with self.db:
+            self.db.execute(
+                "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,?)",
+                (T3, "om_supfwd", json.dumps(sup_ev), "queued"),
+            )
+            bridge.conversation.register(self.db, T3, sup_ev, bridge.OWNER_SCOPE)
+            loc = bridge.conversation.location(self.db, sup_ev, bridge.OWNER_SCOPE)
+        bridge.windows.schema(self.db)
+        bridge.choices.schema(self.db)
+        self.db.commit()
+
+        def close_from_other_conn() -> None:
+            with contextlib.closing(bridge.open_bridge()) as conn2, conn2:
+                self.assertTrue(progress_reconcile._close_orphan_inbox(bridge, conn2, T1))
+
+        with self.assertRaises(ValueError):
+            bridge.conversation.forward(self.db, T3, sup_ev, loc, "om_par1", None, close_from_other_conn)
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("done",))
+        self.assertIsNone(self.db.execute("SELECT parent FROM work WHERE ticket=?", (T3,)).fetchone()[0])
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T3,)).fetchone(), ("queued",))
+
+        # Runtime link_supplement path also refuses a closed parent.
+        with patch.object(bridge, "_runtime_wake", object()):
+            self.assertFalse(bridge.link_supplement(self.db, T3, sup_ev, related=True))
+        self.assertIsNone(self.db.execute("SELECT parent FROM work WHERE ticket=?", (T3,)).fetchone()[0])
+
+    def test_uncarded_bound_worker_blocks_failed_terminal_and_allows_completed(self) -> None:
+        ev_fail = _event("om_ufail", content="未建卡失败worker")
+        self._seed(T1, ev_fail, state="claimed", worker="dispatch:ctx_wf", created=1800000000000)
+        bridge.progress.schema(self.db)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_posts VALUES (?,'send-image-uf','图片',?,?,NULL)",
+                (T1, 1800000005, "om_imguf"),
+            )
+        sent: list[list[str]] = []
+
+        def record_cli(argv: list[str], _env: dict, **_kw: object) -> bytes:
+            sent.append(argv)
+            return b'{"ok":true,"data":{"message_id":"om_firstfail"}}'
+
+        with (
+            patch.object(bridge.feishu_direct, "cli_check_output", side_effect=record_cli),
+            patch.object(progress_monitor.time, "time", return_value=1800000070.0),
+        ):
+            bridge.automatic_first_cards(
+                self.db,
+                _make_activity({"worker_terminal_state": "failed", "session_idle_seconds": 65.0}),
+            )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",))
+
+        self._seed(T2, _event("om_uok", content="未建卡正常完成"), state="claimed", worker="dispatch:ctx_wok")
+        with self.db:
+            self.db.execute(
+                "INSERT INTO progress_posts VALUES (?,'send-image-uo','图片',?,?,NULL)",
+                (T2, 1800000005, "om_imguo"),
+            )
+        with (
+            patch.object(bridge.feishu_direct, "cli_check_output", side_effect=AssertionError("must not send card")),
+            patch.object(progress_monitor.time, "time", return_value=1800000070.0),
+        ):
+            bridge.automatic_first_cards(
+                self.db,
+                _make_activity({"worker_terminal_state": "completed", "session_idle_seconds": 65.0}),
+            )
+        self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T2,)).fetchone(), ("done",))
+
 
 if __name__ == "__main__":
     unittest.main()
