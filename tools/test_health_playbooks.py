@@ -740,9 +740,8 @@ class OtherProbesTest(ScratchTest):
         ]
         with patch.object(watchdog, "orca", return_value={"items": items}) as orca:
             result = watchdog.workers(now=now)
-        orca.assert_called_once_with(
-            "bot", "work", "list", "--bot", "pika", local=True, timeout=watchdog.ORCA_WORKERS_TIMEOUT
-        )
+        orca.assert_any_call("bot", "work", "list", "--bot", "pika", local=True, timeout=watchdog.ORCA_WORKERS_TIMEOUT)
+        orca.assert_any_call("worktree", "ps", local=True, timeout=watchdog.ORCA_WORKERS_TIMEOUT)
         self.assertEqual([issue.signature for issue in result.issues], ["stuck:old", "failed:failed"])
         self.assertIn("检查 4 个 worker，2 个", result.summary)
 
