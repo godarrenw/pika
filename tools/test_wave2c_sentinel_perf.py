@@ -75,7 +75,9 @@ class SentinelRegressionTests(unittest.TestCase):
                 index, chat_key="oc_lab", message_id=mid, stamp=None, sender_name="s", body="", reply_to_id=None
             )
             self.assertIs(context, chat[mid]["context"])
-            self.assertEqual(context, (tuple(f"s: {j}" for j in range(max(0, i - 5), i)), None))
+            self.assertEqual(
+                context, (tuple(f"s: {j}" for j in range(max(0, i - watcher.RECENT_CONTEXT_LIMIT), i)), None)
+            )
         self.assertEqual(accesses, mids)
 
     def trace_bridge_reads(self, statements):

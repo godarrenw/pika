@@ -98,16 +98,17 @@ class SentinelTests(unittest.TestCase):
 
     def test_brain_reuses_same_chat_context_and_resolves_older_reply(self):
         stamp = 1_700_000_000
+        limit = max(2, nerve.RECENT_CONTEXT_LIMIT)
         rows = [
             {"message_id": "parent", "text": "设备由我联系"},
-            *({"message_id": str(i), "sender": "同事", "text": f"背景{i}"} for i in range(5)),
+            *({"message_id": str(i), "sender": "同事", "text": f"背景{i}"} for i in range(limit)),
             {"sender": "同事", "text": "  "},
             {"message_id": "now", "sender": "示例同事", "text": "这台要换吗？", "reply_to": "parent"},
             {"sender": "同事", "text": "后发消息"},
         ]
         for row in rows:
             row["ts"] = stamp
-        rows[4].update(sender="设备助手", sender_type="bot")
+        rows[limit - 1].update(sender="设备助手", sender_type="bot")
         other = {
             "chat_id": "oc_elsewhere",
             "chat_name": "实验群",
@@ -121,17 +122,18 @@ class SentinelTests(unittest.TestCase):
             ],
         }
         decide = Mock(return_value={"actionable": True, "category": "maybe_relevant"})
-        with patch.object(patrol, "_brain_request") as request:
+        with patch.object(nerve, "RECENT_CONTEXT_LIMIT", limit), patch.object(patrol, "_brain_request") as request:
             for _ in range(2):
                 (item,) = nerve._brain_events(payload, {"messages": stamp}, triage_fn=decide)
                 self.assertEqual(item["triage_category"], "maybe_relevant")
             decide.assert_called_once()
-            self.assertEqual(
-                decide.call_args.kwargs["recent_context"],
-                ("示例用户: 设备由我联系", "同事: 背景1", "同事: 背景2", "设备助手: 背景3", "同事: 背景4"),
+            expected = (
+                "示例用户: 设备由我联系",
+                *(f"{'设备助手' if i == limit - 2 else '同事'}: 背景{i}" for i in range(1, limit)),
             )
+            self.assertEqual(decide.call_args.kwargs["recent_context"], expected)
             self.assertEqual(decide.call_args.kwargs["reply_to_sender"], "示例用户")
-            rows[5]["text"] = "新背景"
+            rows[limit]["text"] = "新背景"
             (updated,) = nerve._brain_events(payload, {"messages": stamp}, triage_fn=decide)
             self.assertEqual(updated["fingerprint"], item["fingerprint"])
             self.assertEqual(decide.call_count, 2)

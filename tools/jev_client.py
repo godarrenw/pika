@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Low-latency SystemOne decision gate backed by opencode-go/jev-1.14 via Magpie."""
+"""Low-latency SystemOne decision gate backed by gemini-decision-1 and Jev fallback."""
 
 from __future__ import annotations
 
@@ -8,27 +8,41 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
 
 if __package__:
-    from . import private_config
+    from . import gemini_decision, private_config
 else:
+    import gemini_decision
     import private_config
 
 
 SYSTEMONE_URL = os.environ.get("PIKA_JEV_URL", "http://127.0.0.1:3425/v1/systemone")
 JEV_MODEL = os.environ.get("PIKA_JEV_MODEL", "opencode-go/jev-1.14")
 DEFAULT_TIMEOUT = 2.0
+DEFAULT_CONTEXT_LIMIT = 25
 diagnostic_hook = None
 
 _ACTION_CUES = (
     r"https?://|截止|最后期限|deadline|due\s+(?:by|on)|请|麻烦|辛苦了?让|帮我|发我|给我|"
     r"确认|安排|跟进|处理|提交|完成|整理|回复|待办|交办"
 )
+_DIRECT_ACTION_CUES = (
+    r"https?://|截止|最后期限|deadline|due\s+(?:by|on)|请|麻烦|辛苦了?让|帮我|发我|"
+    r"发给我|给我(?:发|看|传|回|开|建|配|弄|整|来个|一个|一份|一下|个)|"
+    r"确认|安排|跟进|处理|提交|完成|整理|回复|待办|交办"
+)
+_DELIVERY_REQUEST_CUES = (
+    r"截止|最后期限|deadline|due\s+(?:by|on)|请|麻烦|辛苦了?让|帮我|发我|"
+    r"发给我|给我(?:发|看|传|回|开|建|配|弄|整|来个|一个|一份|一下|个)|"
+    r"确认(?:一下|下)|(?<!已)(?:安排|跟进|处理|提交|完成(?!了(?!再))|整理|回复)|待办|交办"
+)
 _BLOCKING_CUE_RE = re.compile(r"[?？]|" + _ACTION_CUES, re.I)
-_DIRECT_ACTION_CUE_RE = re.compile(_ACTION_CUES, re.I)
+_DIRECT_ACTION_CUE_RE = re.compile(_DIRECT_ACTION_CUES, re.I)
+_DELIVERY_REQUEST_CUE_RE = re.compile(_DELIVERY_REQUEST_CUES, re.I)
 _REPORTED_OR_RHETORICAL_RE = re.compile(
     r"(?:(?:我|他|她|别人|有人)问(?:他|她|它|我|过)|这不就是.+?[吗嘛][?？]?$|难道.+?[?？]?$)"
 )
@@ -40,26 +54,17 @@ _MENTION_RE = re.compile(
 OWNER_IDS = private_config.OWNER_IDS
 OWNER_NAME_TOKENS = private_config.OWNER_NAMES
 DEFAULT_KNOWN_BOT_NAMES = frozenset(
-    {
-        "pika",
-        "bot",
-        "agent",
-        "assistant",
-        "hermes",
-        "openclaw",
-        "codex",
-        "claude",
-        "gemini",
-        "grok",
-        "doubao",
-        "豆包",
-        "豆包工作伙伴",
-        "飞书机器人助手",
-        "飞书智能助手",
-        "智能纪要助手",
-    }
+    "pika bot agent assistant hermes openclaw codex claude gemini grok doubao "
+    "豆包 豆包工作伙伴 飞书机器人助手 飞书智能助手 智能纪要助手".split()
 )
-VALID_CATEGORIES = ("actionable", "maybe_relevant", "directed_to_other", "already_bot_task", "casual_ack")
+VALID_CATEGORIES = (
+    "actionable",
+    "maybe_relevant",
+    "resolved_delivery",
+    "directed_to_other",
+    "already_bot_task",
+    "casual_ack",
+)
 _BROADCAST_NAMES = frozenset({"所有人", "all", "全体成员", "everyone"})
 _OWNER_MENTION_RE = private_config.OWNER_MENTION
 _AT_TOKEN_RE = re.compile(r"""(?<![A-Za-z0-9_@])@([^\s@，。！!？?,.:：；;、（）()\[\]【】"'“”‘’]+)""")
@@ -69,54 +74,10 @@ _PUNCT_EDGE_RE = re.compile(
     r"^[\s，。！!~～…、,.·:：;；'\"“”‘’()（）\[\]【】]+|[\s，。！!~～…、,.·:：;；'\"“”‘’()（）\[\]【】]+$"
 )
 _REPEAT_FILLER_RE = re.compile(r"^[哈哦嗯噢呵嘿呀呐哇啦]+$")
-_ACK_PARTS = (
-    "谢谢你",
-    "谢谢",
-    "感谢",
-    "多谢啦",
-    "多谢",
-    "辛苦了",
-    "辛苦啦",
-    "辛苦",
-    "好的",
-    "好哒",
-    "好嘞",
-    "好呀",
-    "好哦",
-    "收到",
-    "明白",
-    "了解",
-    "知道了",
-    "可以",
-    "没问题",
-    "真不错",
-    "太棒了",
-    "不错",
-    "嗯哼",
-    "嗯呢",
-    "哈哈哈",
-    "哈哈",
-    "哦哦",
-    "噢",
-    "嗯嗯",
-    "哦",
-    "嗯",
-    "好",
-    "行",
-    "牛",
-    "赞",
-    "棒",
-    "okay",
-    "thanks",
-    "ok",
-    "thx",
-    "np",
-    "+1",
-    "👌",
-    "👍",
-    "🙏",
-    "🤝",
-    "👏",
+_ACK_PARTS = tuple(
+    "谢谢你 谢谢 感谢 多谢啦 多谢 辛苦了 辛苦啦 辛苦 好的 好哒 好嘞 好呀 好哦 收到 明白 了解 知道了 "
+    "可以 没问题 真不错 太棒了 不错 嗯哼 嗯呢 哈哈哈 哈哈 哦哦 噢 嗯嗯 哦 嗯 好 行 牛 赞 棒 "
+    "okay thanks ok thx np +1 👌 👍 🙏 🤝 👏".split()
 )
 _ACK_PHRASE_RE = re.compile(
     r"^(?:(?:" + "|".join(re.escape(p) for p in _ACK_PARTS) + r")[\s啦啊呀哦呢嘛!！,.，。~～]*)+$",
@@ -219,16 +180,33 @@ def _parse_mentions(text, mentions):
     return flags
 
 
-def _normalize_recent_context(recent_context):
+def _context_limit() -> int:
+    raw = os.environ.get("PIKA_INBOX_CONTEXT_LIMIT", "").strip()
+    if not raw:
+        return DEFAULT_CONTEXT_LIMIT
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_CONTEXT_LIMIT
+    return min(value, 100) if value > 0 else DEFAULT_CONTEXT_LIMIT
+
+
+def _normalize_recent_context(recent_context, limit: int | None = None):
+    cap = _context_limit() if limit is None else max(1, int(limit))
     lines = (" ".join(item.split())[:160] for item in (recent_context or ()) if isinstance(item, str) and item.strip())
-    return tuple(lines)[-5:]
+    return tuple(lines)[-cap:]
+
+
+def _has_open_question(text: str) -> bool:
+    return bool(re.search(r"[?？]", text) and not _REPORTED_OR_RHETORICAL_RE.search(text))
 
 
 def _blocks_casual_ack(text):
-    return bool(
-        _DIRECT_ACTION_CUE_RE.search(text)
-        or (re.search(r"[?？]", text) and not _REPORTED_OR_RHETORICAL_RE.search(text))
-    )
+    return bool(_DIRECT_ACTION_CUE_RE.search(text) or _has_open_question(text))
+
+
+def _blocks_resolved_delivery(text: str) -> bool:
+    return bool(_DELIVERY_REQUEST_CUE_RE.search(text) or _has_open_question(text))
 
 
 def _diagnostic(event, **fields):
@@ -238,7 +216,7 @@ def _diagnostic(event, **fields):
         print(event, *fields.values(), file=sys.stderr, flush=True)
 
 
-def decide(
+def _decide_jev(
     state,
     questions: dict,
     *,
@@ -276,6 +254,56 @@ def decide(
         return None
 
 
+def decide(
+    state,
+    questions: dict,
+    *,
+    model: str | None = None,
+    url: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    media_parts: list | tuple | None = None,
+    backend: str | None = None,
+) -> dict | None:
+    """Route decision triage to gemini-decision-1 or Jev with automatic fail-open fallback."""
+    raw_mode = (backend or gemini_decision.decision_backend()).strip().lower()
+    mode = raw_mode if raw_mode in ("auto", "gemini", "jev") else "auto"
+    if mode == "jev":
+        return _decide_jev(state, questions, model=model, url=url, timeout=timeout)
+    if mode == "gemini":
+        return gemini_decision.decide_gemini(
+            state,
+            questions,
+            media_parts=media_parts,
+            model=model,
+            url=url,
+            timeout=timeout,
+            diagnostic_fn=_diagnostic,
+        )
+    if url is None and (api_key := gemini_decision.resolve_google_api_key()):
+        total = max(0.1, float(timeout))
+        deadline = time.monotonic() + total
+        g_timeout = max(0.1, total * 0.8) if total >= 1.0 else max(0.1, total * 0.6)
+        res = gemini_decision.decide_gemini(
+            state,
+            questions,
+            media_parts=media_parts,
+            model=model,
+            timeout=g_timeout,
+            api_key=api_key,
+            diagnostic_fn=_diagnostic,
+        )
+        if res is not None:
+            return res
+        _diagnostic("gemini.fallback", error_type="fallback_to_jev", level="INFO", outcome="fallback")
+        left = deadline - time.monotonic()
+        if total < 1.0 and left <= 0.0:
+            return None
+        j_timeout = min(total, max(0.4, left)) if total >= 1.0 else max(0.1, left)
+        jev_model = None if (model and "gemini" in model.lower()) else model
+        return _decide_jev(state, questions, model=jev_model, timeout=j_timeout)
+    return _decide_jev(state, questions, model=model, url=url, timeout=timeout)
+
+
 def _probability(value):
     if isinstance(value, bool):
         return None
@@ -300,6 +328,7 @@ def triage_inbox_message(
     mentions: list | tuple | None = None,
     sender_type: str | None = None,
     reply_to_sender: str | None = None,
+    media_parts: list | tuple | None = None,
 ) -> dict:
     """Decide whether an incoming chat message warrants an inbox card."""
     if is_low_info_ack(text):
@@ -353,45 +382,16 @@ def triage_inbox_message(
         state["recent_context"] = list(context_items)
     if reply_sender:
         state["reply_to_sender"] = reply_sender[:40]
-    questions = {
-        "needs_owner_action": {
-            "type": "noul",
-            "instructions": (
-                "Does this message require follow-up action, an answer, or a decision from the owner? "
-                "Reply false if it is casual chat, reaction, praise, general group commentary/venting/sharing "
-                "(e.g. '大家以后都这么用吧', '想不明白', '一堆空壳', recounting a story or rhetorical question), "
-                "addressed to another person, or assigned to any bot/agent (e.g. @Pika, @bot). "
-                "Reply true only when someone is expecting the owner to reply, decide, or do something."
-            ),
-        },
-        "category": {
-            "type": "choice",
-            "instructions": "Classify this message for the owner's inbox triage using text and recent_context.",
-            "criteria": {
-                "actionable": (
-                    "Directly addresses the owner (owner mention, DM asking them something, or clearly following up on "
-                    "the owner's own message/project in recent_context) and expects them to reply, decide, or act"
-                ),
-                "maybe_relevant": (
-                    "Group message with no @mention that asks a real unresolved question or raises a work issue "
-                    "potentially needing the owner's input (not mere commentary, venting, or story-telling)"
-                ),
-                "directed_to_other": (
-                    "Clearly addressed to or replying to another person in the group "
-                    "(e.g. @someone else) rather than the owner"
-                ),
-                "already_bot_task": "Directed at any bot or AI agent (e.g. @Pika, @bot, @agent) without asking the owner to act",
-                "casual_ack": (
-                    "Casual ack, praise, laughter, general group remarks/sharing/venting, or narrating "
-                    "an anecdote/rhetorical remark with no real request for action"
-                ),
-            },
-        },
-    }
+    questions = gemini_decision.build_triage_questions()
 
     try:
+        call_timeout = DEFAULT_TIMEOUT if timeout is None else max(0.1, float(timeout))
         if decide_fn is None:
-            resp = decide(state, questions, timeout=DEFAULT_TIMEOUT if timeout is None else max(0.1, float(timeout)))
+            resp = (
+                decide(state, questions, timeout=call_timeout, media_parts=media_parts)
+                if media_parts
+                else decide(state, questions, timeout=call_timeout)
+            )
         else:
             resp = decide_fn(state, questions)
     except Exception as exc:
@@ -414,13 +414,31 @@ def triage_inbox_message(
     if choice not in VALID_CATEGORIES or conf is None or noul is None:
         return fallback
 
+    resolved_ans = answers.get("is_resolved_delivery")
+    resolved_noul = _probability(resolved_ans.get("noul")) if isinstance(resolved_ans, dict) else None
+    probs = cat.get("probabilities")
+    effective_conf = conf
+    if choice in ("casual_ack", "resolved_delivery") and isinstance(probs, dict):
+        combined = sum(
+            val for key in ("casual_ack", "resolved_delivery") if (val := _probability(probs.get(key))) is not None
+        )
+        effective_conf = max(conf, min(1.0, combined))
+
     unmentioned_group = is_group and not owner_mentioned
+    blocks_delivery = _blocks_resolved_delivery(text or "")
     drop = False
-    if choice == "casual_ack" and not _blocks_casual_ack(text or ""):
-        if unmentioned_group:
-            drop = (conf >= 0.30 and noul < 0.25) or (conf >= 0.70 and noul < 0.35) or (conf >= 0.95 and noul < 0.45)
-        else:
-            drop = (conf >= 0.80 and noul < 0.25) or (conf >= 0.95 and noul < 0.45)
+    if choice == "resolved_delivery":
+        if not blocks_delivery:
+            drop = (resolved_noul is not None and noul < 0.30 and resolved_noul >= 0.55 and effective_conf >= 0.55) or (
+                noul < 0.25 and effective_conf >= 0.70
+            )
+    elif choice == "casual_ack" and not _blocks_casual_ack(text or ""):
+        thresholds = (
+            ((0.30, 0.25), (0.70, 0.35), (0.95, 0.45))
+            if unmentioned_group
+            else ((0.65, 0.20), (0.80, 0.25), (0.95, 0.45))
+        )
+        drop = any(effective_conf >= min_conf and noul < max_noul for min_conf, max_noul in thresholds)
     elif choice == "already_bot_task":
         drop = (bot_handled is True and conf >= 0.70 and noul < 0.50) or (
             bot_handled is not True and unmentioned_group and conf >= 0.65 and noul < 0.45
@@ -433,13 +451,17 @@ def triage_inbox_message(
         elif not _blocks_casual_ack(text or "") and noul < 0.15:
             choice = "casual_ack"
             drop = True
-    return {
-        "actionable": not drop,
-        "category": choice,
-        "confidence": conf,
-        "noul": noul,
-        "source": "jev",
-    }
+
+    if not drop and choice != "actionable" and not blocks_delivery and resolved_noul is not None:
+        if resolved_noul >= 0.85 and noul < 0.20:
+            choice = "resolved_delivery"
+            drop = True
+
+    source = "gemini" if isinstance(resp, dict) and resp.get("backend") == "gemini" else "jev"
+    result = {"actionable": not drop, "category": choice, "confidence": conf, "noul": noul, "source": source}
+    if resolved_noul is not None:
+        result["is_resolved_delivery"] = resolved_noul
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -450,6 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reasons", nargs="*", default=["重要联系人"])
     parser.add_argument("--text", required=True)
     parser.add_argument("--context", action="append", default=[])
+    parser.add_argument("--media", action="append", default=[])
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     result = triage_inbox_message(
@@ -459,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         reasons=args.reasons,
         chat_type=args.chat_type,
         recent_context=args.context,
+        media_parts=args.media or None,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
