@@ -335,11 +335,16 @@ class OpenAutoTopicGroupsTests(unittest.TestCase):
                 patch.object(bridge, "acknowledge"),
                 patch.object(bridge, "finish_typing"),
             ):
-                bridge.deliver(db, cfg)
+                processed_root_other = bridge.deliver(db, cfg)
+            self.assertEqual(processed_root_other, 1)
             classify_root_other.assert_called_once()
             self.assertTrue(classify_root_other.call_args.kwargs["mentions_other"])
             self.assertFalse(classify_root_other.call_args.kwargs["mentioned_pika"])
             send_root_other.assert_not_called()
+            self.assertEqual(
+                db.execute("SELECT state, attempts FROM inbox WHERE mid='om_rootother1'").fetchone(),
+                ("done", 0),
+            )
 
             # Root message explicitly mentioning Pika still replies directly even if another user is also mentioned.
             root_mentioned_pika = _event(
