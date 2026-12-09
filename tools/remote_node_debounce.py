@@ -139,7 +139,11 @@ def reachable_nodes(check_name, result):
     return {k.casefold() for k, v in nodes.items() if isinstance(k, str) and k and v == "reachable"}
 
 
-def should_preserve_missing(check_name, key, *, unavailable, reachable, preserve_probe=False):
+def _is_whole_check_probe(check_name, signature):
+    return isinstance(signature, str) and signature.startswith(f"probe:{check_name}:")
+
+
+def should_preserve_missing(check_name, key, *, unavailable, reachable, whole_check_unavailable=False):
     """Return True when a missing failure record cannot yet be treated as recovered."""
     if not unavailable:
         return False
@@ -147,7 +151,7 @@ def should_preserve_missing(check_name, key, *, unavailable, reachable, preserve
     if node is not None:
         return node not in reachable
     if isinstance(key, str) and key.startswith("probe:"):
-        return preserve_probe
+        return whole_check_unavailable and not _is_whole_check_probe(check_name, key)
     return True
 
 
@@ -204,10 +208,9 @@ def normalize_health_records(check_name, records):
     """Migrate legacy per-signature remote_nodes records into canonical per-node keys in place."""
     if check_name != "remote_nodes":
         return
-    for raw_key in list(records):
+    legacy_keys = [raw_key for raw_key in records if state_key(check_name, raw_key) != raw_key]
+    for raw_key in legacy_keys:
         canonical = state_key(check_name, raw_key)
-        if canonical == raw_key:
-            continue
         legacy = records.pop(raw_key)
         records[canonical] = _merge_health_records(records[canonical], legacy) if canonical in records else legacy
 
@@ -216,11 +219,18 @@ def reconcile_missing_records(check_name, records, active_keys, result, *, unava
     """Reset recovered records (including confirmed-reachable nodes) and preserve unverified ones."""
     normalize_health_records(check_name, records)
     reachable = reachable_nodes(check_name, result)
+    whole_check_unavailable = any(_is_whole_check_probe(check_name, key) for key in active_keys)
     recoveries = []
     for key, record in list(records.items()):
         if key in active_keys or not record.get("active"):
             continue
-        if should_preserve_missing(check_name, key, unavailable=unavailable, reachable=reachable, preserve_probe=False):
+        if should_preserve_missing(
+            check_name,
+            key,
+            unavailable=unavailable,
+            reachable=reachable,
+            whole_check_unavailable=whole_check_unavailable,
+        ):
             # Keep the incident open across inconclusive probes without crediting unverified elapsed time.
             records[key] = {**record, "last_confirmed_at": None}
             continue
@@ -256,10 +266,10 @@ def evaluate_health_record(
     is_transient_fn,
     is_transient_probe_fn,
     diag_fn=None,
+    record_key=None,
 ):
     """Update a sentinel health record and return (state_key, record, suppressed)."""
-    normalize_health_records(check_name, records)
-    key = state_key(check_name, signature)
+    key = state_key(check_name, signature) if record_key is None else record_key
     record = records.get(key, {"generation": 0, "last_sent": None, "active": False, "streak": 0})
     if not record["active"]:
         record = {
@@ -311,13 +321,28 @@ def evaluate_health_record(
     return key, record, suppressed
 
 
-def repair_handoff_kind(repair, *, verifying, in_cooldown, now, ready_records, cooldown, verify_grace):
+def _repair_covered_keys(check_name, repair):
+    if check_name != "remote_nodes":
+        return None
+    sigs = repair.get("signatures") if isinstance(repair, dict) else None
+    if not isinstance(sigs, (list, tuple, set)):
+        return None
+    prefix = f"{check_name}:"
+    keys = {state_key(check_name, sig.removeprefix(prefix)) for sig in sigs if isinstance(sig, str) and sig}
+    return keys or None
+
+
+def repair_handoff_kind(check_name, repair, *, verifying, in_cooldown, now, ready_items, cooldown, verify_grace):
     """Decide whether a confirmed failure triggers a new repair, escalates an active repair, or waits."""
     if not verifying or not isinstance(repair, dict):
         return None if in_cooldown else "new_repair"
     dispatched_at = repair["dispatched_at"]
+    covered = _repair_covered_keys(check_name, repair)
+    matched_records = [rec for key, rec in ready_items if covered is None or key in covered]
+    if not matched_records:
+        return None if in_cooldown else "new_repair"
     started_in_cooldown = in_cooldown or any(
-        rec.get("first_seen") is not None and rec["first_seen"] - dispatched_at < cooldown for rec in ready_records
+        rec.get("first_seen") is not None and rec["first_seen"] - dispatched_at < cooldown for rec in matched_records
     )
     if repair.get("recovered_after") and started_in_cooldown:
         return "repair_recurred"
@@ -326,7 +351,8 @@ def repair_handoff_kind(repair, *, verifying, in_cooldown, now, ready_records, c
     return None if in_cooldown else "new_repair"
 
 
-def _migrate_alert_rows(db, name):
+def migrate_alert_rows(db, name):
+    """Migrate legacy remote_nodes keys to node:<node> (forward-only; rollback requires state reconciliation)."""
     rows = list(
         db.execute(
             "SELECT signature, last_sent, first_seen, streak, confirmed_seconds, last_confirmed_at "
@@ -360,7 +386,11 @@ def _migrate_alert_rows(db, name):
         )
     if name == "remote_nodes":
         for raw_sig, recovered_at in list(
-            db.execute("SELECT signature, recovered_at FROM recoveries WHERE check_name=?", (name,))
+            db.execute(
+                "SELECT signature, recovered_at FROM recoveries WHERE check_name=? "
+                "ORDER BY recovered_at DESC, signature",
+                (name,),
+            )
         ):
             key = state_key(name, raw_sig)
             if key != raw_sig:
@@ -371,12 +401,19 @@ def _migrate_alert_rows(db, name):
 
 def sync_alert_failures(db, name, active, result, *, unverified, observed_at):
     """Reconcile stored AlertState failures with current check output and return active prior rows."""
-    previous = _migrate_alert_rows(db, name)
+    previous = migrate_alert_rows(db, name)
     reachable = reachable_nodes(name, result)
+    whole_check_unavailable = any(_is_whole_check_probe(name, key) for key in active)
     for key, (sent, _, _, _, _) in previous.items():
         if key in active:
             continue
-        if should_preserve_missing(name, key, unavailable=unverified, reachable=reachable, preserve_probe=True):
+        if should_preserve_missing(
+            name,
+            key,
+            unavailable=unverified,
+            reachable=reachable,
+            whole_check_unavailable=whole_check_unavailable,
+        ):
             db.execute("UPDATE failures SET last_confirmed_at=NULL WHERE check_name=? AND signature=?", (name, key))
             continue
         db.execute("DELETE FROM failures WHERE check_name=? AND signature=?", (name, key))

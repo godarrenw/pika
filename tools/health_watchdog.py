@@ -1526,8 +1526,12 @@ def ack_alerts(db, signatures, *, now=None):
     with connection as db, db:
         db.execute("BEGIN IMMEDIATE")
         _alert_schema(db)
+        migrated = set()
         for kind, name, signature, observed_at, generation, prior_sent in receipts:
-            key = (name, signature)
+            if name not in migrated:
+                remote_node_debounce.migrate_alert_rows(db, name)
+                migrated.add(name)
+            key = (name, remote_node_debounce.state_key(name, signature))
             latest = db.execute("SELECT observed_at FROM observations WHERE check_name=?", (name,)).fetchone()
             active = db.execute(
                 "SELECT first_seen, last_sent FROM failures WHERE check_name=? AND signature=?", key

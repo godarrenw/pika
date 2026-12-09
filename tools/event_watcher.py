@@ -1809,6 +1809,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                 is_transient_fn=lambda c, s: _is_transient_health_issue(c, s, heal=heal),
                 is_transient_probe_fn=health_watchdog.is_transient_probe_signature,
                 diag_fn=_diagnostic,
+                record_key=key,
             )
             if suppressed:
                 continue
@@ -1869,11 +1870,12 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
             in_cooldown = cooldown_since is not None and now - cooldown_since < AUTO_REPAIR_COOLDOWN
             verifying = name in verified and not repair.get("escalated")
             handoff = remote_node_debounce.repair_handoff_kind(
+                name,
                 repair,
                 verifying=verifying,
                 in_cooldown=in_cooldown,
                 now=now,
-                ready_records=[rec for _, _, _, rec, _, _ in ready_low_risk],
+                ready_items=[(key, rec) for key, _, _, rec, _, _ in ready_low_risk],
                 cooldown=AUTO_REPAIR_COOLDOWN,
                 verify_grace=AUTO_REPAIR_VERIFY_GRACE,
             )
