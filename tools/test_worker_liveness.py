@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
-from subprocess import TimeoutExpired
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -97,16 +98,27 @@ class WorkerLivenessTests(unittest.TestCase):
             }
         ]
 
-        def fake_orca(*args, local=False, timeout=watchdog.ORCA_TIMEOUT):
-            if args[:3] == ("bot", "work", "list"):
-                return {"items": items}
-            if args[:2] == ("worktree", "ps"):
-                return {"worktrees": worktrees}
-            raise AssertionError(f"unexpected orca call: {args}")
+        recorded_calls = []
 
-        with patch.object(watchdog, "orca", side_effect=fake_orca) as orca:
+        def fake_run(*args, timeout=watchdog.TIMEOUT, env=None):
+            recorded_calls.append(args)
+            if args[:5] == ("orca", "bot", "work", "list", "--bot"):
+                return CompletedProcess(args, 0, stdout=json.dumps({"ok": True, "result": {"items": items}}), stderr="")
+            if args[:3] == ("orca", "worktree", "ps"):
+                return CompletedProcess(
+                    args, 0, stdout=json.dumps({"ok": True, "result": {"worktrees": worktrees}}), stderr=""
+                )
+            raise AssertionError(f"unexpected run call: {args}")
+
+        with patch.object(watchdog, "run", side_effect=fake_run):
             result = watchdog.workers(now=now)
-        self.assertEqual(orca.call_count, 2)
+        self.assertEqual(
+            recorded_calls,
+            [
+                ("orca", "bot", "work", "list", "--bot", "pika", "--json", "--environment", "local"),
+                ("orca", "worktree", "ps", "--json", "--environment", "local"),
+            ],
+        )
         self.assertEqual(result.status, "failed")
         self.assertEqual(
             [issue.signature for issue in result.issues],
@@ -116,15 +128,121 @@ class WorkerLivenessTests(unittest.TestCase):
     def test_workers_fallback_to_stuck_when_worktree_ps_unavailable(self):
         now = 1796360000
         items = [{"id": "old", "state": "working", "startedAt": (now - 8000) * 1000}]
+        recorded_calls = []
 
-        def fake_orca(*args, local=False, timeout=watchdog.ORCA_TIMEOUT):
-            if args[:3] == ("bot", "work", "list"):
-                return {"items": items}
-            if args[:2] == ("worktree", "ps"):
+        def fake_run(*args, timeout=watchdog.TIMEOUT, env=None):
+            recorded_calls.append(args)
+            if args[:5] == ("orca", "bot", "work", "list", "--bot"):
+                return CompletedProcess(args, 0, stdout=json.dumps({"ok": True, "result": {"items": items}}), stderr="")
+            if args[:3] == ("orca", "worktree", "ps"):
                 raise TimeoutExpired(args, timeout)
-            raise AssertionError(f"unexpected orca call: {args}")
+            raise AssertionError(f"unexpected run call: {args}")
 
-        with patch.object(watchdog, "orca", side_effect=fake_orca):
+        with patch.object(watchdog, "run", side_effect=fake_run):
             result = watchdog.workers(now=now)
+        self.assertEqual(
+            recorded_calls,
+            [
+                ("orca", "bot", "work", "list", "--bot", "pika", "--json", "--environment", "local"),
+                ("orca", "worktree", "ps", "--json", "--environment", "local"),
+            ],
+        )
         self.assertEqual(result.status, "failed")
         self.assertEqual([issue.signature for issue in result.issues], ["stuck:old"])
+
+    def test_workers_ignore_non_list_agents_in_worktree_ps_and_preserve_stuck_alerts(self):
+        now = 1796360000
+        old_start = (now - 8000) * 1000
+        items = [
+            {"id": "old-a", "dispatchId": "ctx_a", "state": "working", "startedAt": old_start},
+            {"id": "old-b", "dispatchId": "ctx_b", "state": "working", "startedAt": old_start},
+        ]
+
+        def fake_run(*args, timeout=watchdog.TIMEOUT, env=None):
+            if args[:5] == ("orca", "bot", "work", "list", "--bot"):
+                return CompletedProcess(args, 0, stdout=json.dumps({"ok": True, "result": {"items": items}}), stderr="")
+            if args[:3] == ("orca", "worktree", "ps"):
+                return CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "worktrees": [
+                                    {"worktreeId": "bad", "agents": 1},
+                                    {
+                                        "worktreeId": "good",
+                                        "agents": [
+                                            {
+                                                "orcaSessionId": "ctx_b",
+                                                "state": "working",
+                                                "updatedAt": (now - 30) * 1000,
+                                            }
+                                        ],
+                                    },
+                                ]
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected run call: {args}")
+
+        with patch.object(watchdog, "run", side_effect=fake_run):
+            result = watchdog.workers(now=now)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual([issue.signature for issue in result.issues], ["stuck:old-a"])
+
+    def test_workers_accept_activity_recorded_during_worktree_ps_probe_without_unknown_time(self):
+        t0 = 1796360000
+        t_after_probe = t0 + 5
+        old_start = (t0 - 8000) * 1000
+        items = [
+            {
+                "id": "updated-during-probe",
+                "dispatchId": "ctx_during",
+                "state": "working",
+                "startedAt": old_start,
+            },
+            {
+                "id": "future-after-probe",
+                "dispatchId": "ctx_future",
+                "state": "working",
+                "startedAt": old_start,
+            },
+        ]
+        worktrees = [
+            {
+                "worktreeId": "folder:pika",
+                "agents": [
+                    {
+                        "orcaSessionId": "ctx_during",
+                        "state": "working",
+                        "updatedAt": (t0 + 3) * 1000,
+                    },
+                    {
+                        "orcaSessionId": "ctx_future",
+                        "state": "working",
+                        "updatedAt": (t_after_probe + 10) * 1000,
+                    },
+                ],
+            }
+        ]
+
+        def fake_run(*args, timeout=watchdog.TIMEOUT, env=None):
+            if args[:5] == ("orca", "bot", "work", "list", "--bot"):
+                return CompletedProcess(args, 0, stdout=json.dumps({"ok": True, "result": {"items": items}}), stderr="")
+            if args[:3] == ("orca", "worktree", "ps"):
+                return CompletedProcess(
+                    args, 0, stdout=json.dumps({"ok": True, "result": {"worktrees": worktrees}}), stderr=""
+                )
+            raise AssertionError(f"unexpected run call: {args}")
+
+        with (
+            patch.object(watchdog, "run", side_effect=fake_run),
+            patch("worker_liveness.time.time", side_effect=[t0, t_after_probe]),
+        ):
+            result = watchdog.workers(now=None)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual([issue.signature for issue in result.issues], ["stuck:future-after-probe"])

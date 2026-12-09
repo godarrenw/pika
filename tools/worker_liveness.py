@@ -31,7 +31,10 @@ def fetch_live_agents(orca_fn, timeout, probe_errors):
     for worktree in worktrees:
         if not isinstance(worktree, dict):
             continue
-        for agent in worktree.get("agents") or []:
+        worktree_agents = worktree.get("agents")
+        if not isinstance(worktree_agents, list):
+            continue
+        for agent in worktree_agents:
             if isinstance(agent, dict):
                 agents.append(agent)
     return agents
@@ -119,7 +122,8 @@ def inspect_workers(
     """Inspect `bot work list` workers, cross-checking `worktree ps` before flagging stuck."""
     command = ("bot", "work", "list", "--bot", "pika")
     items = orca_fn(*command, local=True, timeout=timeout)["items"]
-    now = time.time() if now is None else now
+    now_is_live = now is None
+    reference_now = time.time() if now_is_live else now
     issues = []
     stale = 0
     status = "ok"
@@ -127,20 +131,22 @@ def inspect_workers(
     for item in items:
         state = item.get("state")
         last = timestamp_fn(item.get("progressUpdatedAt")) or timestamp_fn(item.get("startedAt"))
-        stuck = state == "working" and last is not None and now - last >= stuck_after
+        stuck = state == "working" and last is not None and reference_now - last >= stuck_after
         if stuck:
             if live_agents is None:
                 live_agents = fetch_live_agents(orca_fn, timeout, probe_errors)
-            live_last = live_activity_timestamp(item, live_agents, now)
+                if now_is_live:
+                    reference_now = time.time()
+            live_last = live_activity_timestamp(item, live_agents, reference_now)
             if live_last is not None:
                 last = max(last, live_last)
-                stuck = now - last >= stuck_after
-        unknown = state == "working" and (last is None or last > now)
+                stuck = reference_now - last >= stuck_after
+        unknown = state == "working" and (last is None or last > reference_now)
         if state not in {"failed", "unverifiable"} and not stuck and not unknown:
             continue
         if state in {"failed", "unverifiable"} and delivered_fn(item.get("dispatchId") or item.get("id")):
             continue
-        if state in {"failed", "unverifiable"} and last is not None and now - last >= stale_after:
+        if state in {"failed", "unverifiable"} and last is not None and reference_now - last >= stale_after:
             stale += 1
             continue
         identifier = str(item["id"])
@@ -154,7 +160,7 @@ def inspect_workers(
             status = "failed"
             reason = "stuck" if stuck else state
             label = (
-                f"已 {int((now - last) // 60)} 分钟没有进度"
+                f"已 {int((reference_now - last) // 60)} 分钟没有进度"
                 if stuck
                 else {"failed": "失败", "unverifiable": "失联"}[state]
             )
