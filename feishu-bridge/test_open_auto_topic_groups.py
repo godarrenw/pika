@@ -368,3 +368,49 @@ class OpenAutoTopicGroupsTests(unittest.TestCase):
             self.assertEqual(processed_pika, 1)
             send_pika.assert_called_once()
             self.assertEqual(send_pika.call_args.args[1], pika_ticket)
+
+            # Stray literal @ with no real Feishu mention must NOT be treated as directed elsewhere.
+            stray_at = _event(
+                message_id="om_strayat1",
+                content="@不是之前改的",
+                mentions=[],
+                create_time=str(now + 5),
+            )
+            self.assertTrue(bridge.record_live(db, stray_at, bridge.JOINED, now - 1, True))
+            stray_ticket = db.execute("SELECT ticket FROM inbox WHERE mid='om_strayat1'").fetchone()[0]
+            with (
+                patch.object(
+                    bridge.triage, "classify", side_effect=AssertionError("stray literal @ must not route to triage")
+                ),
+                patch.object(bridge, "hand_to_chat") as send_stray,
+                patch.object(bridge, "acknowledge"),
+                patch.object(bridge.windows, "route", return_value="marker_3"),
+                patch.object(bridge.windows, "materialize", return_value="session_3"),
+            ):
+                processed_stray = bridge.deliver(db, cfg)
+            self.assertEqual(processed_stray, 1)
+            send_stray.assert_called_once()
+            self.assertEqual(send_stray.call_args.args[1], stray_ticket)
+
+            # Colleague mention that also explicitly asks Pika must NOT be silently dropped.
+            ask_pika_with_mention = _event(
+                message_id="om_askpika1",
+                content="@_user_1 要 pika 帮你排一下吗",
+                mentions=[{"id": "ou_colleague", "key": "@_user_1"}],
+                create_time=str(now + 6),
+            )
+            self.assertTrue(bridge.record_live(db, ask_pika_with_mention, bridge.JOINED, now - 1, True))
+            ask_ticket = db.execute("SELECT ticket FROM inbox WHERE mid='om_askpika1'").fetchone()[0]
+            with (
+                patch.object(
+                    bridge.triage, "classify", side_effect=AssertionError("explicit bot request must not be dropped")
+                ),
+                patch.object(bridge, "hand_to_chat") as send_ask,
+                patch.object(bridge, "acknowledge"),
+                patch.object(bridge.windows, "route", return_value="marker_4"),
+                patch.object(bridge.windows, "materialize", return_value="session_4"),
+            ):
+                processed_ask = bridge.deliver(db, cfg)
+            self.assertEqual(processed_ask, 1)
+            send_ask.assert_called_once()
+            self.assertEqual(send_ask.call_args.args[1], ask_ticket)

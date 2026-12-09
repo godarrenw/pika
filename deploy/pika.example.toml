@@ -100,7 +100,7 @@ PIKA_ORCA_BOT_ID = ""
 # PIKA_COMPACT_TOKEN_THRESHOLD = "180000"   # Absolute context threshold.
 # PIKA_COMPACT_WINDOW_RATIO = "0.7"         # Fraction of the context window.
 # PIKA_COMPACT_COOLDOWN_SECONDS = "300"     # Minimum delay between compactions.
-# PIKA_COMPACT_WAIT_TIMEOUT_SECONDS = "45"  # Maximum wait for compaction to complete.
+# PIKA_COMPACT_WAIT_TIMEOUT_SECONDS = "90"  # Maximum wait for compaction to complete.
 
 # Optional Surge HTTP API node switching before upstream error retry.
 # Keep API keys and real policy/node names in private deployment files only.

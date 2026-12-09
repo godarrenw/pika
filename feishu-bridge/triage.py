@@ -19,9 +19,10 @@ _NAME = r"(?<![a-z0-9_])pika(?![a-z0-9_])"
 _NAMED = re.compile(_NAME, re.I)
 _CALLED = re.compile(
     rf"(?<![a-z0-9_.])@\s*{_NAME}(?!\.[a-z])|(?:^|[。！!；;：:\n]\s*){_NAME}\s*"
-    rf"(?=$|[，,！!？?：:]|请|麻烦|帮|能|可|继续|再|你|看|查|做|给|处理|回答|"
+    rf"(?=$|[，,！!？?：:]|请|麻烦|帮|能|可|继续|再|你|看|查|做|给|处理|回答|排|"
     rf"(?:please|can|could|what|how)\b)"
-    rf"|(?:请|麻烦|让|叫|问问|问一下)\s*{_NAME}(?!\s*[的刚])",
+    rf"|(?:请|麻烦|让|叫|问问|问一下|要|需要|找)\s*{_NAME}(?!\s*[的刚])"
+    rf"|(?<![a-z0-9_]){_NAME}\s*(?:帮|看|查|做|给|处理|回答|排)",
     re.I,
 )
 _SOCIAL = re.compile(
@@ -147,10 +148,40 @@ def _model_decision(context):
         return None
 
 
+def explicitly_addresses_bot(message_text) -> bool:
+    text = (message_text or "").strip()
+    plain = _MENTION.sub("", text).strip()
+    return bool(_CALLED.search(text) or _CALLED.search(plain))
+
+
+def looks_directed_elsewhere(text, mentions=None, *, bot_id="") -> bool:
+    text = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", text, flags=re.S)
+    other_keys = []
+    if isinstance(mentions, list):
+        for m in mentions:
+            if isinstance(m, dict) and isinstance(m.get("key"), str) and m["key"]:
+                if bot_id and m.get("id") == bot_id:
+                    text = re.sub(rf"{re.escape(m['key'])}(?![a-zA-Z0-9_])", "", text)
+                else:
+                    other_keys.append(m["key"])
+    text = re.sub(r"(?<![a-z0-9_.])@\s*pika(?![a-z0-9_.])", "", text, flags=re.I)
+    if any(re.search(rf"{re.escape(k)}(?![a-zA-Z0-9_])", text) for k in other_keys):
+        return True
+    return bool(
+        re.search(
+            r"(?<![a-zA-Z0-9_.])@(?:_user_\d+|[A-Za-z0-9_.-]{1,32}(?=\s|$)|[\u4e00-\u9fff]{1,4}(?=\s|[，,：:]))"
+            r"|转问|改问|请.{1,12}(?:老师|同学|经理|先生|女士).{0,4}(?:答|看|确认)|^.{1,8}(?:老师|同学|经理)[，,：:]",
+            text,
+        )
+    )
+
+
 def is_direct_pika_question(message_text, *, mentioned_pika=False) -> bool:
     text = (message_text or "").strip()
     plain = _MENTION.sub("", text).strip()
-    return bool(mentioned_pika or _CALLED.search(text)) and bool("?" in text or "？" in text or _QUESTION.search(plain))
+    return bool(mentioned_pika or _CALLED.search(text) or _CALLED.search(plain)) and bool(
+        "?" in text or "？" in text or _QUESTION.search(plain)
+    )
 
 
 def classify(
@@ -165,11 +196,11 @@ def classify(
 ):
     """Triage a topic message. Recent entries may be conversation.lookup records."""
     text = (message_text or "").strip()
+    plain = _MENTION.sub("", text).strip()
     if is_direct_pika_question(text, mentioned_pika=mentioned_pika):
         return _result("reply", "直接@Pika提问，禁止静默丢弃")
-    if mentioned_pika or _CALLED.search(text):
+    if mentioned_pika or _CALLED.search(text) or _CALLED.search(plain):
         return _result("reply", "直接呼叫 Pika")
-    plain = _MENTION.sub("", text).strip()
     social_parts = [part for part in _SOCIAL_SEPARATOR.split(plain) if part.strip()]
     if (text and not plain and mentions_other) or (
         social_parts and all(_SOCIAL.fullmatch(part.strip()) for part in social_parts)
