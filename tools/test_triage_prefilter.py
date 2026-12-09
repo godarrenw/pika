@@ -69,6 +69,15 @@ class TriagePrefilterTests(unittest.TestCase):
         ):
             with self.subTest(actionable=actionable):
                 self.assertFalse(triage_prefilter.is_low_info_ack(actionable), msg=actionable)
+                res = jev_client.triage_inbox_message(
+                    sender="示例同事",
+                    chat_name="实验群",
+                    text=actionable,
+                    reasons=["截止日"] if "之前" in actionable or "前交" in actionable else ["重要联系人"],
+                    decide_fn=lambda *_: self._vote("actionable"),
+                )
+                self.assertTrue(res["actionable"], msg=actionable)
+                self.assertNotEqual(res["category"], "casual_ack", msg=actionable)
 
         with_media = jev_client.triage_inbox_message(
             sender="示例同事",
