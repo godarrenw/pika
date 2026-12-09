@@ -2030,7 +2030,7 @@ def _project_deadlines(previous, now, heal):
         )
         for row in projects
     ]
-    return sorted(item["fingerprint"] for item in items), items, "ProjectReadError" if errors else None
+    return sorted(item["fingerprint"] for item in items), items, project_state.format_read_error(errors)
 
 
 SOURCES = {
