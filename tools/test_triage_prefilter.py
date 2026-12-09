@@ -55,6 +55,8 @@ class TriagePrefilterTests(unittest.TestCase):
             "[图片]",
             "[文件]",
             "[语音]",
+            "[发一下]",
+            "[明早交]",
             "周五前交",
             "明早交",
             "发一下",
@@ -86,6 +88,19 @@ class TriagePrefilterTests(unittest.TestCase):
             decide_fn=lambda *_: self._vote("actionable"),
         )
         self.assertTrue(with_loop["actionable"])
+
+        self.assertTrue(
+            triage_prefilter.is_low_info_lark_event(
+                {"kind": "lark_update", "summary": "抓紧来了"},
+                lambda item: item["summary"],
+            )
+        )
+        self.assertFalse(
+            triage_prefilter.is_low_info_lark_event(
+                {"kind": "lark_update", "summary": "抓紧来了", "has_open_loop": True},
+                lambda item: item["summary"],
+            )
+        )
 
 
 if __name__ == "__main__":

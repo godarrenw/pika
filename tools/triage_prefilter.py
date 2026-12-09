@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from inspect import Parameter, signature
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -98,11 +99,13 @@ def is_low_info_ack(text: str) -> bool:
         return not _MENTION_RE.search(raw)
     without_emojis = _strip_emojis(normalized)
     core = _PUNCT_EDGE_RE.sub("", without_emojis).lower()
+    if _SHORT_ACTION_OR_QUESTION_RE.search(raw):
+        return False
     if not core:
         return True
     if _MEDIA_PLACEHOLDER_RE.fullmatch(core):
         return False
-    if _SHORT_ACTION_OR_QUESTION_RE.search(raw) or _SHORT_ACTION_OR_QUESTION_RE.search(core):
+    if _SHORT_ACTION_OR_QUESTION_RE.search(core):
         return False
     if not has_mention and _CASUAL_CHATTER_RE.fullmatch(core):
         return True
@@ -147,16 +150,28 @@ def mark_open_loops(
     inbox_db: Path | str | None,
     loops_db: Path | str | None,
     inbox_statuses: tuple[str, ...],
+    *,
+    open_chats: set[str] | None = None,
+    digest_fn=None,
 ) -> None:
-    """Tag live triage candidates whose chat already has an open inbox card or tracked loop."""
+    """Tag live triage candidates with current open-loop state and update cache keys."""
     if not any(r.get("options") is not None for r in live):
         return
-    open_chats = open_tracked_chats(inbox_db, loops_db, inbox_statuses=inbox_statuses)
-    if not open_chats:
-        return
+    chats = (
+        open_chats if open_chats is not None else open_tracked_chats(inbox_db, loops_db, inbox_statuses=inbox_statuses)
+    )
     for record in live:
-        if record.get("options") is not None and record["item"].get("chat_id") in open_chats:
-            record["options"] = {**record["options"], "has_open_loop": True}
+        if record.get("options") is None:
+            continue
+        has_open = record["item"].get("chat_id") in chats
+        record["options"] = {**record["options"], "has_open_loop": has_open}
+        if digest_fn is not None:
+            base_key = record.setdefault("base_cache_key", record["cache_key"])
+            record["cache_key"] = digest_fn((base_key, has_open))
+        if has_open:
+            record["item"] = {**record["item"], "has_open_loop": True}
+        elif "has_open_loop" in record["item"]:
+            record["item"] = {k: v for k, v in record["item"].items() if k != "has_open_loop"}
 
 
 def adapt_triage_client(triage_fn, default_fn):
@@ -170,10 +185,88 @@ def adapt_triage_client(triage_fn, default_fn):
 
 
 def is_low_info_lark_event(item, body_text_fn) -> bool:
-    """Return True if an inbox event is a low-info lark message with no media attachments."""
+    """Return True if an inbox event is a low-info lark message with no media attachments or open loop."""
     return (
         isinstance(item, dict)
         and item.get("kind") == "lark_update"
         and not (item.get("media_parts") or item.get("attachments"))
+        and not item.get("has_open_loop")
         and is_low_info_ack(body_text_fn(item))
     )
+
+
+def build_chat_context_index(entries, *, chat_key_fn, timestamp_fn, text_fn, recent_limit: int):
+    """Build per-chat message timeline and reply lookup index for recent triage context."""
+    by_chat = {}
+    by_message_id = {}
+    for seq, (_, row, group) in enumerate(entries):
+        key = chat_key_fn(row.get("chat_id") or group.get("chat_id"), row.get("chat_name") or group.get("chat_name"))
+        message_id = row.get("message_id")
+        stamp = timestamp_fn(row.get("ts"))
+        sender = text_fn(row.get("sender"))
+        body = text_fn(row.get("text") or row.get("title"), 120)
+        entry_key = ("id", message_id) if message_id else ("content", stamp, sender, body)
+        timeline = by_chat.setdefault(key, {})
+        entry = timeline.setdefault(
+            entry_key,
+            {"message_id": message_id, "sender": sender, "body": body, "chat_key": key, "stamp": stamp, "seq": seq},
+        )
+        if sender and not entry["sender"]:
+            entry["sender"] = sender
+        if body and not entry["body"]:
+            entry["body"] = body
+        if message_id:
+            by_message_id[message_id] = entry
+    positions = {}
+    for key, chat_entries in by_chat.items():
+        by_key = positions[key] = {}
+        recent = ()
+        position = 0
+        for entry in sorted(
+            chat_entries.values(), key=lambda e: (e["stamp"] if e["stamp"] is not None else math.inf, e["seq"])
+        ):
+            entry["context"] = (recent, None)
+            entry["position"] = position
+            if entry["message_id"]:
+                by_key[entry["message_id"]] = entry
+            by_key.setdefault((entry["stamp"], entry["sender"], entry["body"]), entry)
+            if entry["body"]:
+                line = f"{entry['sender']}: {entry['body']}" if entry["sender"] else entry["body"]
+                entry["line"] = line
+                recent = (*recent, line)[-recent_limit:]
+                position += 1
+    return positions, by_message_id
+
+
+def recent_context_for(
+    index,
+    *,
+    chat_key,
+    message_id,
+    stamp,
+    sender_name,
+    body,
+    reply_to_id,
+    body_preview: str,
+    recent_limit: int,
+):
+    """Return (recent_context_tuple, reply_to_sender) for a message entry."""
+    positions, by_message_id = index
+    chat = positions.get(chat_key)
+    entry = chat.get(message_id or (stamp, sender_name, body_preview)) if chat else None
+    context = entry["context"] if entry else ((), None)
+    if not reply_to_id:
+        return context
+    recent = context[0]
+    reply = by_message_id.get(reply_to_id)
+    reply_to_sender = None
+    if reply and reply_to_id != message_id and (not chat_key or not reply["chat_key"] or reply["chat_key"] == chat_key):
+        reply_to_sender = reply["sender"] or None
+        in_context = (
+            entry is not None
+            and reply["chat_key"] == entry["chat_key"]
+            and 0 < entry["position"] - reply["position"] <= recent_limit
+        )
+        if reply["body"] and not in_context:
+            recent = (reply["line"], *(recent[-(recent_limit - 1) :] if recent_limit > 1 else ()))
+    return recent, reply_to_sender

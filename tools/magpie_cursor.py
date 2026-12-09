@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS usage_magpie_cursor (
     last_ts_utc TEXT NOT NULL,
     complete INTEGER NOT NULL DEFAULT 1,
     resume_offset INTEGER NOT NULL DEFAULT 0,
-    resume_since_utc TEXT NOT NULL DEFAULT ''
+    resume_since_utc TEXT NOT NULL DEFAULT '',
+    cursor_version INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -36,6 +37,8 @@ def ensure_cursor_table(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN resume_offset INTEGER NOT NULL DEFAULT 0")
     if "resume_since_utc" not in cols:
         con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN resume_since_utc TEXT NOT NULL DEFAULT ''")
+    if "cursor_version" not in cols:
+        con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN cursor_version INTEGER NOT NULL DEFAULT 0")
 
 
 def _parse_iso_utc(ts: str | None) -> datetime | None:
@@ -128,6 +131,25 @@ def read_magpie_resume_offset(db_path: Path, since_day: str, *, incremental: boo
     """Return saved pagination offset for an incomplete initial Magpie backfill."""
     offset, _ = read_magpie_resume_state(db_path, since_day, incremental=incremental)
     return offset
+
+
+def read_magpie_cursor_version(db_path: Path, since_day: str) -> int:
+    """Return the persisted cursor_version for since_day, or 0 if absent."""
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return 0
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return 0
+    with closing(con):
+        try:
+            row = con.execute(
+                "SELECT cursor_version FROM usage_magpie_cursor WHERE since_day = ?",
+                (since_day,),
+            ).fetchone()
+        except sqlite3.Error:
+            return 0
+        return int(row[0]) if row and row[0] is not None else 0
 
 
 def effective_magpie_since(since_dt: datetime, cursor_dt: datetime | None) -> datetime:
@@ -237,11 +259,15 @@ def fetch_incremental_magpie(
     max_seconds: float | None = None,
 ) -> tuple[list[dict[str, Any]], datetime | None]:
     """Read Magpie cursor, fetch only rows since (cursor - overlap), and return (rows, prev_cursor)."""
-    cursor_dt = read_magpie_cursor(db_path, since_day, default_since_day=default_since_day, incremental=incremental)
-    resume_since_dt: datetime | None = None
-    resume_offset = 0
-    if cursor_dt is None and incremental:
-        resume_offset, resume_since_dt = read_magpie_resume_state(db_path, since_day, incremental=incremental)
+    resume_offset, resume_since_dt = (
+        read_magpie_resume_state(db_path, since_day, incremental=incremental) if incremental else (0, None)
+    )
+    cursor_dt = (
+        None
+        if resume_offset > 0
+        else read_magpie_cursor(db_path, since_day, default_since_day=default_since_day, incremental=incremental)
+    )
+    cursor_version = read_magpie_cursor_version(db_path, since_day)
     fetch_since = effective_magpie_since(since_dt, cursor_dt or resume_since_dt)
     resume_state: dict[str, int] = {}
     fetch_kwargs: dict[str, Any] = {
@@ -254,6 +280,7 @@ def fetch_incremental_magpie(
         fetch_kwargs["start_offset"] = resume_offset
     if resume_since_dt is not None:
         pagination["_resume_since_dt"] = resume_since_dt
+    pagination["_cursor_version"] = cursor_version
     if max_seconds is not None:
         fetch_kwargs["max_seconds"] = max_seconds
     rows = fetch_fn(**fetch_kwargs)
@@ -276,6 +303,7 @@ def commit_magpie_cursor(
     """Advance the persisted Magpie cursor or save resumable backfill offset on budget truncation."""
     next_offset = int(pagination.pop("_next_offset", 0) or 0)
     resume_since_dt = pagination.pop("_resume_since_dt", None)
+    expected_version = pagination.pop("_cursor_version", None)
     if not discovery_complete:
         return
     row_max = max_magpie_row_dt(rows, parse_ts)
@@ -290,14 +318,23 @@ def commit_magpie_cursor(
                 complete=False,
                 resume_offset=next_offset,
                 resume_since_dt=prev_cursor or resume_since_dt,
+                expected_version=expected_version,
             )
         return
-    next_cursor = row_max or prev_cursor
+    next_cursor = row_max or prev_cursor or resume_since_dt
     has_partial = (
         con.execute("SELECT 1 FROM usage_magpie_cursor WHERE since_day = ?", (since_day,)).fetchone() is not None
     )
     if next_cursor is not None or has_partial:
-        write_magpie_cursor(con, since_day, next_cursor, complete=True, resume_offset=0, resume_since_dt=None)
+        write_magpie_cursor(
+            con,
+            since_day,
+            next_cursor,
+            complete=True,
+            resume_offset=0,
+            resume_since_dt=None,
+            expected_version=expected_version,
+        )
 
 
 def write_magpie_cursor(
@@ -308,12 +345,17 @@ def write_magpie_cursor(
     complete: bool = True,
     resume_offset: int = 0,
     resume_since_dt: datetime | None = None,
+    expected_version: int | None = None,
 ) -> None:
     """Advance the persisted Magpie high-water mark inside the caller's transaction."""
+    ensure_cursor_table(con)
     existing = con.execute(
-        "SELECT last_ts_utc FROM usage_magpie_cursor WHERE since_day = ?",
+        "SELECT last_ts_utc, cursor_version FROM usage_magpie_cursor WHERE since_day = ?",
         (since_day,),
     ).fetchone()
+    db_version = int(existing[1]) if existing and existing[1] is not None else 0
+    if expected_version is not None and db_version != expected_version:
+        return
     prev = _parse_iso_utc(existing[0]) if existing else None
     target = cursor_dt.astimezone(timezone.utc) if cursor_dt is not None else None
     if prev is not None and (target is None or prev > target):
@@ -326,6 +368,7 @@ def write_magpie_cursor(
     )
     con.execute(
         "INSERT OR REPLACE INTO usage_magpie_cursor "
-        "(since_day, last_ts_utc, complete, resume_offset, resume_since_utc) VALUES (?, ?, ?, ?, ?)",
-        (since_day, stamp, 1 if complete else 0, max(0, int(resume_offset)), resume_since_stamp),
+        "(since_day, last_ts_utc, complete, resume_offset, resume_since_utc, cursor_version) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (since_day, stamp, 1 if complete else 0, max(0, int(resume_offset)), resume_since_stamp, db_version + 1),
     )
