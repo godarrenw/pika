@@ -1090,18 +1090,6 @@ def _triage_page(records, triage, deadline):
     return decisions
 
 
-def _triage_client(triage_fn):
-    if triage_fn is None:
-        return jev_client.triage_inbox_message
-    # Older injected clients predate the timeout and optional mention metadata.
-    from inspect import Parameter, signature
-
-    params = signature(triage_fn).parameters
-    if any(param.kind == Parameter.VAR_KEYWORD for param in params.values()):
-        return triage_fn
-    return lambda **kwargs: triage_fn(**{name: value for name, value in kwargs.items() if name in params})
-
-
 def _brain_events(
     payload,
     advanced,
@@ -1113,6 +1101,8 @@ def _brain_events(
     triage_deadline=None,
     triage_state=None,
     pending_candidates=(),
+    inbox_db=None,
+    loops_db=None,
 ):
     records = {record["item"]["fingerprint"]: record for record in pending_candidates}
     for record in _page_candidates(payload, advanced, since):
@@ -1124,8 +1114,10 @@ def _brain_events(
     }
     handled = _bridge_handled_ids(stamps, db_path=bridge_db, now=now)
     live = [r for r in records.values() if r["item"].get("message_id") not in handled]
+    jev_client.mark_open_loops(live, inbox_db, loops_db, inbox_cards.OPEN_STATUSES + ("focus_held",))
     deadline = time.monotonic() + JEV_TRIAGE_BUDGET if triage_deadline is None else triage_deadline
-    decisions = _triage_page((r for r in live if r["options"] is not None), _triage_client(triage_fn), deadline)
+    client = jev_client.adapt_triage_client(triage_fn, jev_client.triage_inbox_message)
+    decisions = _triage_page((r for r in live if r["options"] is not None), client, deadline)
     for record in live:
         item = record["item"]
         if record["options"] is not None:
@@ -1316,7 +1308,13 @@ def _brain(previous, now, heal, *, initializing=False, pending_candidates=()):
                 errors.append(type(exc).__name__)
     triage_deadline = min(deadline, time.monotonic() + JEV_TRIAGE_BUDGET)
     triage_state = {}
-    triage_options = dict(now=now, triage_deadline=triage_deadline, triage_state=triage_state)
+    triage_options = dict(
+        now=now,
+        triage_deadline=triage_deadline,
+        triage_state=triage_state,
+        inbox_db=DEFAULT_DB,
+        loops_db=inbox_cards.LOOPS_DB,
+    )
     items = list(_brain_events(payload, advanced, floor, pending_candidates=pending_candidates, **triage_options))
     for page in pages:
         items.extend(_brain_events(page, {"messages": advanced["messages"]}, floor, **triage_options))
@@ -2959,9 +2957,13 @@ def _collect_usage_ledger():
     process = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=USAGE_LEDGER_TIMEOUT)
     report = json.loads(process.stdout)
     _diagnostic("maintenance.usage_ledger", level="INFO", outcome="ok", count=report["inserted_events"])
-    pagination = report["magpie_pagination"]
-    if pagination["truncated"]:
-        _diagnostic("maintenance.usage_ledger.magpie", outcome="incomplete", count=pagination["pages"])
+    if (pagination := report["magpie_pagination"])["truncated"]:
+        _diagnostic(
+            "maintenance.usage_ledger.magpie",
+            outcome="incomplete",
+            count=pagination["pages"],
+            reason=pagination.get("reason") or "unknown",
+        )
 
 
 def _recover_failed_sessions(stop):

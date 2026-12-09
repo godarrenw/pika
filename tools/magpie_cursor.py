@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS usage_magpie_cursor (
     since_day TEXT PRIMARY KEY,
     last_ts_utc TEXT NOT NULL,
     complete INTEGER NOT NULL DEFAULT 1,
-    resume_offset INTEGER NOT NULL DEFAULT 0
+    resume_offset INTEGER NOT NULL DEFAULT 0,
+    resume_since_utc TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -33,6 +34,8 @@ def ensure_cursor_table(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
     if "resume_offset" not in cols:
         con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN resume_offset INTEGER NOT NULL DEFAULT 0")
+    if "resume_since_utc" not in cols:
+        con.execute("ALTER TABLE usage_magpie_cursor ADD COLUMN resume_since_utc TEXT NOT NULL DEFAULT ''")
 
 
 def _parse_iso_utc(ts: str | None) -> datetime | None:
@@ -90,24 +93,41 @@ def read_magpie_cursor(
     return None
 
 
-def read_magpie_resume_offset(db_path: Path, since_day: str, *, incremental: bool = True) -> int:
-    """Return saved pagination offset for an incomplete initial Magpie backfill."""
+def read_magpie_resume_state(db_path: Path, since_day: str, *, incremental: bool = True) -> tuple[int, datetime | None]:
+    """Return saved (resume_offset, resume_since_dt) for an incomplete Magpie sync."""
     if not incremental or not db_path.exists() or db_path.stat().st_size == 0:
-        return 0
+        return 0, None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     except sqlite3.Error:
-        return 0
+        return 0, None
     with closing(con):
         try:
             row = con.execute(
-                "SELECT resume_offset FROM usage_magpie_cursor "
+                "SELECT resume_offset, resume_since_utc FROM usage_magpie_cursor "
                 "WHERE since_day = ? AND complete = 0 AND resume_offset > 0",
                 (since_day,),
             ).fetchone()
+        except sqlite3.OperationalError:
+            try:
+                row = con.execute(
+                    "SELECT resume_offset, '' FROM usage_magpie_cursor "
+                    "WHERE since_day = ? AND complete = 0 AND resume_offset > 0",
+                    (since_day,),
+                ).fetchone()
+            except sqlite3.Error:
+                return 0, None
         except sqlite3.Error:
-            return 0
-        return int(row[0]) if row and row[0] else 0
+            return 0, None
+        if not row:
+            return 0, None
+        return (int(row[0]) if row[0] else 0, _parse_iso_utc(row[1]))
+
+
+def read_magpie_resume_offset(db_path: Path, since_day: str, *, incremental: bool = True) -> int:
+    """Return saved pagination offset for an incomplete initial Magpie backfill."""
+    offset, _ = read_magpie_resume_state(db_path, since_day, incremental=incremental)
+    return offset
 
 
 def effective_magpie_since(since_dt: datetime, cursor_dt: datetime | None) -> datetime:
@@ -218,7 +238,11 @@ def fetch_incremental_magpie(
 ) -> tuple[list[dict[str, Any]], datetime | None]:
     """Read Magpie cursor, fetch only rows since (cursor - overlap), and return (rows, prev_cursor)."""
     cursor_dt = read_magpie_cursor(db_path, since_day, default_since_day=default_since_day, incremental=incremental)
-    fetch_since = effective_magpie_since(since_dt, cursor_dt)
+    resume_since_dt: datetime | None = None
+    resume_offset = 0
+    if cursor_dt is None and incremental:
+        resume_offset, resume_since_dt = read_magpie_resume_state(db_path, since_day, incremental=incremental)
+    fetch_since = effective_magpie_since(since_dt, cursor_dt or resume_since_dt)
     resume_state: dict[str, int] = {}
     fetch_kwargs: dict[str, Any] = {
         "magpie_url": magpie_url,
@@ -226,10 +250,10 @@ def fetch_incremental_magpie(
         "pagination": pagination,
         "resume_state": resume_state,
     }
-    if cursor_dt is None and incremental:
-        resume_offset = read_magpie_resume_offset(db_path, since_day, incremental=incremental)
-        if resume_offset > 0:
-            fetch_kwargs["start_offset"] = resume_offset
+    if resume_offset > 0:
+        fetch_kwargs["start_offset"] = resume_offset
+    if resume_since_dt is not None:
+        pagination["_resume_since_dt"] = resume_since_dt
     if max_seconds is not None:
         fetch_kwargs["max_seconds"] = max_seconds
     rows = fetch_fn(**fetch_kwargs)
@@ -251,21 +275,29 @@ def commit_magpie_cursor(
 ) -> None:
     """Advance the persisted Magpie cursor or save resumable backfill offset on budget truncation."""
     next_offset = int(pagination.pop("_next_offset", 0) or 0)
+    resume_since_dt = pagination.pop("_resume_since_dt", None)
     if not discovery_complete:
         return
     row_max = max_magpie_row_dt(rows, parse_ts)
     if row_max is not None and cursor_ceiling is not None and row_max > cursor_ceiling:
         row_max = cursor_ceiling
     if pagination.get("truncated"):
-        if prev_cursor is None and pagination.get("reason") in ("time_budget", "page_limit") and next_offset > 0:
-            write_magpie_cursor(con, since_day, row_max, complete=False, resume_offset=next_offset)
+        if pagination.get("reason") in ("time_budget", "page_limit") and next_offset > 0:
+            write_magpie_cursor(
+                con,
+                since_day,
+                row_max,
+                complete=False,
+                resume_offset=next_offset,
+                resume_since_dt=prev_cursor or resume_since_dt,
+            )
         return
     next_cursor = row_max or prev_cursor
     has_partial = (
         con.execute("SELECT 1 FROM usage_magpie_cursor WHERE since_day = ?", (since_day,)).fetchone() is not None
     )
     if next_cursor is not None or has_partial:
-        write_magpie_cursor(con, since_day, next_cursor, complete=True, resume_offset=0)
+        write_magpie_cursor(con, since_day, next_cursor, complete=True, resume_offset=0, resume_since_dt=None)
 
 
 def write_magpie_cursor(
@@ -275,6 +307,7 @@ def write_magpie_cursor(
     *,
     complete: bool = True,
     resume_offset: int = 0,
+    resume_since_dt: datetime | None = None,
 ) -> None:
     """Advance the persisted Magpie high-water mark inside the caller's transaction."""
     existing = con.execute(
@@ -286,7 +319,13 @@ def write_magpie_cursor(
     if prev is not None and (target is None or prev > target):
         target = prev
     stamp = target.isoformat(timespec="microseconds").replace("+00:00", "Z") if target is not None else ""
+    resume_since_stamp = (
+        resume_since_dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        if resume_since_dt is not None
+        else ""
+    )
     con.execute(
-        "INSERT OR REPLACE INTO usage_magpie_cursor (since_day, last_ts_utc, complete, resume_offset) VALUES (?, ?, ?, ?)",
-        (since_day, stamp, 1 if complete else 0, max(0, int(resume_offset))),
+        "INSERT OR REPLACE INTO usage_magpie_cursor "
+        "(since_day, last_ts_utc, complete, resume_offset, resume_since_utc) VALUES (?, ?, ?, ?, ?)",
+        (since_day, stamp, 1 if complete else 0, max(0, int(resume_offset)), resume_since_stamp),
     )

@@ -194,11 +194,7 @@ def _event_body_text(item):
 
 
 def _is_low_info_event(item):
-    return (
-        isinstance(item, dict)
-        and item.get("kind") == "lark_update"
-        and jev_client.is_low_info_ack(_event_body_text(item))
-    )
+    return jev_client.is_low_info_lark_event(item, _event_body_text)
 
 
 def _is_short_lark_message(item):
