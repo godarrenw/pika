@@ -344,11 +344,89 @@ class QuietUpdateBackoffTests(unittest.TestCase):
             stack.enter_context(patch.object(bridge.progress, "_resolve_direct_client", return_value=None))
             stack.enter_context(patch.object(bridge, "environment", return_value={}))
             stack.enter_context(patch.dict(feishu_direct._CLI_CIRCUITS, {key: cli_breaker}, clear=True))
+            patch_card = stack.enter_context(
+                patch.object(bridge.progress, "patch_card", return_value={"retried": False, "attempts": 1})
+            )
+
+            bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+            patch_card.assert_not_called()
+            row_before = self.db.execute(
+                "SELECT stage, ping_at, version FROM progress_cards WHERE ticket=?", (TICKET_A,)
+            ).fetchone()
+            self.assertEqual(row_before, (progress.FIRST_CARD_TEXT, 0, 1))
+
+            # Advance fake clock past open_until and verify recovery.
+            clock[0] = 631.0
+            bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+
+        self.assertEqual(patch_card.call_count, 1)
+        self.assertEqual(patch_card.call_args.args[0], "om_card_1")
+        self.assertEqual(patch_card.call_args.args[1], progress.FIRST_CARD_TEXT)
+        self.assertIsNone(patch_card.call_args.kwargs.get("color"))
+        row_after = self.db.execute(
+            "SELECT stage, ping_at, version FROM progress_cards WHERE ticket=?", (TICKET_A,)
+        ).fetchone()
+        self.assertEqual(row_after[0], progress.FIRST_CARD_TEXT)
+        self.assertGreater(row_after[1], 0)
+
+    def test_open_cli_circuit_still_checked_when_direct_client_healthy(self):
+        self._enroll_card(TICKET_A)
+        clock = [600.0]
+        cli_breaker = feishu_direct._CircuitBreaker(lambda: clock[0])
+        cli_breaker.failures = 3
+        cli_breaker.open_until = 630.0
+        key = (feishu_direct.DEFAULT_DOMAIN, None)
+        healthy_direct = Mock()
+        healthy_direct.is_circuit_open.return_value = False
+        healthy_direct._circuits = {"rest": feishu_direct._CircuitBreaker(lambda: clock[0])}
+
+        def fake_activity(_ticket):
+            return {"model": "Gemini 4 Hydrogen", "action": "cli-check"}
+
+        fake_activity.cache = {}
+
+        with contextlib.ExitStack() as stack:
+            for ctx in self._common_patches():
+                stack.enter_context(ctx)
+            stack.enter_context(patch.object(progress_backoff.time, "monotonic", side_effect=lambda: clock[0]))
+            stack.enter_context(patch.object(progress_monitor.time, "monotonic", side_effect=lambda: clock[0]))
+            stack.enter_context(patch.object(bridge.progress, "_resolve_direct_client", return_value=healthy_direct))
+            stack.enter_context(patch.object(bridge, "environment", return_value={}))
+            stack.enter_context(patch.dict(feishu_direct._CLI_CIRCUITS, {key: cli_breaker}, clear=True))
             patch_card = stack.enter_context(patch.object(bridge.progress, "patch_card"))
 
             bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
 
         patch_card.assert_not_called()
+
+    def test_translation_refresh_respects_quiet_backoff(self):
+        self._enroll_card(TICKET_A)
+        with self.db:
+            self.db.execute("UPDATE progress_cards SET ping_at=? WHERE ticket=?", (9999999999.0, TICKET_A))
+        clock = [600.0]
+        cli_breaker = feishu_direct._CircuitBreaker(lambda: clock[0])
+        cli_breaker.failures = 3
+        cli_breaker.open_until = 630.0
+        key = (feishu_direct.DEFAULT_DOMAIN, None)
+
+        def fake_activity(_ticket):
+            return {"model": "Gemini 4 Hydrogen", "action": "idle"}
+
+        fake_activity.cache = {}
+
+        with contextlib.ExitStack() as stack:
+            for ctx in self._common_patches():
+                stack.enter_context(ctx)
+            stack.enter_context(patch.object(progress_backoff.time, "monotonic", side_effect=lambda: clock[0]))
+            stack.enter_context(patch.object(progress_monitor.time, "monotonic", side_effect=lambda: clock[0]))
+            stack.enter_context(patch.object(bridge.progress, "_resolve_direct_client", return_value=None))
+            stack.enter_context(patch.object(bridge, "environment", return_value={}))
+            stack.enter_context(patch.dict(feishu_direct._CLI_CIRCUITS, {key: cli_breaker}, clear=True))
+            refresh_mock = stack.enter_context(patch.object(bridge, "refresh_progress_translation"))
+
+            bridge.quiet_updates(self.db, fake_activity, cycle=bridge.ProgressPass())
+
+        refresh_mock.assert_not_called()
 
 
 if __name__ == "__main__":

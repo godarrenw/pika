@@ -1865,7 +1865,8 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             or now < deadline - bridge.progress.QUIET_SECONDS + bridge.progress.LIVE_SECONDS
         )
     ):
-        bridge.refresh_progress_translation(db, ticket, locked=True)
+        if not progress_backoff.should_skip_quiet_update(bridge):
+            bridge.refresh_progress_translation(db, ticket, locked=True)
         return
     with db:
         row = db.execute(
@@ -1910,7 +1911,8 @@ def quiet_update(bridge, db, activity, ticket, deadline, stage, eligible):
             bridge.finish_progress(db, ticket, "处理已中断，请核对或回复重试。", "orange")
             return
         if handoff.preserve_snapshot:
-            bridge.refresh_progress_translation(db, ticket, locked=True)
+            if not progress_backoff.should_skip_quiet_update(bridge):
+                bridge.refresh_progress_translation(db, ticket, locked=True)
             return
         if progress_backoff.should_skip_quiet_update(bridge):
             return

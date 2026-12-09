@@ -101,7 +101,6 @@ def is_circuit_open(bridge) -> bool:
         if isinstance(circuits, dict):
             if any(_breaker_is_open(circuits.get(name)) for name in ("rest", "auth")):
                 return True
-        return False
     feishu_direct = getattr(bridge, "feishu_direct", None)
     if feishu_direct is None:
         return False
