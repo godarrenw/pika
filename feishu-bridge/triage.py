@@ -18,11 +18,10 @@ _MODEL_SLOTS = threading.BoundedSemaphore(4)
 _NAME = r"(?<![a-z0-9_])pika(?![a-z0-9_])"
 _NAMED = re.compile(_NAME, re.I)
 _CALLED = re.compile(
-    rf"(?<![a-z0-9_.])@\s*{_NAME}(?!\.[a-z])|(?:^|[。！!；;：:\n]\s*){_NAME}\s*"
+    rf"(?<![a-z0-9_.+-])@\s*{_NAME}(?!\.[a-z])|(?:^|[。！!；;：:\n]\s*){_NAME}\s*"
     rf"(?=$|[，,！!？?：:]|请|麻烦|帮|能|可|继续|再|你|看|查|做|给|处理|回答|排|"
     rf"(?:please|can|could|what|how)\b)"
-    rf"|(?:请|麻烦|让|叫|问问|问一下|要|需要|找)\s*{_NAME}(?!\s*[的刚])"
-    rf"|(?<![a-z0-9_]){_NAME}\s*(?:帮|看|查|做|给|处理|回答|排)",
+    rf"|(?:请|麻烦|让|叫|问问|问一下|要|需要|找)\s*{_NAME}(?!\s*[的刚]|@[a-z0-9_.-]|\.[a-z])",
     re.I,
 )
 _SOCIAL = re.compile(
@@ -65,7 +64,7 @@ _WORK = re.compile(
     r"deliverable|review|draft|revision|constraint",
     re.I,
 )
-_MENTION = re.compile(r"@(?:_user_\d+|[^\s，,。！!？?：:]+)\s*[，,：:]?\s*")
+_MENTION = re.compile(r"(?<![a-zA-Z0-9_.+-])@(?:_user_\d+|[^\s，,。！!？?：:]+)\s*[，,：:]?\s*")
 _SOCIAL_SEPARATOR = re.compile(r"[，,。！!；;]+")
 _TO_OTHERS = re.compile(
     r"^(?:(?:小[\u4e00-\u9fff]{1,2}|[\u4e00-\u9fff]{1,3}(?:老师|同学)|"

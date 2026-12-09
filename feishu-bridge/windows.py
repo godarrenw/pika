@@ -1391,19 +1391,22 @@ def compact_session(
                 outcome="settled",
             )
 
-    if resolved_wait > 0 and (
-        db is None or getattr(db, "deadline", None) is None or db.deadline - time.monotonic() > 0.2
-    ):
-        try:
-            final_page = _call_history_reader(reader, session, min(COMPACT_HISTORY_TIMEOUT_SECONDS, 1.0))
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
-            final_page = None
-        if isinstance(final_page, dict) and _is_idle_page(final_page):
-            last_after_usage, settled_result = compact_reconcile.evaluate_compact_page(
-                sys.modules[__name__], db, session, final_page, before_identity, before_usage
-            )
-            if settled_result is not None:
-                return settled_result
+    if resolved_wait > 0:
+        final_timeout = min(COMPACT_HISTORY_TIMEOUT_SECONDS, 1.0)
+        db_deadline = getattr(db, "deadline", None) if db is not None else None
+        if db_deadline is not None:
+            final_timeout = min(final_timeout, db_deadline - time.monotonic() - 1.0)
+        if final_timeout >= 0.2:
+            try:
+                final_page = _call_history_reader(reader, session, final_timeout)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+                final_page = None
+            if isinstance(final_page, dict) and _is_idle_page(final_page):
+                last_after_usage, settled_result = compact_reconcile.evaluate_compact_page(
+                    sys.modules[__name__], db, session, final_page, before_identity, before_usage
+                )
+                if settled_result is not None:
+                    return settled_result
 
     _write_compact_state(
         db,
