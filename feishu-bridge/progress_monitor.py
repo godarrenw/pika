@@ -1586,7 +1586,7 @@ class ProgressPass:
                 with self.bridge.feishu_direct.request_deadline(self.deadline):
                     entered = True
                     yield acquired
-            if acquired and not (phase == "update" and progress_backoff.consume_skipped(self.bridge)):
+            if acquired and not (phase in {"update", "translate"} and progress_backoff.consume_skipped(self.bridge)):
                 prev_failure = self.failures.pop(key, None)
                 if prev_failure is not None:
                     progress_events.emit_api_recovered(self.bridge, ticket=ticket, phase=phase, attempt=prev_failure[0])
