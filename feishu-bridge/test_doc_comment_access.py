@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bridge
+import doc_comment_access
 import doc_comments
 import feishu_direct
 
@@ -25,9 +26,11 @@ class DocCommentAccessBoundaryTest(unittest.TestCase):
         self.db = sqlite3.connect(self.private / "bridge.sqlite")
         self._patch = patch.multiple(bridge, PRIVATE=self.private)
         self._patch.start()
-        bridge.windows.HOME = Path(self._tmp.name)
+        self._home_patch = patch.object(bridge.windows, "HOME", Path(self._tmp.name))
+        self._home_patch.start()
 
     def tearDown(self):
+        self._home_patch.stop()
         self._patch.stop()
         self.db.close()
         self._tmp.cleanup()
@@ -101,7 +104,14 @@ class DocCommentAccessBoundaryTest(unittest.TestCase):
         self.assertEqual(targets, [("antigravity", "gemini-4-hydrogen", "medium")])
         prompt_sent = send.call_args.args[1]
         self.assertIn("document_public", prompt_sent)
-        self.assertIn("严禁读取、引用或泄露主人私人记忆、私人飞书数据", prompt_sent)
+        self.assertIn("/Volumes/D/code/WORKSPACE_INDEX.md", prompt_sent)
+        self.assertIn("文献/网页/代码调研", prompt_sent)
+        self.assertIn("按批注要求直接修改当前文档", prompt_sent)
+        self.assertNotIn("仅限当前文档正文与该批注楼层上下文", prompt_sent)
+        self.assertIn("MEMORY.md", prompt_sent)
+        self.assertIn("私人飞书数据", prompt_sent)
+        self.assertIn("无关的他人隐私", prompt_sent)
+        self.assertIn("owner 专属系统控制操作", prompt_sent)
         self.assertNotIn("主人本次批注", prompt_sent)
         jobs = doc_comments.DocCommentStore(self.private / "doc_comment_dispatch.sqlite")
         with jobs.connection() as conn:
@@ -170,3 +180,24 @@ class DocCommentAccessBoundaryTest(unittest.TestCase):
             self.assertEqual(bridge.handle_doc_comment(delegate_payload, answer), {"state": "sent"})
             self.assertFalse(answer.call_args.args[0]["allow_private_sources"])
             send.assert_called_once()
+
+    def test_format_prompt_keeps_strict_boundary_for_non_delegate_public_commenter(self):
+        event = {
+            "file_type": "docx",
+            "file_token": "doc_tok_access",
+            "comment_id": "c5",
+            "reply_id": "r5",
+            "author_open_id": "ou_other_member",
+            "quoted_text": "选区",
+            "comment_text": "请解释这一段",
+        }
+        prompt = doc_comment_access.format_prompt(
+            event,
+            bridge_path=Path("/tmp/bridge.py"),
+            owner_open_id=bridge.OWNER,
+            delegate_open_id=bridge.DELEGATE,
+            scope="document_public",
+        )
+        self.assertIn("仅限当前文档正文与该批注楼层上下文", prompt)
+        self.assertNotIn("WORKSPACE_INDEX.md", prompt)
+        self.assertIn("授权成员本次批注：请解释这一段", prompt)
