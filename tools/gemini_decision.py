@@ -16,6 +16,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+if __package__:
+    from . import gemini_decision_schema as _schema
+else:
+    import gemini_decision_schema as _schema
+
+ScoreAnswer = _schema.ScoreAnswer
+NoulAnswer = _schema.NoulAnswer
+ChoiceAnswer = _schema.ChoiceAnswer
+build_noul_question = _schema.build_noul_question
+build_choice_question = _schema.build_choice_question
+build_score_question = _schema.build_score_question
+sanitize_questions_for_gemini = _schema.sanitize_questions_for_gemini
+parse_noul_answer = _schema.parse_noul_answer
+parse_choice_answer = _schema.parse_choice_answer
+parse_score_answer = _schema.parse_score_answer
+parse_decision_answers = _schema.parse_decision_answers
+
 
 GEMINI_DECISION_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 GEMINI_DECISION_MODEL = "gemini-decision-1"
@@ -182,28 +199,6 @@ def resolve_google_api_key(*, providers_path: Path | None = None) -> str | None:
         if key:
             return key
     return None
-
-
-def sanitize_questions_for_gemini(questions: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Keep only gemini-decision-1 compatible noul/choice questions and strip unsupported fields."""
-    sanitized: dict[str, dict[str, Any]] = {}
-    for qid, spec in questions.items():
-        if not isinstance(qid, str) or not qid or not isinstance(spec, Mapping):
-            continue
-        qtype = spec.get("type")
-        instructions = str(spec.get("instructions") or "")
-        if qtype == "noul":
-            sanitized[qid] = {"type": "noul", "instructions": instructions}
-        elif qtype == "choice":
-            criteria = spec.get("criteria")
-            if not isinstance(criteria, Mapping) or not criteria:
-                continue
-            sanitized[qid] = {
-                "type": "choice",
-                "instructions": instructions,
-                "criteria": {str(k): str(v) for k, v in criteria.items()},
-            }
-    return sanitized
 
 
 def media_type_for_mime(mime_type: str) -> str | None:
