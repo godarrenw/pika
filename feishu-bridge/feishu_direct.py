@@ -159,7 +159,8 @@ class _Operation:
         if self.remaining <= 0 and not failover:
             raise DirectFeishuError("attempt_budget_exhausted", retryable=True)
         if self.attempts and (self.kind == "keyed_write" or self.retry_after is not None):
-            delay = RETRY_BACKOFF_BASE[self.attempts - 1] * random.random()
+            backoff_index = min(self.attempts - 1, len(RETRY_BACKOFF_BASE) - 1)
+            delay = RETRY_BACKOFF_BASE[backoff_index] * random.random()
             delay = max(delay, self.retry_after or 0)
             if delay >= bounded_timeout(float("inf")):
                 raise TimeoutError("Feishu retry exceeds request deadline")

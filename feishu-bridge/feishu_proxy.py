@@ -127,13 +127,16 @@ def is_pre_connect_error(exc: BaseException) -> bool:
         return True
     if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
         return True
-    if _urllib3 is not None and isinstance(
-        exc,
-        (
-            _urllib3.exceptions.ConnectTimeoutError,
-            _urllib3.exceptions.NewConnectionError,
-            _urllib3.exceptions.NameResolutionError,
-        ),
-    ):
-        return True
+    if _urllib3 is not None:
+        proxy_error_cls = getattr(_urllib3.exceptions, "ProxyError", None)
+        if proxy_error_cls is not None and isinstance(exc, proxy_error_cls):
+            original = getattr(exc, "original_error", None)
+            return isinstance(original, BaseException) and original is not exc and is_pre_connect_error(original)
+        pre_connect_types = tuple(
+            cls
+            for name in ("ConnectTimeoutError", "NewConnectionError", "NameResolutionError")
+            if (cls := getattr(_urllib3.exceptions, name, None)) is not None
+        )
+        if pre_connect_types and isinstance(exc, pre_connect_types):
+            return True
     return False
