@@ -25,7 +25,6 @@ FIRST_CARD_SECONDS = 7
 FIRST_CARD_TEXT = "已收到，正在处理中。"
 RETRY_WINDOW = 55 * 60
 QUIET_TEXT = "暂时没有新的阶段结果，有进展会在这里更新。"
-FOLLOW_TEXT = "收到这条补充，我会并入原任务。"
 SELECTION_TEXT = "收到你的选择，我会按这个选项继续。"
 _CARD_MAX_BYTES = 30 * 1024
 _CARD_SAFE_MAX_BYTES = 28 * 1024
@@ -266,7 +265,6 @@ def card(
     if len(rendered.encode("utf-8")) <= _CARD_SAFE_MAX_BYTES:
         return rendered
 
-    # Enforce 28KB safe card ceiling by trimming secondary blocks first, then body text.
     if cur_summary:
         cur_summary = _truncate_utf8(str(cur_summary), 512, "…")
     if cur_plan:

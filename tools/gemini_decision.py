@@ -102,9 +102,7 @@ def build_triage_questions() -> dict[str, dict[str, Any]]:
 def decision_backend() -> Literal["auto", "gemini", "jev"]:
     """Return the configured triage decision backend mode."""
     raw = os.environ.get("PIKA_DECISION_BACKEND", "auto").strip().lower()
-    if raw in ("auto", "gemini", "jev"):
-        return raw  # type: ignore[return-value]
-    return "auto"
+    return "gemini" if raw == "gemini" else ("jev" if raw == "jev" else "auto")
 
 
 def resolve_google_proxy() -> str | None:

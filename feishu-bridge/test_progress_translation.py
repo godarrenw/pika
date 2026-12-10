@@ -94,7 +94,7 @@ class ProgressTranslationTest(unittest.TestCase):
         done = threading.Event()
         cache = progress_translation.TranslationCache(done.set)
         self.addCleanup(cache.executor.shutdown)
-        with patch.object(progress_translation.urllib.request, "build_opener") as build:
+        with patch.object(deepseek_client.urllib.request, "build_opener") as build:
             build.return_value.open.side_effect = TimeoutError()
             source = "Check the latest milestone"
             self.assertEqual(cache.display(source), source)

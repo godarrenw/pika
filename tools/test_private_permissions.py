@@ -23,9 +23,9 @@ _BRIDGE_DIR = str(Path(__file__).resolve().parents[1] / "feishu-bridge")
 if _BRIDGE_DIR not in sys.path:
     sys.path.insert(0, _BRIDGE_DIR)
 
-import deepseek_client  # noqa: E402
-import progress_monitor  # noqa: E402
-import windows  # noqa: E402
+import deepseek_client
+import progress_monitor
+import windows
 
 
 class PrivatePermissionsTests(unittest.TestCase):

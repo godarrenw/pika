@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import re
 import threading
-import urllib.request  # noqa: F401 - callers patch this shared transport
 
 import deepseek_client
 from feishu_markdown import unwrap_outer_markdown_fence

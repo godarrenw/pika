@@ -42,12 +42,13 @@ def _event(
     return ev
 
 
-def _make_activity(snapshot: dict):
-    def activity(_ticket: str) -> dict:
-        return dict(snapshot)
+class _ActivityStub:
+    def __init__(self, snapshot: dict) -> None:
+        self._snapshot = snapshot
+        self.cache: dict = {}
 
-    activity.cache = {}  # type: ignore[attr-defined]
-    return activity
+    def __call__(self, _ticket: str) -> dict:
+        return dict(self._snapshot)
 
 
 class IdleOrphanReconciliationTests(unittest.TestCase):
@@ -116,7 +117,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
             patch.object(bridge.feishu_direct, "cli_check_output", side_effect=cli),
             patch.object(progress_monitor.time, "time", return_value=now),
         ):
-            bridge.quiet_updates(self.db, _make_activity(snapshot))
+            bridge.quiet_updates(self.db, _ActivityStub(snapshot))
 
     def test_burst_asset_and_newer_done_thread_reply_reconciles_green_immediately(self) -> None:
         ev1 = _event("om_root1", chat_type="group", chat_id=GROUP_CHAT, content="先出图")
@@ -167,7 +168,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
             patch.object(progress_monitor.time, "time", return_value=1800000020.0),
         ):
             bridge.automatic_first_cards(
-                self.db, _make_activity({"session_idle_seconds": 1.0, "session_has_pending_work": False})
+                self.db, _ActivityStub({"session_idle_seconds": 1.0, "session_has_pending_work": False})
             )
         self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T3,)).fetchone(), ("done",))
         self.assertIsNone(self.db.execute("SELECT 1 FROM progress_posts WHERE ticket=?", (T3,)).fetchone())
@@ -183,7 +184,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
             patch.object(progress_monitor.time, "time", return_value=1800000040.0),
         ):
             bridge.automatic_first_cards(
-                self.db, _make_activity({"session_idle_seconds": 0.0, "session_has_pending_work": False})
+                self.db, _ActivityStub({"session_idle_seconds": 0.0, "session_has_pending_work": False})
             )
         self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (uncarded,)).fetchone(), ("done",))
 
@@ -394,8 +395,8 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         # Concurrent unread supplement arriving after decision check blocks closing UPDATE atomically.
         orig_find = progress_reconcile.find_orphan_reconciliation
 
-        def inject_unseen_child(*args: object, **kwargs: object) -> object:
-            decision = orig_find(*args, **kwargs)  # type: ignore[arg-type]
+        def inject_unseen_child(*args, **kwargs):
+            decision = orig_find(*args, **kwargs)
             self.assertIsNotNone(decision)
             sup_row = (
                 T3,
@@ -473,7 +474,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         ):
             bridge.automatic_first_cards(
                 self.db,
-                _make_activity({"worker_terminal_state": "failed", "session_idle_seconds": 65.0}),
+                _ActivityStub({"worker_terminal_state": "failed", "session_idle_seconds": 65.0}),
             )
         self.assertEqual(len(sent), 1)
         self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T1,)).fetchone(), ("claimed",))
@@ -490,7 +491,7 @@ class IdleOrphanReconciliationTests(unittest.TestCase):
         ):
             bridge.automatic_first_cards(
                 self.db,
-                _make_activity({"worker_terminal_state": "completed", "session_idle_seconds": 65.0}),
+                _ActivityStub({"worker_terminal_state": "completed", "session_idle_seconds": 65.0}),
             )
         self.assertEqual(self.db.execute("SELECT state FROM inbox WHERE ticket=?", (T2,)).fetchone(), ("done",))
 

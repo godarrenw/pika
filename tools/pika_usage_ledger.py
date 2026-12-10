@@ -25,7 +25,6 @@ import sqlite3
 import subprocess
 import sys
 from typing import Any, Iterator
-import urllib.request  # noqa: F401
 
 if __package__:
     from . import magpie_cursor
@@ -334,7 +333,6 @@ def discover_pika_sessions(
     elif work_payload is None:
         discovery_complete = False
 
-    # Expand workers recursively via orchestration.db dispatch_contexts
     orch_db = orca_db_dir / "orchestration.db"
     orch_con = _open_readonly_sqlite(orch_db)
     if orch_con is not None:
@@ -374,7 +372,6 @@ def discover_pika_sessions(
     elif orch_db.exists():
         discovery_complete = False
 
-    # Resolve Orca session IDs -> native provider IDs (including /clear replacement chains)
     native_to_orca: dict[str, str] = {}
     native_role: dict[str, str] = {}
     agy_conversations: dict[str, str] = {}
@@ -402,7 +399,6 @@ def discover_pika_sessions(
                     rec = {}
                 parsed_records[sid] = (row["adopted_native_id"], rec if isinstance(rec, dict) else {})
 
-            # Follow /clear replacementSessionId chains from known Pika sessions
             pending_sessions = deque(orca_sessions)
             while pending_sessions:
                 sid = pending_sessions.popleft()
@@ -442,7 +438,6 @@ def discover_pika_sessions(
     elif domain_db.exists():
         discovery_complete = False
 
-    # Expand recursive Antigravity subagents via conversation_summaries.db
     summary_db = agy_cli_dir / "conversation_summaries.db"
     summary_con = _open_readonly_sqlite(summary_db)
     if summary_con is not None:

@@ -9,7 +9,6 @@ import sqlite3
 import subprocess
 import threading
 import time
-import urllib.request  # noqa: F401 - callers patch this shared transport
 from contextlib import contextmanager
 from functools import partial
 from bridge_settings import HOME, OWNER

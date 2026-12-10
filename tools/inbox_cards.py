@@ -1253,13 +1253,6 @@ def _substantive_events(events):
     return [event for event in events if not _is_low_info_event(event)] or events
 
 
-def _owner_replied(card):
-    after = _card_after(card)
-    if after is None:
-        return False
-    return _owner_replied_in_rows(card, _brain_messages(card, after=after, owner_only=True), after)
-
-
 def _message_links(row, fields):
     return {value for field in fields if isinstance(value := row.get(field), str) and value}
 

@@ -621,7 +621,6 @@ def publish_feishu_doc(
                 raise LarkError(f"授权 {member_id} 失败：{exc}", exc.diagnostics) from exc
 
         if members and not dry_run:
-            # Run independent outline verification and permission verification in parallel.
             stage = "verify_document"
             with ThreadPoolExecutor(max_workers=2) as pool:
                 doc_fut = pool.submit(_verify_doc_outline, token)

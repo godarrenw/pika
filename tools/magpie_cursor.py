@@ -152,18 +152,6 @@ def read_magpie_resume_offset(db_path: Path, since_day: str, *, incremental: boo
     return offset
 
 
-def read_magpie_cursor_version(db_path: Path, since_day: str) -> int:
-    """Return the persisted cursor_version for since_day, or 0 if absent."""
-    if not db_path.exists() or db_path.stat().st_size == 0:
-        return 0
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-    except sqlite3.Error:
-        return 0
-    with closing(con):
-        return _read_cursor_version_from_con(con, since_day)
-
-
 def read_magpie_sync_snapshot(
     db_path: Path,
     since_day: str,
