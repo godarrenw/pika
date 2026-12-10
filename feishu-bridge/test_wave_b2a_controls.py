@@ -410,7 +410,7 @@ class OwnerControlTest(unittest.TestCase):
                     "file_type": "docx",
                     "file_token": "file",
                     "notice_type": "add_comment",
-                    "from_user_id": {"open_id": DELEGATE},
+                    "from_user_id": {"open_id": "ou_stranger"},
                 },
                 "comment_id": "c1",
                 "reply_id": "r1",

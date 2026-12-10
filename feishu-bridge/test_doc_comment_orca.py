@@ -260,17 +260,16 @@ class DocCommentOrcaDispatchTest(unittest.TestCase):
         self.assertEqual(targets, [("antigravity", "gemini-4-neon", "high")])
         self.assertIn("重写这一节", send.call_args.args[1])
 
-    def test_non_owner_comment_is_blocked_without_window_or_send(self):
+    def test_non_owner_stranger_comment_is_blocked_without_window_or_send(self):
         ts = _ms(2026, 12, 5, 14, 0)
-        for non_owner in (bridge.DELEGATE, "ou_guest"):
-            payload = self._notice(author=non_owner, create_time=ts)
-            with (
-                patch.object(bridge.windows, "open_window_for_target") as open_win,
-                patch.object(bridge.windows, "send") as send,
-            ):
-                self.assertIsNone(bridge.dispatch_doc_comment_to_orca(self.db, payload))
-                open_win.assert_not_called()
-                send.assert_not_called()
+        payload = self._notice(author="ou_guest", create_time=ts)
+        with (
+            patch.object(bridge.windows, "open_window_for_target") as open_win,
+            patch.object(bridge.windows, "send") as send,
+        ):
+            self.assertIsNone(bridge.dispatch_doc_comment_to_orca(self.db, payload))
+            open_win.assert_not_called()
+            send.assert_not_called()
 
     def test_process_auxiliary_routes_doc_comments_to_orca_not_flash(self):
         ts = _ms(2026, 12, 5, 15, 0)

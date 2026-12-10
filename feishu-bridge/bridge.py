@@ -56,6 +56,7 @@ import model_switch
 import topic_ledger
 import windows
 import control_cards
+import doc_comment_access
 import doc_comments
 import emoji_totems
 import feishu_direct
@@ -3915,9 +3916,17 @@ def _doc_comment_title(payload, detail=None):
     return ""
 
 
+def _doc_comment_allowed_open_ids():
+    return doc_comment_access.allowed_open_ids(DELEGATE)
+
+
 def _resolve_owner_doc_comment(payload, *, detail=None):
     event = doc_comments.parse_doc_comment_event(payload, comment_detail=detail)
-    if not OWNER or not event or event.get("author_open_id") != OWNER:
+    allowed = _doc_comment_allowed_open_ids()
+    if not OWNER or not event:
+        return None, None, None
+    author = event.get("author_open_id")
+    if author != OWNER and author not in allowed:
         return None, None, None
     client = feishu_direct.get_default_client(config_dir=PRIVATE)
     resolved_detail = detail
@@ -3958,12 +3967,15 @@ def _resolve_owner_doc_comment(payload, *, detail=None):
             event = doc_comments.parse_doc_comment_event(payload, comment_detail=resolved_detail)
         elif notice:
             return None, None, None
-        if not event or not event["comment_text"] or event.get("author_open_id") != OWNER:
+        author = event.get("author_open_id") if event else None
+        if not event or not event["comment_text"] or (author != OWNER and author not in allowed):
             return None, None, None
     return event, client, resolved_detail
 
 
-def _parse_doc_comment_model_override(comment_text):
+def _parse_doc_comment_model_override(comment_text, *, sender_id=OWNER):
+    if sender_id != OWNER:
+        return None, comment_text
     inline = slash_router.parse_inline_directives(comment_text)
     if inline and (inline.model_alias or inline.effort):
         spec = "切换到 " + " ".join(filter(None, (inline.model_alias, inline.effort)))
@@ -3974,46 +3986,17 @@ def _parse_doc_comment_model_override(comment_text):
     return None, comment_text
 
 
-def _format_doc_comment_prompt(event, *, doc_title="", request_text=""):
-    file_type = event["file_type"]
-    file_token = event["file_token"]
-    comment_id = event["comment_id"]
-    reply_id = event["reply_id"]
-    quoted = (event.get("quoted_text") or "").strip()
-    comment = (request_text or event.get("comment_text") or "").strip()
-    history = event.get("thread_context") or []
-    lines = [
-        "【飞书云文档批注任务】",
-        f"文档：{file_type} / {file_token}" + (f"（{doc_title}）" if doc_title else ""),
-        f"批注定位：comment_id={comment_id}，reply_id={reply_id}",
-    ]
-    if event.get("is_whole_doc"):
-        lines.append("批注范围：整篇文档")
-    elif quoted:
-        lines.append(f"划词原文：{quoted[:1200]}")
-    if history:
-        turns = []
-        for turn in history[-8:]:
-            who = "主人" if turn.get("author_open_id") == OWNER else (turn.get("author_open_id") or "成员")
-            text = (turn.get("comment_text") or "").strip()
-            if text:
-                turns.append(f"- {who}：{text[:300]}")
-        if turns:
-            lines.append("楼层历史回复：\n" + "\n".join(turns))
-    lines.append(f"主人本次批注：{comment}")
-    reply_cmd = (
-        f"python3 {Path(__file__).resolve()} reply-doc-comment "
-        f"--file-token {file_token} --file-type {file_type} "
-        f"--comment-id {comment_id} --reply-id {reply_id} --text-file <临时回复文件>"
+def _format_doc_comment_prompt(event, *, doc_title="", request_text="", access_scope=None):
+    scope = access_scope or doc_comment_access.access_scope(event, owner_open_id=OWNER)
+    return doc_comment_access.format_prompt(
+        event,
+        bridge_path=Path(__file__).resolve(),
+        owner_open_id=OWNER,
+        delegate_open_id=DELEGATE,
+        doc_title=doc_title,
+        request_text=request_text,
+        scope=scope,
     )
-    lines.extend(
-        [
-            "执行要求：",
-            "1) 先用 `lark-doc` 读取并核对文档相关段落，按主人批注要求直接修改文档（若是纯问答/建议类批注则按需作答不乱改文档）。",
-            f"2) 处理完成后**必须**将精炼修改结果写入临时文件并执行 `{reply_cmd}` 发回该批注楼层。",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def _doc_dispatch_store(replies):
@@ -4047,14 +4030,19 @@ def dispatch_doc_comment_to_orca(db, payload, *, detail=None):
     jobs = _doc_dispatch_store(replies)
     stamp = _doc_comment_stamp_ms(payload, resolved_detail)
     title = _doc_comment_title(payload, resolved_detail)
-    target, request = _parse_doc_comment_model_override(event["comment_text"])
+    allowed = _doc_comment_allowed_open_ids()
+    access_scope = doc_comment_access.access_scope(event, owner_open_id=OWNER)
+    target, request = _parse_doc_comment_model_override(
+        event["comment_text"], sender_id=event.get("author_open_id") or ""
+    )
     intent = dict(
         stamp=stamp,
         title=title,
         target=target,
-        prompt=_format_doc_comment_prompt(event, doc_title=title, request_text=request),
+        access_scope=access_scope,
+        prompt=_format_doc_comment_prompt(event, doc_title=title, request_text=request, access_scope=access_scope),
     )
-    if not jobs.enqueue(event, intent, bot_open_id=BOT, owner_open_id=OWNER):
+    if not jobs.enqueue(event, intent, bot_open_id=BOT, owner_open_id=OWNER, allowed_open_ids=allowed):
         with jobs.connection() as conn:
             row = conn.execute(
                 """SELECT intent FROM doc_comment_events
@@ -4072,15 +4060,18 @@ def _dispatch_doc_job(db, jobs, event, intent):
     stamp, title, target = intent["stamp"], intent["title"], intent["target"]
     day_key = windows.day(stamp).isoformat()
     file_type, file_token = event["file_type"], event["file_token"]
-    marker = f"doc:{file_type}:{file_token}:{day_key}"
+    access_scope = intent.get("access_scope") or doc_comment_access.access_scope(event, owner_open_id=OWNER)
+    marker = doc_comment_access.session_marker(event, intent, owner_open_id=OWNER, day_key=day_key)
     windows.schema(db)
     existing = db.execute("SELECT session FROM rooms WHERE marker=?", (marker,)).fetchone()
     route = dict(model_switch.DEFAULT_ROUTE)
-    route.update({key: value for key, value in (target or {}).items() if value})
+    if access_scope == "owner":
+        route.update({key: value for key, value in (target or {}).items() if value})
+    window_title = doc_comment_access.window_title(file_token, title, day_key, scope=access_scope)
     opened = windows.open_window_for_target(
         db,
         room=f"doc/{file_type}/{file_token}",
-        title=f"云文档批注 · {title or file_token[:12]} · {day_key}",
+        title=window_title,
         stamp=stamp,
         agent=route["agent"],
         model=route["model"],
@@ -4090,7 +4081,7 @@ def _dispatch_doc_job(db, jobs, event, intent):
     session = opened["session"]
 
     def send(op_id, saved):
-        if existing and existing[0] and target:
+        if access_scope == "owner" and existing and existing[0] and target:
             with contextlib.suppress(Exception):
                 model_switch.apply_session_switch(session, target, sender_id=OWNER, wait_idle_sec=0.5)
         if existing and existing[0]:
@@ -4136,7 +4127,9 @@ def reconcile_doc_jobs(db, jobs, rows):
         by_session = {chat["id"]: chat.get("lastAsked") or "" for chat in chats}
         for saved in rows:
             event, intent, op_id = saved["event"], saved["dispatch"], saved["op_id"]
-            marker = f"doc:{event['file_type']}:{event['file_token']}:{windows.day(intent['stamp']).isoformat()}"
+            marker = doc_comment_access.session_marker(
+                event, intent, owner_open_id=OWNER, day_key=windows.day(intent["stamp"]).isoformat()
+            )
             row = db.execute("SELECT session FROM rooms WHERE marker=?", (marker,)).fetchone()
             if row and by_session.get(row[0], "").startswith(doc_comments.operation_marker(op_id) + "\n"):
                 jobs.reconcile(op_id, "sent")
@@ -4151,7 +4144,9 @@ def _dispatch_doc_reply(store, event, text, client):
         file_token=event["file_token"], file_type=event["file_type"], comment_id=event["comment_id"], text=text
     )
     op_id = doc_comments._op_id(doc_comments._event_key(event))
-    fresh = store.enqueue(event, intent, bot_open_id=BOT, owner_open_id=OWNER)
+    fresh = store.enqueue(
+        event, intent, bot_open_id=BOT, owner_open_id=OWNER, allowed_open_ids=_doc_comment_allowed_open_ids()
+    )
     if not fresh:
         # Upgrade an authorized pre-outbox claim. Keep the first saved reply immutable.
         encoded = json.dumps({"event": event, "dispatch": intent}, ensure_ascii=False, sort_keys=True)
@@ -4217,7 +4212,11 @@ def handle_doc_comment(payload, answer_fn, *, detail=None):
     if not event:
         return
     store = doc_comments.DocCommentStore(PRIVATE / "doc_comments.sqlite")
-    if not store.claim(event, bot_open_id=BOT, owner_open_id=OWNER) and store.state(event) != "claimed":
+    allowed = _doc_comment_allowed_open_ids()
+    if (
+        not store.claim(event, bot_open_id=BOT, owner_open_id=OWNER, allowed_open_ids=allowed)
+        and store.state(event) != "claimed"
+    ):
         return
     answer = answer_fn(doc_comments.build_comment_prompt_payload(event))
     return _dispatch_doc_reply(store, event, answer, client)
