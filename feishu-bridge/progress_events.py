@@ -459,26 +459,23 @@ def refresh_progress_translation(bridge, db, ticket, *, locked=False, finished_c
         if db.execute(query, params).fetchone() != row:
             return
         if changed:
-            try:
-                context = bridge.progress_context(db, ticket, json.loads(origin or raw or "{}"), finished=bool(color))
-                if color and finished_controls is not None and not finished_controls(bridge, state, stage):
-                    context["controls"] = None
-                bridge.verify_identity()
-                bridge.progress.patch_card(
-                    mid,
-                    stage if color else display_stage(bridge, stage, previous),
-                    bridge.lark,
-                    bridge.environment(),
-                    ticket=ticket,
-                    finished=bool(color),
-                    header_template=color,
-                    state="needs_confirm" if state == "await_choice" else None,
-                    **displayed,
-                    **context,
-                )
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                if locked:
-                    raise
+            import progress_backoff
+
+            context = bridge.progress_context(db, ticket, json.loads(origin or raw or "{}"), finished=bool(color))
+            if color and finished_controls is not None and not finished_controls(bridge, state, stage):
+                context["controls"] = None
+            if not progress_backoff.patch_translation_card(
+                bridge,
+                mid,
+                stage if color else display_stage(bridge, stage, previous),
+                ticket=ticket,
+                finished=bool(color),
+                header_template=color,
+                state="needs_confirm" if state == "await_choice" else None,
+                displayed=displayed,
+                context=context,
+                locked=locked,
+            ):
                 return
         with db:
             if changed:
