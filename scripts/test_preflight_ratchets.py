@@ -69,7 +69,7 @@ def test_git_selection_includes_rename_deletion_staged_unstaged_and_untracked(re
         check_changed.merge_base(repo, "missing-ref")
 
 
-def test_selects_changed_tests_and_only_direct_ast_importers(tmp_path):
+def test_selects_changed_tests_and_transitive_importers(tmp_path):
     sources = {
         "feishu-bridge/test_wire.py": "def test_wire():\n    import wire as w\n",
         "tools/test_cli.py": "from tools import delivery as d\n",
@@ -77,13 +77,17 @@ def test_selects_changed_tests_and_only_direct_ast_importers(tmp_path):
         "tools/test_submodule.py": "import tools.delivery\n",
         "tools/test_changed.py": "",
         "tools/facade.py": "import delivery\n",
-        "tools/test_indirect.py": "import facade\n# import wire\nmsg = 'from delivery import post'\n",
-        "scripts/test_gate.py": "from ratchets import checks\n",
+        "tools/test_indirect.py": "import facade\n",
+        "tools/test_unrelated.py": "# import wire\nmsg = 'from delivery import post'\n",
+        "tools/pkg/__init__.py": "",
+        "tools/test_pkg.py": "from pkg import helper\n",
     }
     for name, contents in sources.items():
         write(tmp_path, name, contents)
     # Deleted modules still select their importers, while deleted tests cannot run.
-    changed = map(Path, ["feishu-bridge/wire.py", "tools/delivery.py", "tools/test_changed.py", "tools/test_gone.py"])
+    changed = list(
+        map(Path, ["feishu-bridge/wire.py", "tools/delivery.py", "tools/test_changed.py", "tools/test_gone.py"])
+    )
     expected = sorted(
         map(
             Path,
@@ -92,14 +96,15 @@ def test_selects_changed_tests_and_only_direct_ast_importers(tmp_path):
                 "tools/test_cli.py",
                 "tools/test_relative.py",
                 "tools/test_changed.py",
+                "tools/test_indirect.py",
                 "tools/test_submodule.py",
             ],
         )
     )
     assert check_changed.select_tests(tmp_path, changed) == expected
-    assert check_changed.select_tests(tmp_path, [Path("scripts/ratchets/__init__.py")]) == [
-        Path("scripts/test_gate.py")
-    ]
+    assert check_changed.select_tests(tmp_path, [Path("tools/pkg/__init__.py")]) == [Path("tools/test_pkg.py")]
+    plan = check_changed.plan_test_selection(tmp_path, [Path("scripts/ratchets/__init__.py")])
+    assert plan.full_suite is True
 
 
 def test_cache_reuses_pass_invalidates_on_content_and_never_caches_failures(repo):
@@ -257,7 +262,8 @@ def test_privacy_rejects_force_added_private_files(repo):
 def _seed_hook_and_mypy_repo(repo):
     repo_root = Path(__file__).resolve().parent.parent
     write(repo, ".githooks/pre-commit", (repo_root / ".githooks/pre-commit").read_text(encoding="utf-8"))
-    write(repo, "scripts/check_changed.py", (repo_root / "scripts/check_changed.py").read_text(encoding="utf-8"))
+    for script_rel in ("scripts/import_graph.py", "scripts/check_changed.py"):
+        write(repo, script_rel, (repo_root / script_rel).read_text(encoding="utf-8"))
     write(
         repo,
         "scripts/ratchets/run_all.py",

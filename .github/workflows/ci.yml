@@ -14,8 +14,77 @@ permissions:
 
 jobs:
   checks:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      run_macos: ${{ steps.plan.outputs.run_macos }}
+      macos_tests: ${{ steps.plan.outputs.macos_tests }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: .github/workflows/ci.yml
+      - name: Install check tools
+        run: python -m pip install ruff==0.15.10 mypy==1.15.0 pytest==9.0.3 pytest-xdist==3.8.0
+      - run: ruff check
+      - run: ruff format --check
+      - run: mypy
+      - run: python3 scripts/ratchets/run_all.py
+      - name: Plan affected tests
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            PLAN_JSON=$(python3 scripts/check_changed.py --select-json --base-ref "$BASE_SHA" --head-ref HEAD --event-name "$EVENT_NAME")
+          else
+            PLAN_JSON=$(python3 scripts/check_changed.py --select-json --all-tests)
+          fi
+          PLAN_JSON="$PLAN_JSON" python3 - <<'PY'
+          import json, os
+
+          plan = json.loads(os.environ["PLAN_JSON"])
+          macos = plan["macos_tests"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run_macos={'true' if macos else 'false'}\n")
+              out.write(f"macos_tests={json.dumps(macos)}\n")
+          mode = "full" if plan["full_suite"] else "selected"
+          summary = (
+              f"### Test selection ({mode})\n"
+              f"- Reason: {plan['reason']}\n"
+              f"- Total suites: {len(plan['tests'])} "
+              f"(parallel={len(plan['parallel_tests'])}, serial_timed={len(plan['serial_tests'])})\n"
+              f"- macOS smoke suites: {len(macos)}\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(summary)
+          print(summary)
+          PY
+      - name: Run tests in an empty home
+        env:
+          HOME: ${{ runner.temp }}/pika-test-home
+          TMPDIR: /tmp
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p "$HOME"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/check_changed.py --tests-only --base-ref "$BASE_SHA" --head-ref HEAD --event-name "$EVENT_NAME" --workers auto
+          else
+            python3 scripts/check_changed.py --tests-only --all-tests --workers auto
+          fi
+
+  macos-smoke:
+    needs: [checks]
+    if: needs.checks.outputs.run_macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
@@ -25,16 +94,21 @@ jobs:
           python-version: "3.13"
           cache: "pip"
           cache-dependency-path: .github/workflows/ci.yml
-      - name: Install check tools
-        run: python -m pip install ruff==0.15.10 mypy==1.15.0 pytest==9.0.3
-      - run: ruff check
-      - run: ruff format --check
-      - run: mypy
-      - run: python3 scripts/ratchets/run_all.py
-      - name: Run tests in an empty home
+      - name: Install test tools
+        run: python -m pip install pytest==9.0.3 pytest-xdist==3.8.0
+      - name: Run macOS smoke tests in an empty home
         env:
           HOME: ${{ runner.temp }}/pika-test-home
           TMPDIR: /tmp
+          MACOS_TESTS: ${{ needs.checks.outputs.macos_tests }}
         run: |
           mkdir -p "$HOME"
-          pytest
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          tests = json.loads(os.environ["MACOS_TESTS"])
+          if not tests:
+              raise SystemExit(0)
+          cmd = [sys.executable, "-m", "pytest", *(["-n", "auto", "--dist=loadfile"] if len(tests) > 1 else []), "--", *tests]
+          raise SystemExit(subprocess.run(cmd, check=False, timeout=600).returncode)
+          PY

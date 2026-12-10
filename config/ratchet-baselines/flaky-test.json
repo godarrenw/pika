@@ -6,7 +6,6 @@
     "real-time-sleep NativeWSNormalizationTests.test_ws_retries_endpoint_and_switches_half_open_direct_socket_to_surge.pause b778a638992bbf94": 1
   },
   "feishu-bridge/test_wave2c_bridge_core.py": {
-    "real-time-sleep BridgeCoreTest.test_unrelated_command_completes_while_same_topic_waits_for_triage.slow_model c256d79965ef8a58": 1,
     "tight-wall-clock BridgeCoreTest.test_native_card_starts_ack_before_opening_db_and_replays_durable_response 4437a84e1f51b9ec": 1,
     "tight-wall-clock BridgeCoreTest.test_saturated_fuzzy_slash_queue_still_serves_another_chat 5d14a49829088cf9": 1,
     "tight-wall-clock BridgeCoreTest.test_unrelated_command_completes_while_same_topic_waits_for_triage 5d14a49829088cf9": 1
@@ -20,11 +19,7 @@
     "tight-wall-clock Wave2CCardsOrcaTest.test_busy_writer_ack_is_under_50ms_and_reuses_connection f7d4c47ed6dafd1a": 1,
     "tight-wall-clock Wave2CCardsOrcaTest.test_orca_snapshot_cache_avoids_two_status_calls 4e8d6d1f352f1358": 1
   },
-  "feishu-bridge/test_wave_b2a_controls.py": {
-    "tight-wall-clock OwnerControlTest.test_status_budget_keeps_local_sources_when_orca_is_slow a7c16bb589d3c6d6": 1
-  },
   "tools/test_wave2c_sentinel_perf.py": {
-    "real-time-sleep SentinelRegressionTests.test_jev_eight_second_budget_and_durable_replay_without_source_rows.decide 89e812978f2a32f9": 1,
     "tight-wall-clock SentinelRegressionTests.test_cli_help_under_120ms d5b6c81f26bd1178": 1
   }
 }

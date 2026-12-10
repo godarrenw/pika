@@ -391,7 +391,16 @@ class RuntimeHygieneTests(unittest.TestCase):
 
         self.bridge.chmod(0o600)
         self.private.chmod(0o700)
-        depth = sys.getrecursionlimit() + 50
+        frame = sys._getframe()
+        frame_depth = 0
+        while frame is not None:
+            frame_depth += 1
+            frame = frame.f_back
+        old_limit = sys.getrecursionlimit()
+        temp_limit = min(old_limit, max(frame_depth + 120, 200))
+        old_soft, old_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_soft = min(old_soft, 256)
+        depth = max(temp_limit + 50, target_soft + 20)
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         cur = os.open(self.private, dir_flags)
         try:
@@ -429,40 +438,36 @@ class RuntimeHygieneTests(unittest.TestCase):
                         os.unlink("leaf.json", dir_fd=cur_fd)
                     except FileNotFoundError:
                         pass
+                for _ in range(actual_depth):
+                    parent_fd = os.open("..", dir_flags, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = parent_fd
+                    try:
+                        os.rmdir("d", dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        pass
             finally:
                 os.close(cur_fd)
 
-            for level in range(actual_depth - 1, -1, -1):
-                try:
-                    parent_fd = os.open(self.private, dir_flags)
-                except FileNotFoundError:
-                    return
-                try:
-                    for _ in range(level):
-                        nxt_fd = os.open("d", dir_flags, dir_fd=parent_fd)
-                        os.close(parent_fd)
-                        parent_fd = nxt_fd
-                    os.rmdir("d", dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
-                finally:
-                    os.close(parent_fd)
-
         self.addCleanup(cleanup_deep_chain)
 
-        old_soft, old_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        target_soft = min(old_soft, 256)
-        lowered = False
+        lowered_nofile = False
         if target_soft < old_soft:
             try:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, old_hard))
-                lowered = True
+                lowered_nofile = True
             except (OSError, ValueError):
-                lowered = False
+                lowered_nofile = False
+        lowered_limit = False
+        if temp_limit < old_limit:
+            sys.setrecursionlimit(temp_limit)
+            lowered_limit = True
         try:
             report = self.cycle()
         finally:
-            if lowered:
+            if lowered_limit:
+                sys.setrecursionlimit(old_limit)
+            if lowered_nofile:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (old_soft, old_hard))
 
         self.assertEqual(report["errors"], {})
