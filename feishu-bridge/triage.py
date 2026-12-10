@@ -17,10 +17,11 @@ _MODEL_SLOTS = threading.BoundedSemaphore(4)
 _NAME = r"(?<![a-z0-9_])pika(?![a-z0-9_])"
 _NAMED = re.compile(_NAME, re.I)
 _CALLED = re.compile(
-    rf"(?<![a-z0-9_.])@\s*{_NAME}(?!\.[a-z])|(?:^|[。！!；;：:\n]\s*){_NAME}\s*"
-    rf"(?=$|[，,！!？?：:]|请|麻烦|帮|能|可|继续|再|你|看|查|做|给|处理|回答|"
+    rf"(?<![a-z0-9_.+-])@\s*{_NAME}(?!\.[a-z])|(?:^|[。！!；;：:\n]\s*){_NAME}\s*"
+    rf"(?=$|[，,！!？?：:]|请|麻烦|帮|能|可|继续|再|你|看|查|做|给|处理|回答|排|"
     rf"(?:please|can|could|what|how)\b)"
-    rf"|(?:请|麻烦|让|叫|问问|问一下)\s*{_NAME}(?!\s*[的刚])",
+    rf"|(?<![不别没])(?<!不用)(?<!不必)(?<!没有)(?<!无需)(?:请|麻烦|让|叫|问问|问一下|(?<!需)要|需要|找)\s*{_NAME}"
+    rf"(?!\s*[的刚]|@[a-z0-9_.-]|\.[a-z])",
     re.I,
 )
 _SOCIAL = re.compile(
@@ -63,7 +64,8 @@ _WORK = re.compile(
     r"deliverable|review|draft|revision|constraint",
     re.I,
 )
-_MENTION = re.compile(r"@(?:_user_\d+|[^\s，,。！!？?：:]+)\s*[，,：:]?\s*")
+_MENTION = re.compile(r"(?<![a-zA-Z0-9_.+-])@(?:_user_\d+|[^\s，,。！!？?：:]+)\s*[，,：:]?\s*")
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.S)
 _SOCIAL_SEPARATOR = re.compile(r"[，,。！!；;]+")
 _TO_OTHERS = re.compile(
     r"^(?:(?:小[\u4e00-\u9fff]{1,2}|[\u4e00-\u9fff]{1,3}(?:老师|同学)|"
@@ -146,10 +148,44 @@ def _model_decision(context):
         return None
 
 
+def _explicitly_called(text: str) -> bool:
+    unquoted = _CODE_SPAN.sub("", text).strip()
+    plain = _MENTION.sub("", unquoted).strip()
+    return bool(_CALLED.search(unquoted) or _CALLED.search(plain))
+
+
+def explicitly_addresses_bot(message_text) -> bool:
+    return _explicitly_called((message_text or "").strip())
+
+
+def looks_directed_elsewhere(text, mentions=None, *, bot_id="") -> bool:
+    text = _CODE_SPAN.sub("", text)
+    other_keys = []
+    if isinstance(mentions, list):
+        for m in mentions:
+            if isinstance(m, dict) and isinstance(m.get("key"), str) and m["key"]:
+                if bot_id and m.get("id") == bot_id:
+                    text = re.sub(rf"{re.escape(m['key'])}(?![a-zA-Z0-9_])", "", text)
+                else:
+                    other_keys.append(m["key"])
+    text = re.sub(r"(?<![a-z0-9_.])@\s*pika(?![a-z0-9_.])", "", text, flags=re.I)
+    if any(re.search(rf"{re.escape(k)}(?![a-zA-Z0-9_])", text) for k in other_keys):
+        return True
+    return bool(
+        re.search(
+            r"(?<![a-zA-Z0-9_.])@(?:_user_\d+|(?=[A-Za-z0-9_.-]*[A-Za-z0-9])[A-Za-z0-9_.-]{1,32}(?=\s|$)|[\u4e00-\u9fff]{1,4}(?=\s|[，,：:]))"
+            r"|转问|改问|请.{1,12}(?:老师|同学|经理|先生|女士).{0,4}(?:答|看|确认)|^.{1,8}(?:老师|同学|经理)[，,：:]",
+            text,
+        )
+    )
+
+
 def is_direct_pika_question(message_text, *, mentioned_pika=False) -> bool:
     text = (message_text or "").strip()
     plain = _MENTION.sub("", text).strip()
-    return bool(mentioned_pika or _CALLED.search(text)) and bool("?" in text or "？" in text or _QUESTION.search(plain))
+    return bool(mentioned_pika or _explicitly_called(text)) and bool(
+        "?" in text or "？" in text or _QUESTION.search(plain)
+    )
 
 
 def classify(
@@ -164,11 +200,11 @@ def classify(
 ):
     """Triage a topic message. Recent entries may be conversation.lookup records."""
     text = (message_text or "").strip()
+    plain = _MENTION.sub("", text).strip()
     if is_direct_pika_question(text, mentioned_pika=mentioned_pika):
         return _result("reply", "直接@Pika提问，禁止静默丢弃")
-    if mentioned_pika or _CALLED.search(text):
+    if mentioned_pika or _explicitly_called(text):
         return _result("reply", "直接呼叫 Pika")
-    plain = _MENTION.sub("", text).strip()
     social_parts = [part for part in _SOCIAL_SEPARATOR.split(plain) if part.strip()]
     if (text and not plain and mentions_other) or (
         social_parts and all(_SOCIAL.fullmatch(part.strip()) for part in social_parts)

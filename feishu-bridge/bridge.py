@@ -664,20 +664,7 @@ def can_activate_topic(event):
 
 
 def looks_directed_elsewhere(text, mentions=None):
-    text = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", text, flags=re.S)
-    if isinstance(mentions, list):
-        for mention in mentions:
-            if isinstance(mention, dict) and mention.get("id") == BOT:
-                key = mention.get("key")
-                if isinstance(key, str) and key:
-                    text = re.sub(rf"{re.escape(key)}(?![a-zA-Z0-9_])", "", text)
-    text = re.sub(r"(?<![a-z0-9_.])@\s*pika(?![a-z0-9_.])", "", text, flags=re.I)
-    return bool(
-        re.search(
-            r"@|转问|改问|请.{1,12}(?:老师|同学|经理|先生|女士).{0,4}(?:答|看|确认)|^.{1,8}(?:老师|同学|经理)[，,：:]",
-            text,
-        )
-    )
+    return triage.looks_directed_elsewhere(text, mentions, bot_id=BOT)
 
 
 def resolve_sender_identity(sender_id, event=None) -> dict:
@@ -2129,6 +2116,14 @@ def _directed_other(event, text=None):
     return bool(event.get("mentions_other")) or looks_directed_elsewhere(text, event.get("mentions"))
 
 
+def _explicitly_addresses_bot(event, text=None):
+    if mentioned(event):
+        return True
+    if text is None:
+        text = media.extract_post_text(event) if event.get("message_type") == "post" else event.get("content", "")
+    return triage.explicitly_addresses_bot(text)
+
+
 def ambient(event):
     return (
         bool(event.get("_active_topic") or event.get("_verified_topic"))
@@ -3067,9 +3062,10 @@ def deliver(db, cfg, *, routing=None):
                     text, mentioned_pika=mentioned_pika
                 )
                 directed_other = _directed_other(event, text)
+                addresses_bot = _explicitly_addresses_bot(event, text)
                 open_auto_group = _open_auto_group(event)
-                open_auto_reply = open_auto_group and not directed_other
-                needs_triage = ambient(event) or (open_auto_group and not mentioned_pika and directed_other)
+                open_auto_reply = open_auto_group and (not directed_other or addresses_bot)
+                needs_triage = ambient(event) or (open_auto_group and not addresses_bot and directed_other)
                 if needs_triage and not open_auto_reply and not explicit and not switch_remainder and not inbox_handoff:
                     pending = conversation.lookup(db, loc, event["message_id"], pending=True)
                     classify = partial(routing.result, ticket, triage.classify) if routing else triage.classify
@@ -3419,7 +3415,7 @@ def link_supplement(db, ticket, event, silent=False, *, related=False):
         else:
             conversation.forward(db, ticket, event, loc, parent_mid, quote, lambda: None, extracted)
     directed_elsewhere = event.get("mentions_other", False) or (
-        event["message_type"] == "text" and looks_directed_elsewhere(event["content"])
+        event["message_type"] == "text" and looks_directed_elsewhere(event["content"], event.get("mentions"))
     )
     should_react = not silent or (event["sender_id"] in (OWNER, DELEGATE) and not directed_elsewhere)
     if should_react:
@@ -5493,7 +5489,7 @@ def accept_message(db, event, start, wake, *, received_ms=None):
         event["chat_type"] == "p2p"
         or mentioned(event)
         or event["chat_id"] in AUTO_TOPIC_GROUPS
-        or (_open_auto_group(event) and not _directed_other(event))
+        or (_open_auto_group(event) and (not _directed_other(event) or _explicitly_addresses_bot(event)))
     ):
 
         def ack():
@@ -6535,7 +6531,7 @@ def act_locked(db, ticket, reply, private, destination, target_group, target_nam
             if (
                 mentioned_pika
                 or triage.is_direct_pika_question(text, mentioned_pika=mentioned_pika)
-                or triage._CALLED.search(text or "")
+                or _explicitly_addresses_bot(event, text)
                 or (
                     event.get("chat_id") in OPEN_AUTO_TOPIC_GROUPS
                     and event.get("chat_id") not in AUTO_TOPIC_GROUPS

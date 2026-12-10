@@ -20,6 +20,7 @@ import time
 import uuid
 
 import deepseek_client
+import compact_reconcile
 import orca_runtime
 import hotpool
 from bridge_settings import HOME, WINDOW_AUTOMATION, ORCA_BOT_ID as PIKA_ID
@@ -42,7 +43,7 @@ QUICK_LAUNCH_LEASE_SECONDS = 180
 COMPACT_TOKEN_THRESHOLD = 180_000
 COMPACT_WINDOW_RATIO = 0.70
 COMPACT_COOLDOWN_SECONDS = 300.0
-COMPACT_WAIT_TIMEOUT_SECONDS = 45.0
+COMPACT_WAIT_TIMEOUT_SECONDS = 90.0
 COMPACT_POLL_INTERVAL_SECONDS = 1.0
 COMPACT_START_GRACE_SECONDS = 5.0
 COMPACT_HISTORY_TIMEOUT_SECONDS = 4.0
@@ -1324,7 +1325,9 @@ def compact_session(
     now = time.time()
 
     if not force:
-        prev = _read_compact_state(db, session)
+        prev = compact_reconcile.reconcile_timed_out_compact(
+            sys.modules[__name__], db, session, before_page, before_usage
+        )
         if prev:
             if before_turn_key and before_turn_key in (prev.get("last_turn_id"), prev.get("post_turn_id")):
                 return {"action": "skipped", "reason": "same_turn_guard", "used_tokens": before_usage["used_tokens"]}
@@ -1372,66 +1375,38 @@ def compact_session(
             saw_activity = True
             unchanged_idle_polls = 0
             continue
-        after_usage = extract_context_usage(page)
-        last_after_usage = after_usage
-        after_identity = _turn_identity(page)
-        compact_turn = is_compact_turn(page)
-        tokens_reduced = (
-            after_identity == before_identity
-            and before_usage["used_tokens"] is not None
-            and after_usage["used_tokens"] is not None
-            and after_usage["used_tokens"] < before_usage["used_tokens"]
+        last_after_usage, settled_result = compact_reconcile.evaluate_compact_page(
+            sys.modules[__name__], db, session, page, before_identity, before_usage
         )
-        if after_identity != before_identity or compact_turn or tokens_reduced:
-            confirmed = compact_turn_succeeded(page) if compact_turn else tokens_reduced
-            outcome = "compacted" if confirmed else "settled"
-            _write_compact_state(
-                db,
-                session,
-                last_turn_id=before_turn_key,
-                post_turn_id=after_usage["turn_key"],
-                compacted_at=time.time(),
-                outcome=outcome,
-            )
-            _log_compact(
-                outcome,
-                session=session,
-                before=before_usage["used_tokens"],
-                after=after_usage["used_tokens"],
-                window=after_usage["window_tokens"],
-            )
-            return {
-                "action": outcome,
-                "used_tokens_before": before_usage["used_tokens"],
-                "used_tokens_after": after_usage["used_tokens"],
-                "window_tokens": after_usage["window_tokens"],
-                "turn_key": after_usage["turn_key"],
-            }
+        if settled_result is not None:
+            return settled_result
         unchanged_idle_polls += 1
         if saw_activity or time.monotonic() >= started + grace or (resolved_poll <= 0 and unchanged_idle_polls >= 5):
-            outcome = "settled"
-            _write_compact_state(
+            return compact_reconcile.record_compact_settled(
+                sys.modules[__name__],
                 db,
                 session,
-                last_turn_id=before_turn_key,
-                post_turn_id=after_usage["turn_key"],
-                compacted_at=time.time(),
-                outcome=outcome,
+                before_usage=before_usage,
+                after_usage=last_after_usage,
+                outcome="settled",
             )
-            _log_compact(
-                outcome,
-                session=session,
-                before=before_usage["used_tokens"],
-                after=after_usage["used_tokens"],
-                window=after_usage["window_tokens"],
-            )
-            return {
-                "action": outcome,
-                "used_tokens_before": before_usage["used_tokens"],
-                "used_tokens_after": after_usage["used_tokens"],
-                "window_tokens": after_usage["window_tokens"],
-                "turn_key": after_usage["turn_key"],
-            }
+
+    if resolved_wait > 0:
+        final_timeout = min(COMPACT_HISTORY_TIMEOUT_SECONDS, 1.0)
+        db_deadline = getattr(db, "deadline", None) if db is not None else None
+        if db_deadline is not None:
+            final_timeout = min(final_timeout, db_deadline - time.monotonic() - 1.0)
+        if final_timeout >= 0.2:
+            try:
+                final_page = _call_history_reader(reader, session, final_timeout)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+                final_page = None
+            if isinstance(final_page, dict) and _is_idle_page(final_page):
+                last_after_usage, settled_result = compact_reconcile.evaluate_compact_page(
+                    sys.modules[__name__], db, session, final_page, before_identity, before_usage
+                )
+                if settled_result is not None:
+                    return settled_result
 
     _write_compact_state(
         db,
@@ -1500,9 +1475,10 @@ def maybe_compact_session(
                     return {"action": "skipped", "reason": "busy"}
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
             pass
+    usage = extract_context_usage(page)
+    compact_reconcile.reconcile_timed_out_compact(sys.modules[__name__], db, session, page, usage)
     if is_compact_turn(page):
         return {"action": "skipped", "reason": "already_compacted_turn"}
-    usage = extract_context_usage(page)
     if not needs_compaction(usage, token_threshold=token_threshold, window_ratio=window_ratio):
         return {
             "action": "skipped",
