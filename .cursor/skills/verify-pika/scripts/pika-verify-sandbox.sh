@@ -79,8 +79,8 @@ sandbox, repo, py_bin = sys.argv[1:4]
 cfg_path = Path(sandbox) / "pika.toml"
 content = "\n".join([
     "[deployment]",
-    f"python = {json.dumps(py_bin)}",
-    f"launchagents_dir = {json.dumps(f'{sandbox}/launchagents')}",
+    f"python = {json.dumps(py_bin, ensure_ascii=False)}",
+    f"launchagents_dir = {json.dumps(f'{sandbox}/launchagents', ensure_ascii=False)}",
     "min_free_mib = 128",
     "",
     "[environment]",
