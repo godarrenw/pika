@@ -38,6 +38,7 @@ INDIRECT_FILE_TO_TESTS: dict[Path, tuple[Path, ...]] = {
     Path("deploy/bootstrap.sh"): (Path("tools/test_pika_deploy.py"),),
     Path("tools/outbound-bin/lark-cli"): (Path("tools/test_net_resilience.py"),),
     Path("scripts/card_fixtures/preview.css"): (Path("scripts/card_fixtures/test_card_fixtures.py"),),
+    Path("feishu-bridge/prompt_modules/dispatch.md"): (Path("feishu-bridge/test_issue1_background_queue.py"),),
 }
 POLICY_LINT_TEST = Path("tools/test_pika_policy_lint.py")
 _POLICY_TEXT_FILES: frozenset[Path] = frozenset(
@@ -133,7 +134,7 @@ def imported_modules(source: Path, tree: ast.AST) -> set[str]:
             if node.level > 0:
                 base = list(source.parents[node.level - 1].parts) if node.level <= len(source.parents) else []
                 prefix = [*base, *node.module.split(".")] if node.module else base
-                for end in range(max(1, len(base)), len(prefix) + 1):
+                for end in range(1, len(prefix) + 1):
                     modules.add(".".join(prefix[:end]))
                 for alias in node.names:
                     if alias.name != "*":
@@ -257,6 +258,8 @@ def plan_test_selection(
         mapped = INDIRECT_FILE_TO_TESTS.get(path)
         if mapped is not None:
             extra_tests.update(test for test in mapped if (root / test).is_file())
+            if policy_lint_available and _is_policy_text(path):
+                extra_tests.add(POLICY_LINT_TEST)
             continue
         if _is_policy_text(path):
             if policy_lint_available:

@@ -64,6 +64,8 @@ def test_relative_nested_and_deleted_module_selection(tmp_path: Path) -> None:
     )
     write(tmp_path, "tools/pkg/__init__.py", "from .sub import val\n")
     write(tmp_path, "tools/pkg/sub.py", "V = 1\n")
+    write(tmp_path, "tools/pkg/nested/leaf.py", "X = 2\n")
+    write(tmp_path, "tools/pkg/nested/test_leaf.py", "from . import leaf\n")
     write(tmp_path, "tools/consumer.py", "from ..pkg import val\n")
     write(tmp_path, "tools/test_pkg_consumer.py", "import tools.pkg\n")
     write(tmp_path, "tools/test_deleted_consumer.py", "import removed_mod\n")
@@ -71,7 +73,14 @@ def test_relative_nested_and_deleted_module_selection(tmp_path: Path) -> None:
     assert import_graph.select_tests(tmp_path, [Path("scripts/card_fixtures/validate_card.py")]) == [
         Path("scripts/card_fixtures/test_card_fixtures.py")
     ]
-    assert import_graph.select_tests(tmp_path, [Path("tools/pkg/sub.py")]) == [Path("tools/test_pkg_consumer.py")]
+    assert import_graph.select_tests(tmp_path, [Path("tools/pkg/sub.py")]) == [
+        Path("tools/pkg/nested/test_leaf.py"),
+        Path("tools/test_pkg_consumer.py"),
+    ]
+    assert import_graph.select_tests(tmp_path, [Path("tools/pkg/__init__.py")]) == [
+        Path("tools/pkg/nested/test_leaf.py"),
+        Path("tools/test_pkg_consumer.py"),
+    ]
     assert import_graph.select_tests(tmp_path, [Path("tools/removed_mod.py")]) == [
         Path("tools/test_deleted_consumer.py")
     ]
@@ -121,6 +130,14 @@ def test_indirect_edges_policy_lint_docs_and_fail_closed_cases(tmp_path: Path) -
     docs_plan = import_graph.plan_test_selection(tmp_path, [Path("README.md")])
     assert docs_plan.full_suite is False
     assert docs_plan.tests == ()
+
+    write(tmp_path, "feishu-bridge/test_issue1_background_queue.py", "")
+    dispatch_plan = import_graph.plan_test_selection(tmp_path, [Path("feishu-bridge/prompt_modules/dispatch.md")])
+    assert dispatch_plan.full_suite is False
+    assert dispatch_plan.tests == (
+        Path("feishu-bridge/test_issue1_background_queue.py"),
+        Path("tools/test_pika_policy_lint.py"),
+    )
 
     prompt_plan = import_graph.plan_test_selection(tmp_path, [Path("feishu-bridge/prompt_modules/qa.md")])
     assert prompt_plan.full_suite is False
