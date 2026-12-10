@@ -5,7 +5,7 @@ description: "Formally check two-phase lock-free handoff lease, CAS, and generat
 
 # Verify Handoff Invariants
 
-Exhaustively checks the two-phase lock-free worker handoff protocol in `feishu-bridge/model_switch.py` across bounded two-caller schedules against a real temporary SQLite WAL database.
+Checks the two-phase lock-free worker handoff protocol in `feishu-bridge/model_switch.py` across 144 selected bounded two-caller schedules against a real temporary SQLite WAL database.
 
 ## Coverage Record
 
@@ -15,7 +15,7 @@ Exhaustively checks the two-phase lock-free worker handoff protocol in `feishu-b
 
 ## Tool Choice
 
-This skill uses a zero-dependency bounded exhaustive interleaving harness in Python (`scripts/check_handoff_invariants.py`) that drives the real `model_switch._start_handoff` function over two concurrent `sqlite3` WAL connections with a deterministic fake clock. TLA+/TLC (Java/mise), Lean 4 (`v4.34.1`), Z3, and Hypothesis are not installed in this environment or CI. Running directly against real `_start_handoff` and SQLite WAL proves the production SQL and Python code rather than an unlinked paper model, and completes 144 schedules in under a second.
+This skill uses a zero-dependency bounded schedule harness in Python (`scripts/check_handoff_invariants.py`) that drives the real `model_switch._start_handoff` function over two concurrent `sqlite3` WAL connections with a deterministic fake clock across 144 selected scenarios (3 clock offsets × 3 schedules × 4 outcomes per caller). TLA+/TLC (Java/mise), Lean 4 (`v4.34.1`), Z3, and Hypothesis are not installed in this environment or CI. Running directly against real `_start_handoff` and SQLite WAL exercises the production SQL and Python code in under a second, though it checks only those selected deterministic schedules rather than enumerating all possible OS/SQLite thread interleavings.
 
 If Java and TLC are later installed via `mise`, a companion TLA+ spec for `model_switch._start_handoff` should be analyzed with the `/statechart` skill to visualize state transitions and shortest bug paths.
 
@@ -25,7 +25,7 @@ If Java and TLC are later installed via `mise`, a companion TLA+ spec for `model
 | --- | --- | --- |
 | `WithinTTL_SingleActiveHandoff` | While a handoff lease is within its 180s TTL, at most one caller runs the external launch callback. | Duplicate Orca worker sessions launched simultaneously for the same Feishu ticket. |
 | `SingleWinnerCAS` | At most one concurrent caller starting from the same `previous_worker` commits `status="handed_off"`, and `work.worker` matches that winner. | Split-brain worker binding where Pika tracks one worker while another caller assumes a different winner. |
-| `GenerationMonotonicityAndFencing` | `work.generation` increases by 1 per committed handoff, and stale generation checks (`check_work_generation`) return `False`. | Delayed status/error callbacks from superseded turns overwrite the newly handed-off worker. |
+| `GenerationMonotonicityAndFencing` | `work.generation` increases by 1 per committed handoff (tested from `generation=1` to `2`), and `check_work_generation` rejects stale values (`0` and `1`) while accepting the current generation. | Delayed status/error callbacks from superseded turns overwrite the newly handed-off worker. |
 | `NoOrphanLeaseAfterNormalSettlement` | When callers exit normally (without crashing mid-I/O), no `handoff_leases` row remains for the ticket. | Future model switches stay blocked with `handoff_conflict` for up to 180 seconds. |
 | `LeaseFencedCommit` | A caller cannot commit `status="handed_off"` in Phase 2 if its `handoff_leases` token was already evicted or replaced while its external I/O was running. | A slow caller whose lease expired commits a replacement worker after another caller already acquired the lease, or deletes nothing while assuming exclusive ownership. |
 
@@ -53,8 +53,8 @@ Do **not** weaken `LeaseFencedCommit` to silence this failure. Fixing it require
 
 ## Scope and Bounds
 
-- **Included:** 2 concurrent callers (`A` and `B`) on 1 ticket starting from the same `previous_worker`, 3 clock offsets (`0`, `TTL`, `TTL+1`), 3 schedules (`sequential`, `both_in_io_a_commits_first`, `both_in_io_b_commits_first`), and 4 callback outcomes (`ok`, `io_error`, `same_worker`, `crash_in_io`), using real SQLite WAL connections.
-- **Excluded:** 3+ concurrent callers, multi-process OS crashes mid-`fsync`, SQLite disk-full faults, and outer `switch_task_model` session option/history RPCs before `_start_handoff`.
+- **Included:** 2 concurrent callers (`A` and `B`) on 1 ticket starting from the same `previous_worker` (`generation=1`), 3 clock offsets (`0`, `TTL`, `TTL+1`), 3 selected schedules (`sequential`, `both_in_io_a_commits_first`, `both_in_io_b_commits_first`), and 4 callback outcomes (`ok`, `io_error`, `same_worker`, `crash_in_io`), using real SQLite WAL connections.
+- **Excluded:** Exhaustive fine-grained intra-phase thread interleavings (for example, Caller A pausing between reading `handoff_leases` inside `handoff_fn` and entering Phase 2 while Caller B replaces the lease), 3+ concurrent callers, multi-process OS crashes mid-`fsync`, SQLite disk-full faults, and outer `switch_task_model` session option/history RPCs before `_start_handoff`.
 
 ## Modeling Error vs. Real Bug
 

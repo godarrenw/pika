@@ -20,16 +20,38 @@ resolve_abs() {
 
 require_sandbox() {
     local sandbox="$1"
-    if [ ! -f "$sandbox/.pika-verify-sandbox" ]; then
+    if [ -L "$sandbox" ] || [ ! -d "$sandbox" ]; then
+        echo "Not a valid sandbox directory: $sandbox" >&2
+        exit 2
+    fi
+    if [ -L "$sandbox/.pika-verify-sandbox" ] || [ ! -f "$sandbox/.pika-verify-sandbox" ]; then
         echo "Not an initialized pika verification sandbox: $sandbox" >&2
+        exit 2
+    fi
+    if [ "$(cat "$sandbox/.pika-verify-sandbox")" != "$REPO_ROOT" ]; then
+        echo "Sandbox belongs to a different checkout: $sandbox" >&2
         exit 2
     fi
 }
 
 cmd_init() {
     [ $# -eq 1 ] || { usage >&2; exit 2; }
+    local raw_target="$1"
+    python3 - "$raw_target" <<'PY'
+import os, sys
+raw = sys.argv[1]
+abs_path = os.path.abspath(raw.rstrip("/") or "/")
+if os.path.islink(abs_path):
+    raise SystemExit(f"Refusing symlink sandbox path: {raw}")
+if os.path.lexists(abs_path):
+    if not os.path.isdir(abs_path):
+        raise SystemExit(f"Sandbox path exists and is not a directory: {raw}")
+    with os.scandir(abs_path) as it:
+        if any(it):
+            raise SystemExit(f"Sandbox directory must be empty: {raw}")
+PY
     local sandbox
-    sandbox="$(resolve_abs "$1")"
+    sandbox="$(resolve_abs "$raw_target")"
     local py_bin="${PIKA_VERIFY_PYTHON:-}"
     if [ -z "$py_bin" ]; then
         py_bin="$(command -v python3)"
@@ -38,6 +60,8 @@ cmd_init() {
         echo "Python interpreter not executable: $py_bin" >&2
         exit 2
     fi
+    mkdir -p "$sandbox"
+    chmod 0700 "$sandbox"
     mkdir -p "$sandbox/home" "$sandbox/launchagents" "$sandbox/root/.pika-feishu" \
         "$sandbox/root/memory/learnings" "$sandbox/root/memory/projects"
     chmod 0700 "$sandbox/root/.pika-feishu"
@@ -136,11 +160,20 @@ cmd_run() {
     require_sandbox "$sandbox"
     (
         cd "$REPO_ROOT"
+        for var in $(env | awk -F= '/^(PIKA_|LARKSUITE_)[A-Za-z0-9_]*=/{print $1}'); do
+            unset "$var"
+        done
         export HOME="$sandbox/home"
         export PIKA_HOME="$sandbox/root"
         export PIKA_CONFIG="$sandbox/pika.toml"
         export LARKSUITE_CLI_CONFIG_DIR="$sandbox/root/.pika-feishu"
         export PIKA_LAUNCHAGENTS_DIR="$sandbox/launchagents"
+        export PIKA_FEISHU_APP_ID="cli_verifyPikaApp"
+        export PIKA_BOT_OPEN_ID="ou_verifyPikaBot"
+        export PIKA_OWNER_OPEN_ID="ou_verifyPikaOwner"
+        export PIKA_OWNER_DM_CHAT_ID="oc_verifyPikaDm"
+        export PIKA_COMMAND_CHAT_ID="oc_verifyPikaCmd"
+        export PIKA_INBOX_CHAT_ID=""
         "$@"
     )
 }

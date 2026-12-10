@@ -12,10 +12,8 @@ Drive Pika's user-facing operator and CLI surfaces inside a disposable sandbox s
 Pika's verified local surfaces are short-lived CLIs and dry-run/offline renderers; do not start `bridge.py listen` or touch live `~/Library/LaunchAgents`. Bootstrap an isolated sandbox once per verification run using `scripts/pika-verify-sandbox.sh`:
 
 ```sh
-RUN_ID="pika-$$"
-SANDBOX="/tmp/pika-verify-$RUN_ID"
-EVIDENCE="/tmp/pika-evidence-$RUN_ID"
-mkdir -p "$EVIDENCE"
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/pika-verify.XXXXXX")"
+EVIDENCE="$(mktemp -d "${TMPDIR:-/tmp}/pika-evidence.XXXXXX")"
 .cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh init "$SANDBOX"
 ```
 
@@ -37,14 +35,14 @@ Ready means exit code `0` and JSON output with `"status": "ok"`, `"errors": []`,
 
 ## Drive
 
-Run every Pika CLI inside the sandbox wrapper so `HOME`, `PIKA_HOME`, `PIKA_CONFIG`, `LARKSUITE_CLI_CONFIG_DIR`, and `PIKA_LAUNCHAGENTS_DIR` stay isolated:
+Run every Pika CLI inside the sandbox wrapper so `HOME`, `PIKA_HOME`, `PIKA_CONFIG`, `LARKSUITE_CLI_CONFIG_DIR`, `PIKA_LAUNCHAGENTS_DIR`, and synthetic `PIKA_*` identity variables stay isolated (inherited `PIKA_*` and `LARKSUITE_*` variables are cleared before execution):
 
 ```sh
 .cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- <command...>
 ```
 
 Follow the mapped journeys in [`features/README.md`](features/README.md):
-- [`features/bridge-cli-config.md`](features/bridge-cli-config.md) — group binding, hook-URL checks, and `bridge.py status` JSON output.
+- [`features/bridge-cli-config.md`](features/bridge-cli-config.md) — group binding, `0600` private permissions, and `bridge.py status` JSON output.
 - [`features/deploy-and-doctor.md`](features/deploy-and-doctor.md) — `deploy/bootstrap.sh --dry-run` and `tools/pika_doctor.py --json`.
 - [`features/card-fixtures.md`](features/card-fixtures.md) — `scripts/card_fixtures/render_fixtures.py` Card 2.0 validation and gallery HTML/JSON generation.
 - [`features/experience-and-project-state.md`](features/experience-and-project-state.md) — `tools/experience_learner.py` and `tools/project_state.py` isolation under `"$SANDBOX/root/memory"`.

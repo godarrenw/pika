@@ -20,9 +20,9 @@ Preconditions:
 - `$SANDBOX` is initialized and `pika-verify-sandbox.sh doctor "$SANDBOX"` returned exit code `0`.
 - `"$SANDBOX/root/.pika-feishu/bridge.json"` does not exist yet.
 
-- **Initial status.** Check pre-configuration status. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 feishu-bridge/bridge.py status | tee "$EVIDENCE/bridge-status-before.json"`. Exit code `0` prints JSON with `"group_configured": false` and `"private_mode": false`.
+- **Initial status.** Check pre-configuration status. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 feishu-bridge/bridge.py status > "$EVIDENCE/bridge-status-before.json" && cat "$EVIDENCE/bridge-status-before.json"`. Exit code `0` prints JSON with `"group_configured": false` and `"private_mode": false`.
 - **Bind group.** Configure a synthetic Feishu group ID. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 feishu-bridge/bridge.py set-group oc_verifyPikaGroup`. Exit code `0` creates `"$SANDBOX/root/.pika-feishu/bridge.json"`.
-- **Verify persisted status.** Re-run status from the CLI. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 feishu-bridge/bridge.py status | tee "$EVIDENCE/bridge-status-after.json"`. Exit code `0` reports `"group_configured": true`, `"private_mode": true`, and `"all_joined": false`.
+- **Verify persisted status.** Re-run status from the CLI. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 feishu-bridge/bridge.py status > "$EVIDENCE/bridge-status-after.json" && cat "$EVIDENCE/bridge-status-after.json"`. Exit code `0` reports `"group_configured": true`, `"private_mode": true`, and `"all_joined": false`.
 - **Independent on-disk check.** Inspect the file mode and stored JSON directly: run `python3 -c 'import json, os, stat; p=os.environ["SANDBOX"]+"/root/.pika-feishu/bridge.json"; print(oct(stat.S_IMODE(os.stat(p).st_mode)), json.loads(open(p).read()))'` (with `SANDBOX="$SANDBOX"` exported). It prints `0o600` and `{'group': 'oc_verifyPikaGroup'}`.
 
 ## Gotchas

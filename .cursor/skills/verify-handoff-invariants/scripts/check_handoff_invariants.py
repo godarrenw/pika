@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded exhaustive interleaving verifier for model_switch._start_handoff."""
+"""Bounded selected-schedule verifier for model_switch._start_handoff."""
 
 from __future__ import annotations
 
@@ -21,11 +21,16 @@ import model_switch
 
 
 INITIAL_WORKER = "dispatch:ctx_0"
+INITIAL_GENERATION = 1
 TICKET = "t_verify"
 SCOPE = '["group","oc_verifyPikaGroup","om_topic"]'
 
 
 class _SimulatedCrash(BaseException):
+    pass
+
+
+class _SchedulerError(BaseException):
     pass
 
 
@@ -44,11 +49,13 @@ def _init_db(db_path: Path) -> None:
         conn.execute(
             """CREATE TABLE work(
                 ticket TEXT PRIMARY KEY, mid TEXT, scope TEXT, created INTEGER,
-                question TEXT, owner_chat TEXT, worker TEXT, parent TEXT, seen INTEGER DEFAULT 0)"""
+                question TEXT, owner_chat TEXT, worker TEXT, parent TEXT, seen INTEGER DEFAULT 0,
+                generation INTEGER NOT NULL DEFAULT 0)"""
         )
         conn.execute(
-            "INSERT INTO work(ticket, mid, scope, created, question, owner_chat, worker) VALUES (?,?,?,?,?,?,?)",
-            (TICKET, "om_1", SCOPE, 1, "q", "owner_session", INITIAL_WORKER),
+            "INSERT INTO work(ticket, mid, scope, created, question, owner_chat, worker, generation) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (TICKET, "om_1", SCOPE, 1, "q", "owner_session", INITIAL_WORKER, INITIAL_GENERATION),
         )
         conn.commit()
 
@@ -98,6 +105,7 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
             lease_tokens: dict[str, str | None] = {}
             lease_evicted: dict[str, bool] = {"a": False, "b": False}
             results: dict[str, dict[str, object] | str] = {}
+            scheduler_errors: list[str] = []
 
             def make_handoff(who: str, outcome: str, entered: threading.Event, release: threading.Event):
                 def _handoff(_plan: dict[str, object]) -> str:
@@ -108,7 +116,9 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
                     lease_tokens[who] = _lease_token(db_path)
                     entered.set()
                     if not release.wait(timeout=5.0):
-                        raise RuntimeError(f"scheduler timeout waiting to release {who}")
+                        msg = f"scheduler timeout waiting to release {who} ({clock_regime}, {schedule})"
+                        scheduler_errors.append(msg)
+                        raise _SchedulerError(msg)
                     current_token = _lease_token(db_path)
                     if lease_tokens[who] is None or current_token != lease_tokens[who]:
                         lease_evicted[who] = True
@@ -133,6 +143,8 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
                     )
                 except _SimulatedCrash:
                     results["a"] = "crashed"
+                except _SchedulerError as exc:
+                    scheduler_errors.append(str(exc))
 
             def worker_b() -> None:
                 try:
@@ -144,6 +156,8 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
                     )
                 except _SimulatedCrash:
                     results["b"] = "crashed"
+                except _SchedulerError as exc:
+                    scheduler_errors.append(str(exc))
 
             with patch.object(model_switch.time, "time", side_effect=lambda: clock[0]):
                 t_a = threading.Thread(target=worker_a, daemon=True)
@@ -174,6 +188,11 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
                         t_b.join(timeout=5.0)
                         a_release.set()
                         t_a.join(timeout=5.0)
+                if t_a.is_alive() or t_b.is_alive():
+                    scheduler_errors.append(f"worker thread did not finish ({clock_regime}, {schedule})")
+
+            if scheduler_errors:
+                raise RuntimeError("; ".join(scheduler_errors))
 
             res_a, res_b = results.get("a"), results.get("b")
             row = conn_a.execute(
@@ -203,13 +222,18 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
                         f"winners={winners}, db.worker={final_worker} ({clock_regime}, {schedule}, {outcome_a}/{outcome_b})",
                     )
                 )
-            if final_gen != len(winners) or (
-                len(winners) > 0 and model_switch.check_work_generation(conn_a, TICKET, 0)
-            ):
+            expected_gen = INITIAL_GENERATION + len(winners)
+            stale_gens = (0, INITIAL_GENERATION) if winners else (0,)
+            gen_fence_ok = (
+                final_gen == expected_gen
+                and model_switch.check_work_generation(conn_a, TICKET, final_gen)
+                and not any(model_switch.check_work_generation(conn_a, TICKET, stale) for stale in stale_gens)
+            )
+            if not gen_fence_ok:
                 violations.append(
                     (
                         "GenerationMonotonicityAndFencing",
-                        f"winners={len(winners)}, db.generation={final_gen} ({clock_regime}, {schedule}, {outcome_a}/{outcome_b})",
+                        f"expected_gen={expected_gen}, db.generation={final_gen} ({clock_regime}, {schedule}, {outcome_a}/{outcome_b})",
                     )
                 )
             if outcome_a != "crash_in_io" and outcome_b != "crash_in_io" and lease_count != 0:
@@ -254,13 +278,17 @@ def main() -> int:
         for schedule in schedules:
             for out_a in outcomes:
                 for out_b in outcomes:
+                    try:
+                        res = _run_case(regime, schedule, out_a, out_b)
+                    except RuntimeError as exc:
+                        print(f"Scheduler error: {exc}", file=sys.stderr)
+                        return 2
                     total += 1
-                    res = _run_case(regime, schedule, out_a, out_b)
                     for inv, detail in res.violations:
                         counts[inv] += 1
                         first_violation.setdefault(inv, detail)
 
-    print(f"Explored {total} bounded interleavings against feishu-bridge/model_switch.py (_start_handoff):")
+    print(f"Checked {total} selected bounded schedules against feishu-bridge/model_switch.py (_start_handoff):")
     for inv in invariants:
         status = "FAIL" if counts[inv] else "PASS"
         extra = f" — {counts[inv]} counterexamples; first: {first_violation[inv]}" if counts[inv] else ""

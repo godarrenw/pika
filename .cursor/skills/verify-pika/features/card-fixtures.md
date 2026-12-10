@@ -19,9 +19,9 @@ Preconditions:
 
 - `$SANDBOX` is initialized and `pika-verify-sandbox.sh doctor "$SANDBOX"` returned exit code `0`.
 
-- **Render and validate gallery.** Generate card artifacts directly into `$EVIDENCE/cards`. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 scripts/card_fixtures/render_fixtures.py --output "$EVIDENCE/cards" | tee "$EVIDENCE/render-cards.txt"`. Exit code `0` prints all 9 rendered fixture keys and writes `index.html` plus 9 `.json` files.
+- **Render and validate gallery.** Generate card artifacts directly into `$EVIDENCE/cards`. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 scripts/card_fixtures/render_fixtures.py --output "$EVIDENCE/cards" > "$EVIDENCE/render-cards.txt" && cat "$EVIDENCE/render-cards.txt"`. Exit code `0` prints all 9 rendered fixture keys and writes `index.html` plus 9 `.json` files.
 - **Re-validate wire payloads independently.** Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 -c 'import json, pathlib, sys; sys.path.insert(0, "."); from scripts.card_fixtures.validate_card import validate_card; cards=sorted(pathlib.Path(sys.argv[1]).glob("*.json")); errs=[f"{p.name}: {e}" for p in cards for e in validate_card(json.loads(p.read_text()))]; print(f"validated {len(cards)} cards, errors={len(errs)}"); assert len(cards)==9 and not errs' "$EVIDENCE/cards"`. Exit code `0` confirms 9 cards with 0 validation errors.
-- **Run fixture suite.** Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 -m pytest scripts/card_fixtures/test_card_fixtures.py | tee "$EVIDENCE/card-fixtures-pytest.txt"`. Exit code `0` confirms all fixture tests pass.
+- **Run fixture suite.** Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 -m pytest scripts/card_fixtures/test_card_fixtures.py > "$EVIDENCE/card-fixtures-pytest.txt" && cat "$EVIDENCE/card-fixtures-pytest.txt"`. Exit code `0` confirms all fixture tests pass.
 
 ## Gotchas
 
