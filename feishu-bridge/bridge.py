@@ -57,6 +57,7 @@ import topic_ledger
 import windows
 import control_cards
 import doc_comment_access
+import doc_comment_acks
 import doc_comments
 import emoji_totems
 import feishu_direct
@@ -4020,7 +4021,7 @@ def _doc_dispatch_store(replies):
 
 
 def dispatch_doc_comment_to_orca(db, payload, *, detail=None):
-    event, _, resolved_detail = _resolve_owner_doc_comment(payload, detail=detail)
+    event, client, resolved_detail = _resolve_owner_doc_comment(payload, detail=detail)
     if not event:
         return None
     replies = doc_comments.DocCommentStore(PRIVATE / "doc_comments.sqlite")
@@ -4053,10 +4054,10 @@ def dispatch_doc_comment_to_orca(db, payload, *, detail=None):
             return None
         saved = json.loads(row[0])
         event, intent = saved["event"], saved["dispatch"]
-    return _dispatch_doc_job(db, jobs, event, intent)
+    return _dispatch_doc_job(db, jobs, event, intent, client=client)
 
 
-def _dispatch_doc_job(db, jobs, event, intent):
+def _dispatch_doc_job(db, jobs, event, intent, *, client=None):
     stamp, title, target = intent["stamp"], intent["title"], intent["target"]
     day_key = windows.day(stamp).isoformat()
     file_type, file_token = event["file_type"], event["file_token"]
@@ -4079,6 +4080,7 @@ def _dispatch_doc_job(db, jobs, event, intent):
         marker=marker,
     )
     session = opened["session"]
+    doc_comment_acks.send_doc_ack(jobs, event, client=client)
 
     def send(op_id, saved):
         if access_scope == "owner" and existing and existing[0] and target:
@@ -4101,21 +4103,6 @@ def _send_doc_reply(client, op_id, intent):
         op_id=op_id,
         direct_client=client,
     )
-
-
-def reconcile_doc_replies(store, rows, client):
-    for saved in rows:
-        intent, op_id = saved["dispatch"], saved["op_id"]
-        args = intent["file_token"], intent["file_type"], intent["comment_id"]
-        try:
-            try:
-                detail = doc_comments.fetch_comment_detail(*args, direct_client=client)
-            except (feishu_direct.DirectUnavailable, feishu_direct.DirectFeishuError):
-                detail = doc_comments.fetch_comment_detail(*args)
-            if doc_comments.recorded_reply(detail, op_id, BOT):
-                store.reconcile(op_id, "sent")
-        except Exception as exc:
-            print("Document reply reconciliation deferred:", type(exc).__name__, file=sys.stderr)
 
 
 def reconcile_doc_jobs(db, jobs, rows):
@@ -4156,7 +4143,13 @@ def _dispatch_doc_reply(store, event, text, client):
                             AND json_type(intent,'$.dispatch') IS NULL""",
                 (encoded, op_id),
             )
-        reconcile_doc_replies(store, store.uncertain(op_id), client)
+        doc_comment_acks.reconcile_doc_replies(
+            store,
+            store.uncertain(op_id),
+            client,
+            bot_open_id=BOT,
+            dispatch_db_path=PRIVATE / "doc_comment_dispatch.sqlite",
+        )
     receipt = store.dispatch(event, intent, partial(_send_doc_reply, client))
     if receipt is not None:
         return receipt
@@ -4176,7 +4169,11 @@ def reply_doc_comment_cli(*, file_token, file_type, comment_id, reply_id, text):
         mentions=[BOT],
     )
     store = doc_comments.DocCommentStore(PRIVATE / "doc_comments.sqlite")
-    return _dispatch_doc_reply(store, event, text, feishu_direct.get_default_client(config_dir=PRIVATE))
+    client = feishu_direct.get_default_client(config_dir=PRIVATE)
+    receipt = _dispatch_doc_reply(store, event, text, client)
+    if receipt.get("state") == "sent":
+        doc_comment_acks.withdraw_doc_ack(PRIVATE / "doc_comment_dispatch.sqlite", event, client=client)
+    return receipt
 
 
 def recover_doc_comments(db):
@@ -4197,7 +4194,13 @@ def recover_doc_comments(db):
         replies = doc_comments.DocCommentStore(path)
         uncertain = replies.recover_interrupted()
         if uncertain:
-            reconcile_doc_replies(replies, uncertain, feishu_direct.get_default_client(config_dir=PRIVATE))
+            doc_comment_acks.reconcile_doc_replies(
+                replies,
+                uncertain,
+                feishu_direct.get_default_client(config_dir=PRIVATE),
+                bot_open_id=BOT,
+                dispatch_db_path=PRIVATE / "doc_comment_dispatch.sqlite",
+            )
         for saved in replies.pending():
             try:
                 with runtime_span("doc.reply.recover"):
