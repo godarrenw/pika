@@ -54,6 +54,7 @@ except ImportError:
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _SURGE_URL = "http://127.0.0.1:6152"
 _PATH_TTL = 100
+_MAX_PATH_TTL = 3600
 _PROXY_PROBE_INTERVAL = 30
 _PROXY_FAILURE_PROBE_INTERVAL = 2
 _TRANSIENT_GATEWAY_STATUS = frozenset({502, 503, 504})
@@ -172,10 +173,10 @@ class _Operation:
 
     @property
     def remaining(self):
-        return (1 if self.kind == "unkeyed_write" else 3) - self.attempts
+        return max(0, (1 if self.kind == "unkeyed_write" else 3) - self.attempts)
 
-    def start(self, sleep, timeout):
-        if self.remaining <= 0:
+    def start(self, sleep, timeout, *, failover=False):
+        if self.remaining <= 0 and not failover:
             raise DirectFeishuError("attempt_budget_exhausted", retryable=True)
         if self.attempts and (self.kind == "keyed_write" or self.retry_after is not None):
             delay = RETRY_BACKOFF_BASE[self.attempts - 1] * random.random()
@@ -490,11 +491,40 @@ def cli_network_failure(exc):
     return False
 
 
+def _mark_pre_connect(exc: BaseException) -> None:
+    try:
+        exc._pre_connect = True
+    except (AttributeError, TypeError):
+        pass
+
+
+def _is_pre_connect_error(exc: BaseException) -> bool:
+    if getattr(exc, "_pre_connect", False):
+        return True
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
+        return True
+    if _urllib3 is not None and isinstance(
+        exc,
+        (
+            _urllib3.exceptions.ConnectTimeoutError,
+            _urllib3.exceptions.NewConnectionError,
+            _urllib3.exceptions.NameResolutionError,
+        ),
+    ):
+        return True
+    return False
+
+
 def cli_check_output(argv, env, *, timeout, domain=DEFAULT_DOMAIN):
     kind = cli_operation(argv)
     circuit = _cli_circuit(domain, env)
     with operation_budget(kind, timeout) as operation:
+        client = _DEFAULT_CLIENT if _DEFAULT_CHECKED else None
         proxy = None
+        if client is not None and client.domain == domain and client._should_prefer_surge(kind):
+            proxy = client._proxy_url or fallback_proxy_url(domain, env=env)
         while True:
             try:
                 circuit.enter()
@@ -592,7 +622,11 @@ class _StdlibHTTPSPool:
                 target = f"http://{self._host}:{self._port}{path}"
             try:
                 if conn.sock is None:
-                    conn.connect()
+                    try:
+                        conn.connect()
+                    except BaseException as exc:
+                        _mark_pre_connect(exc)
+                        raise
                 conn.sock.settimeout(bounded_timeout(min(timeout, 8.0)))
                 conn.request(method, target, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -702,6 +736,7 @@ class DirectFeishuClient:
         self._token_expires_at: float = 0.0
         self._path_lock = threading.Lock()
         self._preferred_until = 0.0
+        self._direct_fail_streak = 0
         self._proxy_url = None
         self._explicit_proxy = proxy_url
         self._max_connections = max_connections
@@ -759,6 +794,24 @@ class DirectFeishuClient:
         with self._path_lock:
             return self._clock() < self._preferred_until
 
+    def _should_prefer_surge(self, kind: Optional[str] = None) -> bool:
+        with self._path_lock:
+            if self._clock() < self._preferred_until:
+                return True
+            return kind == "unkeyed_write" and self._direct_fail_streak > 0 and "surge" in self._transports
+
+    def _record_direct_success(self) -> None:
+        with self._path_lock:
+            self._direct_fail_streak = 0
+            if self._preferred_until:
+                self._preferred_until = 0.0
+
+    def _record_direct_failure(self) -> None:
+        with self._path_lock:
+            self._direct_fail_streak += 1
+            ttl = min(_MAX_PATH_TTL, _PATH_TTL * (2 ** min(self._direct_fail_streak - 1, 6)))
+            self._preferred_until = self._clock() + ttl
+
     def _request_transport(self, method, path, *, headers, body, timeout, kind=None):
         kind = kind or _http_operation(method, path)
         if path.endswith("/tenant_access_token/internal"):
@@ -772,13 +825,18 @@ class DirectFeishuClient:
             self._discover_proxy()
             with self._path_lock:
                 preference = self._preferred_until
-            primary = "surge" if self._clock() < preference else "direct"
+                prefer_surge = self._clock() < preference or (
+                    kind == "unkeyed_write" and self._direct_fail_streak > 0 and "surge" in self._transports
+                )
+            primary = "surge" if prefer_surge else "direct"
             alternate = "direct" if primary == "surge" else "surge"
+            failover = False
             for name in (primary, alternate):
                 circuit.enter()
                 transient = None
+                pre_connect = False
                 try:
-                    call_timeout = operation.start(self._sleep, timeout)
+                    call_timeout = operation.start(self._sleep, timeout, failover=failover)
                     options = {"retry_stale": False} if isinstance(self._pools.get(name), _StdlibHTTPSPool) else {}
                     try:
                         result = self._transports[name](
@@ -786,6 +844,7 @@ class DirectFeishuClient:
                         )
                     except Exception as exc:
                         transient = True
+                        pre_connect = _is_pre_connect_error(exc)
                         failure = DirectFeishuError(f"transport_error:{type(exc).__name__}", retryable=True)
                         failure.__cause__ = exc
                     else:
@@ -797,18 +856,21 @@ class DirectFeishuClient:
                         transient = status >= 500 or limited
                         failure = None
                         if status not in _TRANSIENT_GATEWAY_STATUS:
-                            if name == alternate == "surge" and not transient and 200 <= status < 400:
-                                with self._path_lock:
-                                    self._preferred_until = self._clock() + _PATH_TTL
+                            if not transient and status < 500:
+                                if name == "direct":
+                                    self._record_direct_success()
+                                elif name == alternate == "surge":
+                                    self._record_direct_failure()
                             return result
                 finally:
                     circuit.complete(transient)
-                if name == primary and operation.remaining:
+                if name == primary and (operation.remaining or pre_connect):
                     if name == "direct":
                         self._discover_proxy(after_failure=True)
                     else:
                         self._clear_surge_preference(preference)
                     if alternate in self._transports:
+                        failover = not operation.remaining
                         continue
                 if failure is not None:
                     raise failure
@@ -818,6 +880,7 @@ class DirectFeishuClient:
         with self._path_lock:
             if self._preferred_until == preference:
                 self._preferred_until = 0.0
+                self._direct_fail_streak = 0
 
     def _fetch_tenant_token(self, timeout: float = 5.0) -> Tuple[str, float]:
         payload = json.dumps(
