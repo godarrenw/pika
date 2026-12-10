@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../../.." && pwd -P)"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  pika-verify-sandbox.sh init <sandbox-dir>
+  pika-verify-sandbox.sh doctor <sandbox-dir>
+  pika-verify-sandbox.sh run <sandbox-dir> -- <command...>
+  pika-verify-sandbox.sh cleanup <sandbox-dir>
+EOF
+}
+
+resolve_abs() {
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+
+require_sandbox() {
+    local sandbox="$1"
+    if [ ! -f "$sandbox/.pika-verify-sandbox" ]; then
+        echo "Not an initialized pika verification sandbox: $sandbox" >&2
+        exit 2
+    fi
+}
+
+cmd_init() {
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    local sandbox
+    sandbox="$(resolve_abs "$1")"
+    local py_bin="${PIKA_VERIFY_PYTHON:-}"
+    if [ -z "$py_bin" ]; then
+        py_bin="$(command -v python3)"
+    fi
+    if [ ! -x "$py_bin" ]; then
+        echo "Python interpreter not executable: $py_bin" >&2
+        exit 2
+    fi
+    mkdir -p "$sandbox/home" "$sandbox/launchagents" "$sandbox/root/.pika-feishu" \
+        "$sandbox/root/memory/learnings" "$sandbox/root/memory/projects"
+    chmod 0700 "$sandbox/root/.pika-feishu"
+
+    for name in feishu-bridge tools deploy; do
+        ln -sfn "$REPO_ROOT/$name" "$sandbox/root/$name"
+    done
+
+    cat > "$sandbox/pika.toml" <<EOF
+[deployment]
+python = "$py_bin"
+launchagents_dir = "$sandbox/launchagents"
+min_free_mib = 128
+
+[environment]
+PIKA_FEISHU_APP_ID = "cli_verifyPikaApp"
+PIKA_BOT_OPEN_ID = "ou_verifyPikaBot"
+PIKA_OWNER_OPEN_ID = "ou_verifyPikaOwner"
+PIKA_OWNER_DM_CHAT_ID = "oc_verifyPikaDm"
+PIKA_COMMAND_CHAT_ID = "oc_verifyPikaCmd"
+PIKA_INBOX_CHAT_ID = ""
+EOF
+
+    printf '%s\n' "$REPO_ROOT" > "$sandbox/.pika-verify-sandbox"
+    python3 - "$sandbox" "$REPO_ROOT" "$py_bin" <<'PY'
+import json, sys
+sandbox, repo, py_bin = sys.argv[1:4]
+print(json.dumps({
+    "status": "initialized",
+    "sandbox": sandbox,
+    "repo_root": repo,
+    "pika_home": f"{sandbox}/root",
+    "pika_config": f"{sandbox}/pika.toml",
+    "launchagents_dir": f"{sandbox}/launchagents",
+    "python": py_bin,
+}, indent=2))
+PY
+}
+
+cmd_doctor() {
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    local sandbox
+    sandbox="$(resolve_abs "$1")"
+    require_sandbox "$sandbox"
+    python3 - "$sandbox" "$REPO_ROOT" <<'PY'
+import json, os, stat, sys
+from pathlib import Path
+
+sandbox = Path(sys.argv[1])
+repo_root = Path(sys.argv[2]).resolve()
+pika_home = sandbox / "root"
+private_dir = pika_home / ".pika-feishu"
+config_path = sandbox / "pika.toml"
+errors = []
+
+if not config_path.is_file():
+    errors.append("missing pika.toml")
+if not (pika_home / "feishu-bridge" / "bridge.py").is_file():
+    errors.append("missing bridged checkout entry point")
+try:
+    st = private_dir.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        errors.append(".pika-feishu must be a real directory")
+    elif (st.st_mode & 0o777) != 0o700:
+        errors.append(f".pika-feishu mode is {st.st_mode & 0o777:04o}, expected 0700")
+except FileNotFoundError:
+    errors.append("missing .pika-feishu")
+
+cfg_text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+if "Library/LaunchAgents" in cfg_text:
+    errors.append("pika.toml must not target ~/Library/LaunchAgents")
+if str(repo_root / ".pika-feishu") in cfg_text:
+    errors.append("pika.toml must not point at repo .pika-feishu")
+
+payload = {
+    "status": "ok" if not errors else "fail",
+    "sandbox": str(sandbox),
+    "pika_home": str(pika_home),
+    "pika_config": str(config_path),
+    "private_dir": str(private_dir),
+    "errors": errors,
+}
+print(json.dumps(payload, indent=2))
+raise SystemExit(1 if errors else 0)
+PY
+}
+
+cmd_run() {
+    [ $# -ge 3 ] || { usage >&2; exit 2; }
+    local sandbox
+    sandbox="$(resolve_abs "$1")"
+    shift
+    [ "$1" = "--" ] || { usage >&2; exit 2; }
+    shift
+    [ $# -ge 1 ] || { usage >&2; exit 2; }
+    require_sandbox "$sandbox"
+    (
+        cd "$REPO_ROOT"
+        export HOME="$sandbox/home"
+        export PIKA_HOME="$sandbox/root"
+        export PIKA_CONFIG="$sandbox/pika.toml"
+        export LARKSUITE_CLI_CONFIG_DIR="$sandbox/root/.pika-feishu"
+        export PIKA_LAUNCHAGENTS_DIR="$sandbox/launchagents"
+        "$@"
+    )
+}
+
+cmd_cleanup() {
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    local sandbox
+    sandbox="$(resolve_abs "$1")"
+    require_sandbox "$sandbox"
+    rm -rf -- "$sandbox"
+}
+
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+sub="$1"
+shift
+case "$sub" in
+    init) cmd_init "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    run) cmd_run "$@" ;;
+    cleanup) cmd_cleanup "$@" ;;
+    *) usage >&2; exit 2 ;;
+esac
