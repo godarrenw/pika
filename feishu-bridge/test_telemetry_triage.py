@@ -1521,7 +1521,7 @@ class TriageTest(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"PIKA_DEEPSEEK_USAGE_LOG": str(usage_log)}),
                 patch("triage.windows.credential", return_value="unit-key"),
-                patch("triage.urllib.request.build_opener") as factory,
+                patch("deepseek_client.urllib.request.build_opener") as factory,
             ):
                 opener = factory.return_value
                 opener.open.return_value = io.BytesIO(json.dumps(receipt).encode())

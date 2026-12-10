@@ -446,7 +446,7 @@ class MagpieCursorTests(unittest.TestCase):
             BytesIO(json.dumps({"rows": [{"t": "2026-12-06T10:00:00Z"}], "total": 65}).encode()) for _ in range(65)
         ]
         info: dict = {}
-        with patch.object(ledger.urllib.request, "build_opener") as opener:
+        with patch.object(magpie_cursor.urllib.request, "build_opener") as opener:
             opener.return_value.open.side_effect = pages
             rows = ledger.fetch_magpie_usage_rows(page_size=1, pagination=info)
         self.assertEqual(len(rows), 65)

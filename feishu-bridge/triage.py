@@ -4,7 +4,6 @@ import json
 import queue
 import re
 import threading
-import urllib.request  # noqa: F401 - callers patch this shared transport
 
 import deepseek_client
 import windows

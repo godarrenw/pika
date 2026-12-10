@@ -580,7 +580,7 @@ class IncrementalLedgerTests(unittest.TestCase):
         for rows, truncated in (([fresh], True), ([old], False), ([], False)):
             response = BytesIO(json.dumps({"rows": rows}).encode())
             status = {}
-            with patch.object(ledger.urllib.request, "build_opener") as opener:
+            with patch.object(ledger.magpie_cursor.urllib.request, "build_opener") as opener:
                 opener.return_value.open.return_value = response
                 ledger.fetch_magpie_usage_rows(
                     since_dt=datetime(2026, 1, 1, tzinfo=timezone.utc), page_size=1, max_pages=1, pagination=status
@@ -591,7 +591,7 @@ class IncrementalLedgerTests(unittest.TestCase):
         row = {"t": "2026-12-05T00:00:00Z"}
         pages = [BytesIO(json.dumps({"rows": [row], "total": 2}).encode()) for _ in range(2)]
         info = {}
-        with patch.object(ledger.urllib.request, "build_opener") as opener:
+        with patch.object(ledger.magpie_cursor.urllib.request, "build_opener") as opener:
             opener.return_value.open.side_effect = pages
             self.assertEqual(ledger.fetch_magpie_usage_rows(page_size=10, max_pages=2, pagination=info), [row, row])
         self.assertEqual(info, {"pages": 2, "reason": None, "truncated": False})

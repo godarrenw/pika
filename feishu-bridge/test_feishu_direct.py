@@ -231,11 +231,12 @@ class DirectFeishuClientTests(unittest.TestCase):
         response, surge = _json_response({"code": 0, "data": {"message_id": "om_card"}}), feishu_direct._SURGE_URL
         for failure in (TimeoutError(), (502, b""), (503, b""), (504, b"")):
             clock = [10.0]
-            tick = lambda d: clock.__setitem__(0, clock[0] + d)  # noqa: E731
             with (
                 self.subTest(failure=repr(failure)),
                 mock.patch.object(feishu_direct.time, "monotonic", side_effect=lambda: clock[0]),
-                mock.patch.object(feishu_direct.time, "sleep", side_effect=tick),
+                mock.patch.object(
+                    feishu_direct.time, "sleep", side_effect=lambda d: clock.__setitem__(0, clock[0] + d)
+                ),
                 mock.patch.object(feishu_direct.random, "random", return_value=0.5),
                 mock.patch.object(feishu_direct, "fallback_proxy_url", side_effect=[None, surge]) as discover,
                 mock.patch.object(pool_type, "request", side_effect=[failure, response, response]) as request,

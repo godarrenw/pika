@@ -342,7 +342,7 @@ class ParseTests(unittest.TestCase):
         receipt = {"choices": [{"message": {"content": json.dumps(intent)}}]}
         with (
             patch("model_switch.windows.credential", return_value="mock-key") as key,
-            patch("model_switch.urllib.request.build_opener") as build,
+            patch("deepseek_client.urllib.request.build_opener") as build,
         ):
             opener = build.return_value
             opener.open.return_value = io.BytesIO(json.dumps(receipt).encode())

@@ -581,7 +581,7 @@ class _StdlibHTTPSPool:
         body: Optional[bytes],
         timeout: float,
         retry_stale: bool = True,
-    ) -> Tuple[int, bytes]:
+    ) -> Tuple[int, bytes, Dict[str, str]]:
         # Retry once transparently if a pooled keep-alive socket was closed by the server.
         last_exc: Optional[Exception] = None
         for attempt in range(2):
@@ -656,7 +656,7 @@ class _Urllib3Pool:
         headers: Dict[str, str],
         body: Optional[bytes],
         timeout: float,
-    ) -> Tuple[int, bytes]:
+    ) -> Tuple[int, bytes, Any]:
         resp = self._pool.request(
             method,
             self._domain + path,
@@ -686,7 +686,7 @@ class DirectFeishuClient:
         config_dir: Optional[os.PathLike[str] | str] = None,
         proxy_url: Optional[str] = None,
         max_connections: int = 8,
-        transport: Optional[Callable[..., Tuple[int, bytes]]] = None,
+        transport: Optional[Callable[..., Tuple[int, bytes] | Tuple[int, bytes, Any]]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
         clock_fn: Optional[Callable[[], float]] = None,
     ):
@@ -709,6 +709,7 @@ class DirectFeishuClient:
         self._proxy_failure_probe_at = float("-inf")
         self._pools = {}
         self._pool_cls = None
+        self._transports: Dict[str, Callable[..., Tuple[int, bytes] | Tuple[int, bytes, Any]]]
         if transport is not None:
             self._transports = {"direct": transport}
         else:
@@ -1127,11 +1128,6 @@ def reset_default_client() -> None:
         _DEFAULT_CHECKED = False
 
 
-# ---------------------------------------------------------------------------
-# Native lark_oapi.ws.Client long-connection adapter
-# ---------------------------------------------------------------------------
-
-
 def _user_open_id(user_id: Any) -> str:
     if user_id is None:
         return ""
@@ -1466,10 +1462,6 @@ class NativeFeishuWSRunner:
         if self._on_card_action is not None:
             result = self._on_card_action(normalize_card_action_event(data))
         return build_card_action_response(result, lark_module=self._lark)
-
-    @staticmethod
-    def _ignore_event(_data: Any) -> None:
-        pass
 
     def _build_handler(self) -> Any:
         return ws_events.build_event_handler(

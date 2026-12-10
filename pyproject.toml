@@ -5,6 +5,7 @@ line-length = 120
 [tool.ruff.lint]
 # Modules in feishu-bridge/ and tools/ insert the repo root into sys.path before sibling imports.
 ignore = ["E402"]
+extend-select = ["RUF100"]
 
 [tool.mypy]
 python_version = "3.13"
@@ -22,10 +23,6 @@ disable_error_code = ["no-redef", "var-annotated", "annotation-unchecked"]
 [[tool.mypy.overrides]]
 module = ["bridge"]
 disable_error_code = ["attr-defined"]
-
-[[tool.mypy.overrides]]
-module = ["feishu_direct"]
-disable_error_code = ["return-value"]
 
 [[tool.mypy.overrides]]
 module = ["slash_router"]
