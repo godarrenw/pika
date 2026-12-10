@@ -104,6 +104,19 @@ class GeminiDecisionScoreTests(unittest.TestCase):
             with self.subTest(case=idx):
                 self.assertIsNone(schema.parse_score_answer(case))
 
+        self.assertIsNone(
+            schema.parse_score_answer({"probabilities": [0.0, 1.0], "score": 1}, criteria=["a", "b", "c", "d"])
+        )
+        self.assertIsNone(
+            schema.parse_score_answer({"probabilities": {"0": 0.5, "4": 0.5}}, criteria=["a", "b", "c", "d"])
+        )
+        self.assertIsNone(
+            schema.parse_score_answer({"probabilities": [0.2, 0.8], "legend": {"2": "extra"}}, criteria=["a", "b"])
+        )
+        self.assertIsNone(schema.parse_score_answer({"probabilities": [0.2, 0.8], "score": 10**400}))
+        with self.assertRaises(ValueError):
+            schema.build_choice_question("Pick one", {"ok": "A", " ok ": "B"})
+
     def test_parse_decision_answers_mixed_types_and_decide_gemini_multimodal(self):
         img = self.root / "chart.png"
         img.write_bytes(b"\x89PNG\r\n\x1a\nchart")

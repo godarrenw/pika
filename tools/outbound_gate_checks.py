@@ -101,6 +101,15 @@ def _redact(value: str) -> str:
     return "***" if len(value) <= 6 else f"{value[:4]}***"
 
 
+def _sanitize_detail(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    for regex in (_HOME_PATH_RE, _PRIVATE_STATE_RE, _FEISHU_ID_RE, _FEISHU_APP_RE, _SECRET_TOKEN_RE):
+        cleaned = regex.sub(lambda m: _redact(m.group(0)), cleaned)
+    return cleaned
+
+
 def check_files_exist(paths: Sequence[Path]) -> list[DeterministicFinding]:
     """Verify every referenced deliverable or attachment exists as a non-empty regular file."""
     findings: list[DeterministicFinding] = []
@@ -263,7 +272,7 @@ def run_dqg_or_builtin_lint(
             runner = command_runner or subprocess.run
             try:
                 proc = runner(cmd, input=content, capture_output=True, text=True, timeout=10.0, check=False)
-            except FileNotFoundError:
+            except (FileNotFoundError, subprocess.TimeoutExpired):
                 proc = None
             if proc is not None and proc.stdout.strip():
                 try:
@@ -326,7 +335,15 @@ def run_layer1(
         extra_forbidden_terms=extra_forbidden_terms,
         **dqg_kwargs,
     )
-    findings.extend(lint_findings)
+    findings.extend(
+        DeterministicFinding(
+            rule_id=item.rule_id,
+            severity=item.severity,
+            message=item.message,
+            detail=_sanitize_detail(item.detail),
+        )
+        for item in lint_findings
+    )
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     ok = not any(item.severity == "error" for item in findings)
     return Layer1Report(

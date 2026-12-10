@@ -73,14 +73,18 @@ def _sha256_file(path: Path) -> str:
 
 
 @contextmanager
-def _ledger_lock(workspace_dir: Path) -> Iterator[None]:
-    lock_path = workspace_dir / "ledger.lock"
+def ledger_lock(workspace_dir: Path) -> Iterator[None]:
+    """Acquire the per-workspace ledger lock shared across staging, updates, and promotion."""
+    lock_path = Path(workspace_dir).resolve() / "ledger.lock"
     fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "wb") as lock_stream:
         if not stat.S_ISREG(os.fstat(lock_stream.fileno()).st_mode):
             raise ValueError(f"Expected regular lock file at {lock_path}")
         fcntl.flock(lock_stream, fcntl.LOCK_EX)
         yield
+
+
+_ledger_lock = ledger_lock
 
 
 def load_ledger(workspace_dir: Path) -> dict[str, Any]:
@@ -144,12 +148,17 @@ def stage_deliverable(
     deliverable_date: str | None = None,
     gate_result: Mapping[str, Any] | None = None,
     tags: Sequence[str] = (),
+    allow_unapproved: bool = False,
 ) -> DeliveryRecord:
     """Stage finished deliverables under deliverables/ and record metadata in ledger.json."""
     if not title.strip():
         raise ValueError("Deliverable title must be non-empty")
     if content is None and not source_files:
         raise ValueError("Provide either content or source_files to stage a deliverable")
+    if gate_result is not None and not allow_unapproved:
+        decision = str(gate_result.get("decision") or "").strip().upper()
+        if decision and decision != "PASS":
+            raise ValueError(f"Refusing to stage deliverable with outbound gate decision {decision!r}")
 
     root = Path(workspace_dir).resolve()
     manifest = tracks.load_workspace_manifest(root)
@@ -158,7 +167,7 @@ def stage_deliverable(
     if not _DATE_RE.fullmatch(target_date):
         raise ValueError(f"deliverable_date must be YYYY-MM-DD, got {target_date!r}")
 
-    with _ledger_lock(root):
+    with ledger_lock(root):
         ledger_path = root / tracks.LEDGER_FILENAME
         ledger = (
             load_ledger(root)
@@ -171,74 +180,95 @@ def stage_deliverable(
             )
         )
         deliveries: list[dict[str, Any]] = [d for d in ledger.get("deliveries", []) if isinstance(d, dict)]
-        resolved_version = (
-            version.strip() if isinstance(version, str) and version.strip() else _next_version(deliveries, slug)
-        )
-        folder_name = f"{resolved_version}_{slug}"
+        used_dirs = {str(d.get("staged_dir") or "") for d in deliveries}
 
-        if manifest.track == "adhoc":
-            rel_staged_dir = Path("deliverables") / target_date / folder_name
+        def _staged_path(ver: str) -> tuple[str, Path, Path]:
+            fname = f"{ver}_{slug}"
+            rel_dir = (
+                Path("deliverables") / target_date / fname
+                if manifest.track == "adhoc"
+                else Path("deliverables") / fname
+            )
+            return fname, rel_dir, root / rel_dir
+
+        explicit_version = version.strip() if isinstance(version, str) and version.strip() else None
+        if explicit_version is not None:
+            resolved_version = explicit_version
+            folder_name, rel_staged_dir, dest_dir = _staged_path(resolved_version)
+            if dest_dir.exists() or str(rel_staged_dir) in used_dirs:
+                raise FileExistsError(f"Deliverable directory already exists: {rel_staged_dir}")
         else:
-            rel_staged_dir = Path("deliverables") / folder_name
+            ver_num = int(_next_version(deliveries, slug)[1:])
+            while True:
+                resolved_version = f"v{ver_num}"
+                folder_name, rel_staged_dir, dest_dir = _staged_path(resolved_version)
+                if not dest_dir.exists() and str(rel_staged_dir) not in used_dirs:
+                    break
+                ver_num += 1
 
-        dest_dir = root / rel_staged_dir
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = dest_dir.parent / f".staging-{folder_name}-{os.getpid()}"
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=False)
         staged_files: list[StagedFile] = []
-
-        if content is not None:
-            raw_name = (content_filename or f"{slug}.md").strip()
-            safe_name = Path(raw_name).name
-            if not safe_name or safe_name in (".", ".."):
-                raise ValueError(f"Invalid content_filename: {content_filename!r}")
-            out_path = dest_dir / safe_name
-            state_files.atomic_write_bytes(out_path, content.encode("utf-8"), mode=0o644)
-            staged_files.append(
-                StagedFile(
-                    rel_path=safe_name,
-                    sha256=_sha256_file(out_path),
-                    size_bytes=out_path.stat().st_size,
+        try:
+            if content is not None:
+                raw_name = (content_filename or f"{slug}.md").strip()
+                safe_name = Path(raw_name).name
+                if not safe_name or safe_name in (".", ".."):
+                    raise ValueError(f"Invalid content_filename: {content_filename!r}")
+                out_path = staging_dir / safe_name
+                state_files.atomic_write_bytes(out_path, content.encode("utf-8"), mode=0o644)
+                staged_files.append(
+                    StagedFile(
+                        rel_path=safe_name,
+                        sha256=_sha256_file(out_path),
+                        size_bytes=out_path.stat().st_size,
+                    )
                 )
-            )
 
-        seen_names: set[str] = {item.rel_path for item in staged_files}
-        for src_item in source_files:
-            src_path = Path(src_item).expanduser()
-            if src_path.is_symlink():
-                raise ValueError(f"Refusing to stage symlink deliverable: {src_path}")
-            if not src_path.is_file():
-                raise FileNotFoundError(f"Source deliverable file not found: {src_path}")
-            dst_name = src_path.name
-            if dst_name in seen_names:
-                raise ValueError(f"Duplicate filename in delivery batch: {dst_name}")
-            seen_names.add(dst_name)
-            dst_path = dest_dir / dst_name
-            if src_path.resolve() != dst_path.resolve():
+            seen_names: set[str] = {item.rel_path for item in staged_files}
+            for src_item in source_files:
+                src_path = Path(src_item).expanduser()
+                if src_path.is_symlink():
+                    raise ValueError(f"Refusing to stage symlink deliverable: {src_path}")
+                if not src_path.is_file():
+                    raise FileNotFoundError(f"Source deliverable file not found: {src_path}")
+                dst_name = src_path.name
+                if dst_name in seen_names:
+                    raise ValueError(f"Duplicate filename in delivery batch: {dst_name}")
+                seen_names.add(dst_name)
+                dst_path = staging_dir / dst_name
                 shutil.copy2(src_path, dst_path)
-            staged_files.append(
-                StagedFile(
-                    rel_path=dst_name,
-                    sha256=_sha256_file(dst_path),
-                    size_bytes=dst_path.stat().st_size,
+                staged_files.append(
+                    StagedFile(
+                        rel_path=dst_name,
+                        sha256=_sha256_file(dst_path),
+                        size_bytes=dst_path.stat().st_size,
+                    )
                 )
-            )
 
-        base_id = f"{target_date}-{folder_name}" if manifest.track == "adhoc" else folder_name
-        delivery_id = _unique_delivery_id(deliveries, base_id)
-        now_iso = starter.utc_now_iso()
-        record = DeliveryRecord(
-            delivery_id=delivery_id,
-            title=title.strip(),
-            slug=slug,
-            version=resolved_version,
-            track=manifest.track,
-            summary=summary.strip(),
-            staged_dir=str(rel_staged_dir),
-            created_at=now_iso,
-            files=tuple(staged_files),
-            tags=tuple(t.strip() for t in tags if t.strip()),
-            gate_decision=str(gate_result.get("decision") or "") if gate_result else "",
-            gate_stopped_at=str(gate_result.get("stopped_at") or "") if gate_result else "",
-        )
+            base_id = f"{target_date}-{folder_name}" if manifest.track == "adhoc" else folder_name
+            delivery_id = _unique_delivery_id(deliveries, base_id)
+            now_iso = starter.utc_now_iso()
+            record = DeliveryRecord(
+                delivery_id=delivery_id,
+                title=title.strip(),
+                slug=slug,
+                version=resolved_version,
+                track=manifest.track,
+                summary=summary.strip(),
+                staged_dir=str(rel_staged_dir),
+                created_at=now_iso,
+                files=tuple(staged_files),
+                tags=tuple(t.strip() for t in tags if t.strip()),
+                gate_decision=str(gate_result.get("decision") or "") if gate_result else "",
+                gate_stopped_at=str(gate_result.get("stopped_at") or "") if gate_result else "",
+            )
+            staging_dir.rename(dest_dir)
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
         deliveries.append(record.to_dict())
         ledger["deliveries"] = deliveries
         ledger["updated_at"] = now_iso
@@ -253,7 +283,7 @@ def update_delivery_post_status(
 ) -> dict[str, Any]:
     """Attach post-delivery archive and check status onto a delivery ledger record."""
     root = Path(workspace_dir).resolve()
-    with _ledger_lock(root):
+    with ledger_lock(root):
         ledger = load_ledger(root)
         deliveries = [dict(d) for d in ledger.get("deliveries", []) if isinstance(d, dict)]
         matched: dict[str, Any] | None = None

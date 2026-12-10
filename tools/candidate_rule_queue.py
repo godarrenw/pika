@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 from typing import Any
 
 if __package__:
@@ -76,17 +80,24 @@ def _make_candidate_id(summary: str, scope: str) -> str:
     return f"C_{digest}"
 
 
-def upsert_candidate_rules(
-    corrections: Sequence[CorrectionRecord],
-    candidates_path: Path,
-    *,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Upsert corrections into a doc-quality-gate compatible candidate_rules.json pool."""
-    if not corrections:
-        return {"candidates_path": str(candidates_path), "added": 0, "merged": 0, "total": 0}
+@contextmanager
+def _candidates_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.parent / f".{path.name}.lock"
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "wb") as lock_stream:
+        if not stat.S_ISREG(os.fstat(lock_stream.fileno()).st_mode):
+            raise ValueError(f"Expected regular lock file at {lock_path}")
+        fcntl.flock(lock_stream, fcntl.LOCK_EX)
+        yield
 
-    path = Path(candidates_path).resolve()
+
+def _merge_candidate_records(
+    corrections: Sequence[CorrectionRecord],
+    path: Path,
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
     if path.is_file():
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -154,6 +165,23 @@ def upsert_candidate_rules(
         path.parent.mkdir(parents=True, exist_ok=True)
         state_files.atomic_write_json(path, store)
     return {"candidates_path": str(path), "added": added, "merged": merged, "total": len(existing_list)}
+
+
+def upsert_candidate_rules(
+    corrections: Sequence[CorrectionRecord],
+    candidates_path: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Upsert corrections into a doc-quality-gate compatible candidate_rules.json pool."""
+    if not corrections:
+        return {"candidates_path": str(candidates_path), "added": 0, "merged": 0, "total": 0}
+
+    path = Path(candidates_path).resolve()
+    if dry_run:
+        return _merge_candidate_records(corrections, path, dry_run=True)
+    with _candidates_lock(path):
+        return _merge_candidate_records(corrections, path, dry_run=False)
 
 
 def load_corrections_file(path: Path) -> list[CorrectionRecord]:

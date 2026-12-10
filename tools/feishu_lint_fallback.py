@@ -147,7 +147,7 @@ def run_builtin_feishu_checks(
                     rule_id="L1_UNCLOSED_BOLD",
                     severity="error",
                     message=f"Unclosed Markdown bold marker '**' on line {idx + 1}.",
-                    detail=line[:80],
+                    detail="",
                 )
             )
     if fence_marker:
@@ -161,9 +161,26 @@ def run_builtin_feishu_checks(
 
     if surface == "card":
         split_cells = getattr(feishu_md, "table_cells", None)
+        table_fence = ""
         idx = 0
-        while idx + 1 < len(lines):
-            if "|" in lines[idx] and "|" in lines[idx + 1]:
+        while idx < len(lines):
+            fence_match = _FENCE_RE.fullmatch(lines[idx])
+            if fence_match:
+                if not table_fence:
+                    table_fence = fence_match[1]
+                elif fence_match[1].startswith(table_fence) and not fence_match[2].strip():
+                    table_fence = ""
+                idx += 1
+                continue
+            if table_fence:
+                idx += 1
+                continue
+            if (
+                idx + 1 < len(lines)
+                and "|" in lines[idx]
+                and "|" in lines[idx + 1]
+                and not _FENCE_RE.fullmatch(lines[idx + 1])
+            ):
                 sep_cells = (
                     split_cells(lines[idx + 1])
                     if split_cells

@@ -61,9 +61,16 @@ def _is_safe_extra_temp_path(resolved: Path, workspace_root: Path) -> bool:
         return False
     for name in _PROTECTED_WORKSPACE_PATHS:
         protected = (workspace_root / name).resolve()
-        if resolved == protected or protected.is_relative_to(resolved):
+        if resolved == protected or protected.is_relative_to(resolved) or resolved.is_relative_to(protected):
             return False
     return True
+
+
+def _run_step(name: str, fn: Callable[[], StepResult]) -> StepResult:
+    try:
+        return fn()
+    except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError, ValueError, RuntimeError) as exc:
+        return StepResult(name, False, "failed", f"{type(exc).__name__}: {exc}", {})
 
 
 @dataclass(frozen=True)
@@ -150,7 +157,7 @@ def cleanup_and_static_check(
     doc_errors: list[str] = []
     glossary_path = workspace_root / "rules" / "glossary.json"
     precedents_path = workspace_root / "rules" / "precedents.json"
-    for src_path, rel_path in cloud_archive.staged_files(workspace_root, delivery):
+    for src_path, rel_path, _ in cloud_archive.staged_files(workspace_root, delivery):
         if src_path.suffix.lower() not in (".md", ".markdown", ".xml", ".txt") or not src_path.is_file():
             continue
         content = src_path.read_text(encoding="utf-8", errors="replace")
@@ -201,6 +208,7 @@ def run_post_delivery(
     candidates_path: Path | None = None,
     dry_run: bool = False,
     strict_hygiene: bool = False,
+    allow_unapproved: bool = False,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ruff_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     dqg_kwargs: dict[str, Any] | None = None,
@@ -209,34 +217,46 @@ def run_post_delivery(
     root = Path(workspace_dir).resolve()
     manifest = tracks.load_workspace_manifest(root)
     delivery = ledger_mod.get_delivery(root, delivery_id)
+    gate_decision = str(delivery.get("gate_decision") or "").strip().upper()
+    if gate_decision and gate_decision != "PASS" and not allow_unapproved:
+        raise ValueError(f"Refusing post-delivery archive for unapproved gate_decision={gate_decision!r}")
 
-    feishu_res = sync_feishu_drive(
-        root,
-        manifest,
-        delivery,
-        feishu_folder_token=feishu_folder_token,
-        feishu_profile=feishu_profile,
-        lark_cli_bin=lark_cli_bin,
-        dry_run=dry_run,
-        require_feishu=require_feishu,
-        command_runner=command_runner,
+    feishu_res = _run_step(
+        "feishu_drive",
+        lambda: sync_feishu_drive(
+            root,
+            manifest,
+            delivery,
+            feishu_folder_token=feishu_folder_token,
+            feishu_profile=feishu_profile,
+            lark_cli_bin=lark_cli_bin,
+            dry_run=dry_run,
+            require_feishu=require_feishu,
+            command_runner=command_runner,
+        ),
     )
-    gdrive_res = sync_gdrive_mirror(
-        root,
-        manifest,
-        delivery,
-        gdrive_root=gdrive_root,
-        create_gdrive_root=create_gdrive_root,
-        dry_run=dry_run,
+    gdrive_res = _run_step(
+        "gdrive_mirror",
+        lambda: sync_gdrive_mirror(
+            root,
+            manifest,
+            delivery,
+            gdrive_root=gdrive_root,
+            create_gdrive_root=create_gdrive_root,
+            dry_run=dry_run,
+        ),
     )
-    checks_res = cleanup_and_static_check(
-        root,
-        delivery,
-        temp_paths=temp_paths,
-        dry_run=dry_run,
-        strict_hygiene=strict_hygiene,
-        dqg_kwargs=dqg_kwargs,
-        ruff_runner=ruff_runner,
+    checks_res = _run_step(
+        "cleanup_and_checks",
+        lambda: cleanup_and_static_check(
+            root,
+            delivery,
+            temp_paths=temp_paths,
+            dry_run=dry_run,
+            strict_hygiene=strict_hygiene,
+            dqg_kwargs=dqg_kwargs,
+            ruff_runner=ruff_runner,
+        ),
     )
 
     resolved_cand_path = (
@@ -249,14 +269,18 @@ def run_post_delivery(
         )
     )
     if corrections:
-        distill_data = cand_queue.upsert_candidate_rules(corrections, resolved_cand_path, dry_run=dry_run)
-        distill_res = StepResult(
-            name="candidate_rules",
-            ok=True,
-            status="dry_run" if dry_run else "ok",
-            detail=f"Added {distill_data['added']}, merged {distill_data['merged']} candidate rule(s)",
-            data=distill_data,
-        )
+
+        def _distill() -> StepResult:
+            distill_data = cand_queue.upsert_candidate_rules(corrections, resolved_cand_path, dry_run=dry_run)
+            return StepResult(
+                name="candidate_rules",
+                ok=True,
+                status="dry_run" if dry_run else "ok",
+                detail=f"Added {distill_data['added']}, merged {distill_data['merged']} candidate rule(s)",
+                data=distill_data,
+            )
+
+        distill_res = _run_step("candidate_rules", _distill)
     else:
         distill_res = StepResult("candidate_rules", True, "skipped", "No post-delivery corrections provided", {})
 
@@ -270,18 +294,22 @@ def run_post_delivery(
     if dry_run:
         ledger_res = StepResult("ledger_update", True, "dry_run", "Skipped ledger write in dry-run mode", {})
     else:
-        ledger_mod.update_delivery_post_status(
-            root,
-            delivery_id,
-            {
-                "completed_at": completed_at,
-                "feishu_drive": feishu_res.to_dict(),
-                "gdrive_mirror": gdrive_res.to_dict(),
-                "cleanup_and_checks": checks_res.to_dict(),
-                "candidate_rules": distill_res.to_dict(),
-            },
-        )
-        ledger_res = StepResult("ledger_update", True, "ok", "Updated ledger.json with archive status", {})
+
+        def _update_ledger() -> StepResult:
+            ledger_mod.update_delivery_post_status(
+                root,
+                delivery_id,
+                {
+                    "completed_at": completed_at,
+                    "feishu_drive": feishu_res.to_dict(),
+                    "gdrive_mirror": gdrive_res.to_dict(),
+                    "cleanup_and_checks": checks_res.to_dict(),
+                    "candidate_rules": distill_res.to_dict(),
+                },
+            )
+            return StepResult("ledger_update", True, "ok", "Updated ledger.json with archive status", {})
+
+        ledger_res = _run_step("ledger_update", _update_ledger)
 
     steps = {**prelim_steps, "ledger_update": ledger_res}
     issues = tuple(f"[{step.name}] {step.detail}" for step in steps.values() if not step.ok)

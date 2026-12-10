@@ -187,6 +187,7 @@ class OutboundGateTests(unittest.TestCase):
             res_rej = gate.run_outbound_gate(
                 gate.OutboundArtifact(content="初步草稿", track="project", rework_count=rework),
                 decide_fn=fail_decide,
+                dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
             )
             self.assertEqual(res_rej.decision, "REJECT")
             self.assertEqual(res_rej.stopped_at, "layer2_gemini_decision")
@@ -196,6 +197,7 @@ class OutboundGateTests(unittest.TestCase):
         res_max = gate.run_outbound_gate(
             gate.OutboundArtifact(content="初步草稿", track="project", rework_count=2),
             decide_fn=fail_decide,
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
         )
         self.assertEqual(res_max.decision, "ESCALATE")
         self.assertEqual(res_max.stopped_at, "layer3_escalation")
@@ -285,6 +287,102 @@ class OutboundGateTests(unittest.TestCase):
     def test_cli_check_blocks_layer1_failure_with_nonzero_exit(self):
         rc = gate.main(["check", "--content", "包含禁用词兜底", "--track", "adhoc", "--json"])
         self.assertEqual(rc, 1)
+
+    def test_coderabbit_gate_edge_cases_and_media_guard(self):
+        with self.assertRaises(ValueError):
+            gate.GateThresholds(score_pass_min=0.75, score_reject_max=0.80)
+        with self.assertRaises(ValueError):
+            gate.GateThresholds(noul_pass_min=0.50, noul_reject_max=0.50)
+        with self.assertRaises(ValueError):
+            gate.GateThresholds(max_rework_attempts=3)
+        with self.assertRaises(ValueError):
+            gate.OutboundArtifact(content="ok", rework_count=-1)
+
+        # JSON boolean expect=False must invert noul probability; duplicate base IDs must raise.
+        proj_dir = self.root / "proj-rules-edge"
+        tracks.init_project_workspace(proj_dir, name="Rules Edge", init_git=False)
+        rules_file = proj_dir / "rules" / "project_rules.json"
+        rules = json.loads(rules_file.read_text(encoding="utf-8"))
+        rules["noul_checks"] = [{"id": "has_jargon", "instructions": "Contains unexplained jargon?", "expect": False}]
+        state_files.atomic_write_json(rules_file, rules)
+
+        res_inv = gate.run_outbound_gate(
+            gate.OutboundArtifact(content="结论：一切正常。", workspace_dir=proj_dir),
+            decide_fn=lambda _s, qs: {
+                "answers": {
+                    **_all_passing_answers(qs),
+                    "has_jargon": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                }
+            },
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+        )
+        self.assertEqual(res_inv.decision, "REJECT")
+
+        rules["noul_checks"].append({"id": "grounded_facts", "instructions": "override attempt", "expect": True})
+        state_files.atomic_write_json(rules_file, rules)
+        with self.assertRaises(ValueError):
+            gate.run_outbound_gate(
+                gate.OutboundArtifact(content="结论：正常。", workspace_dir=proj_dir),
+                decide_fn=lambda _s, qs: {"answers": _all_passing_answers(qs)},
+                dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+            )
+
+        # REJECT + GRAY must escalate immediately instead of requesting rework.
+        res_mixed = gate.run_outbound_gate(
+            gate.OutboundArtifact(content="草稿内容。", track="adhoc", rework_count=0),
+            decide_fn=lambda _s, _qs: {
+                "answers": {
+                    "answers_request": {"type": "noul", "noul": 0.10},
+                    "grounded_facts": {"type": "noul", "noul": 0.55},
+                    "clean_readable_prose": {"type": "noul", "noul": 0.92},
+                }
+            },
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+        )
+        self.assertEqual(res_mixed.decision, "ESCALATE")
+        assert res_mixed.escalation is not None
+        self.assertIn("gray_zone_dispute", res_mixed.escalation.escalation_reasons)
+
+        # Unsupported or oversized attachment must escalate and never pass visual_alignment.
+        bad_media = self.root / "model.bin"
+        bad_media.write_bytes(b"binary-data")
+        res_media = gate.run_outbound_gate(
+            gate.OutboundArtifact(content="附图说明。", track="adhoc", media_paths=(bad_media,)),
+            decide_fn=lambda _s, qs: {"answers": _all_passing_answers(qs)},
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+        )
+        self.assertEqual(res_media.decision, "ESCALATE")
+        assert res_media.escalation is not None
+        self.assertIn("model.bin", res_media.escalation.summary_markdown)
+
+        # Card table inside fenced code block is ignored; unclosed bold does not leak secrets; CLI timeout falls back.
+        fenced = "说明：\n\n```markdown\n| A | B | C | D |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |\n```\n"
+        res_fenced = gate.run_outbound_gate(
+            gate.OutboundArtifact(content=fenced, surface="card", track="adhoc"),
+            decide_fn=lambda _s, qs: {"answers": _all_passing_answers(qs)},
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+        )
+        self.assertEqual(res_fenced.decision, "PASS")
+
+        secret_line = "**unclosed bold sk-" + "9999999999999999999999"
+        res_bold = gate.run_outbound_gate(
+            gate.OutboundArtifact(content=secret_line),
+            decide_fn=lambda _s, qs: {"answers": _all_passing_answers(qs)},
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+        )
+        self.assertEqual(res_bold.decision, "REJECT")
+        self.assertNotIn("9999999999999999", str(res_bold.to_dict()))
+
+        def timeout_cli(cmd, **_kw):
+            raise subprocess.TimeoutExpired(cmd, 10.0)
+
+        res_timeout = gate.run_outbound_gate(
+            gate.OutboundArtifact(content="结论：一切正常。", track="adhoc"),
+            decide_fn=lambda _s, qs: {"answers": _all_passing_answers(qs)},
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": "dqg", "command_runner": timeout_cli},
+        )
+        self.assertEqual(res_timeout.decision, "PASS")
+        self.assertEqual(res_timeout.layer1.dqg_backend, "builtin_feishu_markdown")
 
 
 if __name__ == "__main__":

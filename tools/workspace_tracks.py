@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,6 +26,18 @@ LEDGER_FILENAME = "ledger.json"
 STARTER_FILENAME = "STARTER_RULES.md"
 PREFERENCES_FILENAME = "preferences.json"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_GIT_REPO_ENV_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_SUPER_PREFIX",
+    }
+)
 CONTROL_NAMES = frozenset(
     {
         MANIFEST_FILENAME,
@@ -162,6 +175,13 @@ def init_adhoc_workspace(
     target_date = date_str or starter.utc_today_str()
     if not _DATE_RE.fullmatch(target_date):
         raise ValueError(f"date_str must be YYYY-MM-DD, got {target_date!r}")
+    if (root / MANIFEST_FILENAME).exists():
+        existing = load_workspace_manifest(root)
+        if existing.track != "adhoc":
+            raise FileExistsError(f"Workspace is already initialized as {existing.track!r}: {root}")
+        (root / "deliverables" / target_date).mkdir(parents=True, exist_ok=True)
+        (root / "tmp").mkdir(parents=True, exist_ok=True)
+        return existing
 
     slug = slugify(name)
     mapping = cloud_mapping or CloudMapping(
@@ -198,11 +218,17 @@ def init_adhoc_workspace(
     return manifest
 
 
+def _clean_git_env() -> dict[str, str]:
+    return {key: val for key, val in os.environ.items() if key not in _GIT_REPO_ENV_VARS}
+
+
 def _init_git_repo(root: Path, *, initial_commit: bool) -> bool:
+    git_env = _clean_git_env()
     if not (root / ".git").exists():
         proc = subprocess.run(
             ["git", "init", "-q"],
             cwd=root,
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=15.0,
@@ -210,7 +236,14 @@ def _init_git_repo(root: Path, *, initial_commit: bool) -> bool:
         if proc.returncode != 0:
             raise RuntimeError(f"git init failed: {proc.stderr.strip()}")
     if initial_commit:
-        add_proc = subprocess.run(["git", "add", "."], cwd=root, capture_output=True, text=True, timeout=15.0)
+        add_proc = subprocess.run(
+            ["git", "add", "."],
+            cwd=root,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
         if add_proc.returncode != 0:
             raise RuntimeError(f"git add failed: {add_proc.stderr.strip()}")
         commit_proc = subprocess.run(
@@ -227,6 +260,7 @@ def _init_git_repo(root: Path, *, initial_commit: bool) -> bool:
                 "chore: initialize project workspace",
             ],
             cwd=root,
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=15.0,
@@ -251,6 +285,12 @@ def init_project_workspace(
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Project name must be non-empty")
     root = Path(root_dir).resolve()
+    if (
+        (root / MANIFEST_FILENAME).exists()
+        or (root / LEDGER_FILENAME).exists()
+        or (root / "rules" / "project_rules.json").exists()
+    ):
+        raise FileExistsError(f"Project workspace is already initialized: {root}")
     resolved_slug = slugify(slug or name)
     mapping = cloud_mapping or CloudMapping(
         feishu_path=f"Projects/{resolved_slug}",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
@@ -11,8 +12,14 @@ import tempfile
 import unittest
 
 if __package__:
-    from . import delivery_ledger as ledger_mod, post_delivery as post, workspace_tracks as tracks
+    from . import (
+        candidate_rule_queue as cand_queue,
+        delivery_ledger as ledger_mod,
+        post_delivery as post,
+        workspace_tracks as tracks,
+    )
 else:
+    import candidate_rule_queue as cand_queue
     import delivery_ledger as ledger_mod
     import post_delivery as post
     import workspace_tracks as tracks
@@ -98,8 +105,11 @@ class PostDeliveryTests(unittest.TestCase):
 
         feishu_cmds: list[list[str]] = []
 
-        def fake_lark(cmd, **_kwargs):
+        feishu_cwds: list[str] = []
+
+        def fake_lark(cmd, **kwargs):
             feishu_cmds.append(list(cmd))
+            feishu_cwds.append(str(kwargs.get("cwd") or ""))
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -112,6 +122,7 @@ class PostDeliveryTests(unittest.TestCase):
             rec.delivery_id,
             gdrive_root=gdrive,
             temp_paths=(outside_file,),
+            candidates_path=proj / "rules" / "candidate_rules.json",
             corrections=(
                 post.CorrectionRecord(
                     source_doc="Status Brief",
@@ -126,16 +137,21 @@ class PostDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(dry.status, "silent")
         self.assertIn("--dry-run", feishu_cmds[0])
+        self.assertEqual(feishu_cmds[0][feishu_cmds[0].index("--file") + 1], rec.files[0].rel_path)
+        self.assertEqual(feishu_cwds[0], str((proj / rec.staged_dir).resolve()))
         self.assertTrue((proj / "tmp" / "scratch.txt").is_file())
         self.assertFalse((gdrive / "Archive" / "Demo").exists())
         self.assertTrue(outside_file.is_file())
 
         feishu_cmds.clear()
+        feishu_cwds.clear()
+        protected_sub = proj / "deliverables" / rec.staged_dir.split("/", 1)[1]
         future = post.launch_post_delivery_background(
             proj,
             rec.delivery_id,
             gdrive_root=gdrive,
-            temp_paths=(outside_file, proj),
+            temp_paths=(outside_file, proj, protected_sub),
+            candidates_path=proj / "rules" / "candidate_rules.json",
             corrections=(
                 post.CorrectionRecord(
                     source_doc="Status Brief",
@@ -153,12 +169,16 @@ class PostDeliveryTests(unittest.TestCase):
         self.assertEqual(report.status, "silent")
         self.assertIn("--as", feishu_cmds[0])
         self.assertEqual(feishu_cmds[0][feishu_cmds[0].index("--as") + 1], "bot")
+        self.assertEqual(feishu_cmds[0][feishu_cmds[0].index("--file") + 1], rec.files[0].rel_path)
+        self.assertEqual(feishu_cwds[0], str((proj / rec.staged_dir).resolve()))
         self.assertFalse((proj / "tmp" / "scratch.txt").exists())
         self.assertTrue(outside_file.is_file())
         self.assertTrue((proj / "deliverables").is_dir())
+        self.assertTrue(protected_sub.is_dir())
         rejected_temps = report.steps["cleanup_and_checks"].data["rejected_temp_paths"]
         self.assertIn(str(outside_file), rejected_temps)
         self.assertIn(str(proj), rejected_temps)
+        self.assertIn(str(protected_sub), rejected_temps)
 
         mirrored = gdrive / "Archive" / "Demo" / rec.delivery_id / rec.files[0].rel_path
         self.assertTrue(mirrored.is_file())
@@ -273,6 +293,72 @@ class PostDeliveryTests(unittest.TestCase):
             ]
         )
         self.assertEqual(rc, 0)
+
+    def test_coderabbit_hardening_duplicate_version_timeout_lock_and_traversal(self):
+        proj = self.root / "proj-hard"
+        tracks.init_project_workspace(
+            proj,
+            name="Hardening",
+            cloud_mapping=tracks.CloudMapping(feishu_folder_token="fld_hard", gdrive_rel_path="Archive/Hard"),
+            init_git=False,
+        )
+        first = ledger_mod.stage_deliverable(
+            proj, title="Brief", summary="first", content="结论：第一版。\n", version="v1"
+        )
+        with self.assertRaises(FileExistsError):
+            ledger_mod.stage_deliverable(proj, title="Brief", summary="dup", content="结论：覆盖。\n", version="v1")
+        self.assertEqual(
+            (proj / first.staged_dir / first.files[0].rel_path).read_text(encoding="utf-8"), "结论：第一版。\n"
+        )
+
+        gdrive = self.root / "gdrive-hard"
+        gdrive.mkdir()
+
+        def timeout_lark(cmd, **_kwargs):
+            raise subprocess.TimeoutExpired(cmd, 60.0)
+
+        timeout_report = post.run_post_delivery(
+            proj,
+            first.delivery_id,
+            gdrive_root=gdrive,
+            command_runner=timeout_lark,
+            dqg_kwargs={"prefer_python_api": False, "dqg_bin": ""},
+        )
+        self.assertEqual(timeout_report.status, "alert")
+        self.assertEqual(timeout_report.steps["feishu_drive"].status, "failed")
+        self.assertEqual(timeout_report.steps["gdrive_mirror"].status, "ok")
+        self.assertEqual(timeout_report.steps["ledger_update"].status, "ok")
+
+        # Traversal gdrive_rel_path must fail cleanly instead of escaping gdrive_root.
+        proj_esc = self.root / "proj-esc"
+        tracks.init_project_workspace(
+            proj_esc,
+            name="Escape",
+            cloud_mapping=tracks.CloudMapping(gdrive_rel_path="../../outside"),
+            init_git=False,
+        )
+        rec_esc = ledger_mod.stage_deliverable(proj_esc, title="Doc", summary="esc", content="结论：正常。\n")
+        esc_report = post.run_post_delivery(proj_esc, rec_esc.delivery_id, gdrive_root=gdrive)
+        self.assertEqual(esc_report.status, "alert")
+        self.assertEqual(esc_report.steps["gdrive_mirror"].status, "failed")
+
+        # Concurrent candidate rule upserts under lock preserve both rules.
+        cand_path = self.root / "concurrent_candidates.json"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                cand_queue.upsert_candidate_rules,
+                [post.CorrectionRecord(source_doc="d1", feedback_text="规则甲：保持简洁。")],
+                cand_path,
+            )
+            f2 = pool.submit(
+                cand_queue.upsert_candidate_rules,
+                [post.CorrectionRecord(source_doc="d2", feedback_text="规则乙：先写结论。")],
+                cand_path,
+            )
+            f1.result(timeout=5.0)
+            f2.result(timeout=5.0)
+        saved = json.loads(cand_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["candidates"]), 2)
 
 
 if __name__ == "__main__":

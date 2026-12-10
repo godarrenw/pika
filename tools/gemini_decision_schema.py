@@ -49,8 +49,21 @@ DecisionAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer
 def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
+
+
+def _parse_nonneg_int_key(raw_key: Any) -> int | None:
+    if isinstance(raw_key, bool):
+        return None
+    if isinstance(raw_key, int):
+        return raw_key if raw_key >= 0 else None
+    if isinstance(raw_key, str) and raw_key.isascii() and raw_key.isdigit():
+        return int(raw_key)
+    return None
 
 
 def _valid_prob(value: Any) -> float | None:
@@ -114,7 +127,10 @@ def build_choice_question(instructions: str, criteria: Mapping[str, str]) -> dic
     for key, desc in criteria.items():
         if not isinstance(key, str) or not key.strip() or not isinstance(desc, str) or not desc.strip():
             raise ValueError("choice criteria keys and descriptions must be non-empty strings")
-        cleaned[key.strip()] = desc.strip()
+        norm_key = key.strip()
+        if norm_key in cleaned:
+            raise ValueError(f"duplicate choice criteria key after stripping: {norm_key!r}")
+        cleaned[norm_key] = desc.strip()
     return {"type": "choice", "instructions": text, "criteria": cleaned}
 
 
@@ -211,14 +227,9 @@ def _parse_legend(raw_legend: Any, criteria: Sequence[str] | None, num_levels: i
             legend[idx] = str(label)
     if isinstance(raw_legend, Mapping):
         for raw_key, raw_val in raw_legend.items():
-            if isinstance(raw_key, bool):
-                continue
-            try:
-                idx = int(raw_key)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= idx < num_levels and isinstance(raw_val, str):
-                legend[idx] = raw_val
+            legend_idx = _parse_nonneg_int_key(raw_key)
+            if legend_idx is not None and 0 <= legend_idx < num_levels and isinstance(raw_val, str):
+                legend[legend_idx] = raw_val
     return legend
 
 
@@ -230,6 +241,8 @@ def parse_score_answer(
     """Parse a score answer entry, supporting both REST dict and SDK list probability formats."""
     if not isinstance(answer, Mapping):
         return None
+    if criteria is not None and not (SCORE_MIN_LEVELS <= len(criteria) <= SCORE_MAX_LEVELS):
+        return None
     raw_probs = answer.get("probabilities")
     raw_legend = answer.get("legend")
     ordered_probs: list[float]
@@ -237,30 +250,36 @@ def parse_score_answer(
     if isinstance(raw_probs, Mapping):
         parsed_map: dict[int, float] = {}
         for raw_key, raw_val in raw_probs.items():
-            if isinstance(raw_key, bool):
-                return None
-            try:
-                idx = int(raw_key)
-            except (TypeError, ValueError):
-                return None
+            idx = _parse_nonneg_int_key(raw_key)
             prob = _valid_prob(raw_val)
-            if idx < 0 or idx >= SCORE_MAX_LEVELS or prob is None:
+            if idx is None or idx >= SCORE_MAX_LEVELS or prob is None:
+                return None
+            if criteria is not None and idx >= len(criteria):
                 return None
             parsed_map[idx] = prob
         if not parsed_map:
             return None
-        legend_max = (
-            max((int(k) for k in raw_legend if not isinstance(k, bool) and str(k).isdigit()), default=-1)
-            if isinstance(raw_legend, Mapping)
-            else -1
-        )
-        num_levels = max(max(parsed_map) + 1, legend_max + 1, len(criteria) if criteria else 0)
+        legend_max = -1
+        if isinstance(raw_legend, Mapping):
+            for raw_key in raw_legend:
+                idx = _parse_nonneg_int_key(raw_key)
+                if idx is None or (criteria is not None and idx >= len(criteria)):
+                    return None
+                legend_max = max(legend_max, idx)
+        num_levels = len(criteria) if criteria is not None else max(max(parsed_map) + 1, legend_max + 1)
         if not (SCORE_MIN_LEVELS <= num_levels <= SCORE_MAX_LEVELS):
             return None
         ordered_probs = [parsed_map.get(i, 0.0) for i in range(num_levels)]
     elif isinstance(raw_probs, Sequence) and not isinstance(raw_probs, (str, bytes, bytearray)):
         if not (SCORE_MIN_LEVELS <= len(raw_probs) <= SCORE_MAX_LEVELS):
             return None
+        if criteria is not None and len(raw_probs) != len(criteria):
+            return None
+        if isinstance(raw_legend, Mapping):
+            for raw_key in raw_legend:
+                idx = _parse_nonneg_int_key(raw_key)
+                if idx is None or idx >= len(raw_probs):
+                    return None
         ordered_probs = []
         for raw_val in raw_probs:
             prob = _valid_prob(raw_val)

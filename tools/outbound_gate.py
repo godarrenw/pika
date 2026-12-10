@@ -68,6 +68,18 @@ def _load_workspace_context(
     return resolved_track, project_rules, glossary_path, precedents_path
 
 
+def _parse_expect_flag(raw: Any) -> Literal["true", "false"]:
+    if raw is None:
+        return "true"
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("true", "false"):
+            return "true" if cleaned == "true" else "false"
+    raise ValueError(f"Unsupported noul expect value: {raw!r}")
+
+
 def build_layer2_questions(
     artifact: OutboundArtifact,
     *,
@@ -77,6 +89,7 @@ def build_layer2_questions(
     """Assemble track-appropriate Layer 2 noul and score questions."""
     api_questions: dict[str, dict[str, Any]] = {}
     meta: dict[str, dict[str, Any]] = {}
+    seen_ids: set[str] = set()
 
     noul_specs: list[Mapping[str, Any]] = [*starter.BASE_NOUL_CHECKS]
     if artifact.media_paths:
@@ -91,8 +104,11 @@ def build_layer2_questions(
         qid = str(item.get("id") or "").strip()
         instr = str(item.get("instructions") or "").strip()
         if qid and instr:
+            if qid in seen_ids:
+                raise ValueError(f"Duplicate Layer 2 question ID: {qid}")
+            seen_ids.add(qid)
             api_questions[qid] = schema.build_noul_question(instr)
-            meta[qid] = {"type": "noul", "expect": str(item.get("expect") or "true").lower(), "instructions": instr}
+            meta[qid] = {"type": "noul", "expect": _parse_expect_flag(item.get("expect")), "instructions": instr}
 
     if resolved_track == "project":
         raw_rubrics = project_rules.get("score_rubrics") if isinstance(project_rules, Mapping) else None
@@ -106,6 +122,9 @@ def build_layer2_questions(
             instr = str(item.get("instructions") or "").strip()
             criteria = item.get("criteria")
             if qid and instr and criteria:
+                if qid in seen_ids:
+                    raise ValueError(f"Duplicate Layer 2 question ID: {qid}")
+                seen_ids.add(qid)
                 qspec = schema.build_score_question(instr, criteria)
                 api_questions[qid] = qspec
                 meta[qid] = {"type": "score", "instructions": instr, "criteria": qspec["criteria"]}
@@ -211,6 +230,7 @@ def _invoke_decide_fn(
     *,
     media_parts: Sequence[Path],
     timeout: float,
+    diagnostic_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any] | None:
     params = inspect.signature(decide_fn).parameters
     accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -219,86 +239,18 @@ def _invoke_decide_fn(
         kwargs["media_parts"] = list(media_parts)
     if accepts_kwargs or "timeout" in params:
         kwargs["timeout"] = timeout
+    if (accepts_kwargs or "diagnostic_fn" in params) and diagnostic_fn is not None:
+        kwargs["diagnostic_fn"] = diagnostic_fn
     return decide_fn(state, questions, **kwargs)
 
 
-def _build_escalation_verdict(
-    *,
-    gray_items: Sequence[QuestionEvaluation],
-    rejected_items: Sequence[QuestionEvaluation],
-    risk_signals: Sequence[checks.RiskSignal],
-    rework_count: int,
-    rework_limit_reached: bool,
-    api_unavailable: bool,
-) -> EscalationVerdict:
-    red_flags: list[RedFlag] = []
-    reasons: list[str] = []
-
-    if api_unavailable:
-        reasons.append("layer2_api_unavailable")
-        red_flags.append(
-            RedFlag(
-                kind="api_unavailable",
-                item_id="gemini-decision-1",
-                summary="Layer 2 decision service unavailable or returned invalid payload",
-                detail="Escalate to heavy model review or manual inspection.",
-            )
-        )
-    if risk_signals:
-        reasons.append("high_risk_signal")
-        red_flags.extend(
-            RedFlag(
-                kind="high_risk",
-                item_id=sig.category,
-                summary=f"High-risk signal ({sig.category}): {sig.trigger}",
-                detail=sig.description,
-            )
-            for sig in risk_signals
-        )
-    if rejected_items:
-        reasons.append("rework_limit_reached" if rework_limit_reached else "quality_failure")
-        flag_kind: Literal["rework_limit", "gray_zone"] = "rework_limit" if rework_limit_reached else "gray_zone"
-        prefix = (
-            f"Still failing after {rework_count} rework attempts"
-            if rework_limit_reached
-            else "Failed check on high-risk item"
-        )
-        red_flags.extend(
-            RedFlag(
-                kind=flag_kind,
-                item_id=item.question_id,
-                summary=f"{prefix}: {item.question_id}",
-                detail=f"{item.instructions} [{item.detail}]",
-            )
-            for item in rejected_items
-        )
-    if gray_items:
-        reasons.append("gray_zone_dispute")
-        red_flags.extend(
-            RedFlag(
-                kind="gray_zone",
-                item_id=item.question_id,
-                summary=f"Gray-zone uncertainty on {item.question_id}",
-                detail=f"{item.instructions} [{item.detail}]",
-            )
-            for item in gray_items
-        )
-
-    needs_human = bool(risk_signals)
-    reviewer: Literal["heavy_model", "human_owner"] = "human_owner" if needs_human else "heavy_model"
-    suggested_model = "gemini-pro-orchestrator-neon"
-    lines = [
-        f"### Layer 3 Escalation ({'Owner Sign-off' if needs_human else suggested_model})",
-        "",
-        *[f"- 🔴 **{flag.summary}**: {flag.detail}" for flag in red_flags],
-    ]
-    return EscalationVerdict(
-        recommended_reviewer=reviewer,
-        suggested_model=suggested_model,
-        escalation_reasons=tuple(reasons),
-        red_flags=tuple(red_flags),
-        summary_markdown="\n".join(lines),
-    )
+def _find_unencodable_media(media_paths: Sequence[Path]) -> list[str]:
+    skipped: list[str] = []
+    for raw_path in media_paths:
+        path = Path(raw_path)
+        if gemini_decision.normalize_media_part(path) is None:
+            skipped.append(path.name)
+    return skipped
 
 
 def run_outbound_gate(
@@ -350,6 +302,36 @@ def run_outbound_gate(
             rework_feedback=feedback,
         )
 
+    risk_signals = checks.detect_high_risk_signals(
+        artifact.content,
+        action_tags=artifact.action_tags,
+        extra_keywords=extra_risk_kw,
+    )
+    skipped_media = _find_unencodable_media(artifact.media_paths)
+    if skipped_media:
+        escalation = models.build_escalation_verdict(
+            gray_items=(),
+            rejected_items=(),
+            risk_signals=risk_signals,
+            rework_count=artifact.rework_count,
+            rework_limit_reached=False,
+            api_unavailable=False,
+            skipped_media=skipped_media,
+        )
+        hook_decision = reviewer_hook(escalation, artifact) if reviewer_hook is not None else None
+        final_decision: GateDecision = hook_decision if hook_decision in ("PASS", "REJECT", "ESCALATE") else "ESCALATE"
+        return GateResult(
+            decision=final_decision,
+            stopped_at="layer3_escalation",
+            track=resolved_track,
+            rework_count=artifact.rework_count,
+            layer1=layer1,
+            rework_feedback=tuple(
+                f"[L2_MEDIA_SKIPPED] Attachment not sent for visual check: {m}" for m in skipped_media
+            ),
+            escalation=escalation,
+        )
+
     questions, meta_by_qid = build_layer2_questions(
         artifact,
         resolved_track=resolved_track,
@@ -363,25 +345,35 @@ def run_outbound_gate(
         "chat": artifact.chat,
         "content": artifact.content,
     }
+    diag_skipped = False
+
+    def _capture_diag(event: str, **_fields: Any) -> None:
+        nonlocal diag_skipped
+        if event == "gemini.media_skipped":
+            diag_skipped = True
+
     caller = decide_fn or gemini_decision.decide_gemini
-    raw_resp = _invoke_decide_fn(caller, state, questions, media_parts=artifact.media_paths, timeout=timeout)
-    risk_signals = checks.detect_high_risk_signals(
-        artifact.content,
-        action_tags=artifact.action_tags,
-        extra_keywords=extra_risk_kw,
+    raw_resp = _invoke_decide_fn(
+        caller,
+        state,
+        questions,
+        media_parts=artifact.media_paths,
+        timeout=timeout,
+        diagnostic_fn=_capture_diag,
     )
 
-    if not isinstance(raw_resp, dict) or not isinstance(raw_resp.get("answers"), Mapping):
-        escalation = _build_escalation_verdict(
+    if diag_skipped or not isinstance(raw_resp, dict) or not isinstance(raw_resp.get("answers"), Mapping):
+        escalation = models.build_escalation_verdict(
             gray_items=(),
             rejected_items=(),
             risk_signals=risk_signals,
             rework_count=artifact.rework_count,
             rework_limit_reached=False,
-            api_unavailable=True,
+            api_unavailable=not diag_skipped,
+            skipped_media=[Path(p).name for p in artifact.media_paths] if diag_skipped else (),
         )
         hook_decision = reviewer_hook(escalation, artifact) if reviewer_hook is not None else None
-        final_decision: GateDecision = hook_decision if hook_decision in ("PASS", "REJECT", "ESCALATE") else "ESCALATE"
+        final_decision = hook_decision if hook_decision in ("PASS", "REJECT", "ESCALATE") else "ESCALATE"
         return GateResult(
             decision=final_decision,
             stopped_at="layer3_escalation",
@@ -396,8 +388,8 @@ def run_outbound_gate(
     rejected = [item for item in evaluations if item.verdict == "REJECT"]
     gray = [item for item in evaluations if item.verdict == "GRAY"]
 
-    if rejected and not risk_signals and artifact.rework_count < effective_thresholds.max_rework_attempts:
-        feedback = tuple(f"[{item.question_id}] {item.instructions} ({item.detail})" for item in [*rejected, *gray])
+    if rejected and not gray and not risk_signals and artifact.rework_count < effective_thresholds.max_rework_attempts:
+        feedback = tuple(f"[{item.question_id}] {item.instructions} ({item.detail})" for item in rejected)
         return GateResult(
             decision="REJECT",
             stopped_at="layer2_gemini_decision",
@@ -410,7 +402,7 @@ def run_outbound_gate(
         )
 
     if rejected or gray or risk_signals:
-        escalation = _build_escalation_verdict(
+        escalation = models.build_escalation_verdict(
             gray_items=gray,
             rejected_items=rejected,
             risk_signals=risk_signals,
@@ -465,7 +457,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.rework_count < 0:
+        parser.error("--rework-count must be >= 0")
     text = args.file.read_text(encoding="utf-8") if args.file is not None else str(args.content)
     artifact = OutboundArtifact(
         content=text,

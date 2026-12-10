@@ -52,14 +52,15 @@ def resolve_gdrive_root(override: Path | None = None) -> Path:
     return (Path.home() / "GoogleDrive").resolve()
 
 
-def staged_files(workspace_root: Path, delivery: dict[str, Any]) -> list[tuple[Path, str]]:
-    """Return (absolute_path, relative_path) tuples for all files in a staged delivery."""
+def staged_files(workspace_root: Path, delivery: dict[str, Any]) -> list[tuple[Path, str, str]]:
+    """Return (absolute_path, relative_path, expected_sha256) tuples for staged files."""
     staged_dir = workspace_root / str(delivery["staged_dir"])
-    files: list[tuple[Path, str]] = []
+    files: list[tuple[Path, str, str]] = []
     for item in delivery.get("files", []):
         if isinstance(item, dict) and item.get("rel_path"):
             rel = str(item["rel_path"])
-            files.append((staged_dir / rel, rel))
+            sha = str(item.get("sha256") or "")
+            files.append((staged_dir / rel, rel, sha))
     return files
 
 
@@ -98,7 +99,11 @@ def sync_feishu_drive(
 
     runner = command_runner or subprocess.run
     uploaded: list[dict[str, str]] = []
-    for src_path, rel_path in staged:
+    for src_path, rel_path, expected_sha in staged:
+        if not src_path.is_file():
+            return StepResult("feishu_drive", False, "failed", f"Missing staged file: {src_path}", {})
+        if expected_sha and _sha256_file(src_path) != expected_sha:
+            return StepResult("feishu_drive", False, "failed", f"Staged file modified since ledger: {rel_path}", {})
         cmd = [
             exe,
             "drive",
@@ -110,14 +115,14 @@ def sync_feishu_drive(
             "--folder-token",
             folder_token,
             "--file",
-            str(src_path),
+            src_path.name,
             "--name",
             f"{delivery['delivery_id']}_{Path(rel_path).name}",
             "--json",
         ]
         if dry_run:
             cmd.append("--dry-run")
-        proc = runner(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+        proc = runner(cmd, capture_output=True, text=True, timeout=60.0, check=False, cwd=str(src_path.parent))
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             return StepResult("feishu_drive", False, "failed", f"lark-cli drive +upload failed: {err}", {})
@@ -154,11 +159,13 @@ def sync_gdrive_mirror(
     """Mirror staged deliverables to local Google Drive folder with SHA-256 verification."""
     root = resolve_gdrive_root(gdrive_root)
     rel_base = manifest.cloud_mapping.gdrive_rel_path or f"PikaArchive/{manifest.track}/{manifest.slug}"
-    target_dir = root / rel_base / str(delivery["delivery_id"])
+    target_dir = (root / rel_base / str(delivery["delivery_id"])).resolve()
+    if not target_dir.is_relative_to(root) or target_dir == root:
+        return StepResult("gdrive_mirror", False, "failed", f"Unsafe Google Drive archive path: {rel_base}", {})
     staged = staged_files(workspace_root, delivery)
 
     if dry_run:
-        planned = [str(target_dir / rel) for _, rel in staged]
+        planned = [str(target_dir / rel) for _, rel, _ in staged]
         return StepResult(
             "gdrive_mirror", True, "dry_run", f"Planned {len(planned)} mirror file(s)", {"files": planned}
         )
@@ -170,12 +177,16 @@ def sync_gdrive_mirror(
             return StepResult("gdrive_mirror", False, "failed", f"Google Drive root missing: {root}", {})
 
     mirrored: list[dict[str, str]] = []
-    for src_path, rel_path in staged:
+    for src_path, rel_path, expected_sha in staged:
         if not src_path.is_file():
             return StepResult("gdrive_mirror", False, "failed", f"Missing staged file: {src_path}", {})
-        dst_path = target_dir / rel_path
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
         src_sha = _sha256_file(src_path)
+        if expected_sha and src_sha != expected_sha:
+            return StepResult("gdrive_mirror", False, "failed", f"Staged file modified since ledger: {rel_path}", {})
+        dst_path = (target_dir / rel_path).resolve()
+        if not dst_path.is_relative_to(target_dir):
+            return StepResult("gdrive_mirror", False, "failed", f"Unsafe deliverable relative path: {rel_path}", {})
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_path, dst_path)
         dst_sha = _sha256_file(dst_path)
         if src_sha != dst_sha:

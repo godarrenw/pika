@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import state_files, workspace_starter, workspace_tracks
@@ -171,6 +174,79 @@ class WorkspaceTracksTests(unittest.TestCase):
             0,
         )
         self.assertEqual(workspace_tracks.main(["inspect", "--path", str(project_dir), "--json"]), 0)
+
+    def test_reinit_protection_git_env_isolation_and_promotion_guards(self):
+        # Refuse re-initializing existing project directory without overwriting ledger.
+        proj = self.root / "existing-proj"
+        workspace_tracks.init_project_workspace(proj, name="Existing", init_git=False)
+        ledger = json.loads((proj / "ledger.json").read_text(encoding="utf-8"))
+        ledger["deliveries"].append({"delivery_id": "keep-me"})
+        state_files.atomic_write_json(proj / "ledger.json", ledger)
+        with self.assertRaises(FileExistsError):
+            workspace_tracks.init_project_workspace(proj, name="Existing", init_git=False)
+        self.assertEqual(
+            json.loads((proj / "ledger.json").read_text(encoding="utf-8"))["deliveries"][0]["delivery_id"], "keep-me"
+        )
+
+        # GIT_DIR pollution must not prevent target .git creation or commit into foreign repo.
+        other_repo = self.root / "other-repo"
+        other_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other_repo, check=True, timeout=15.0)
+        isolated_proj = self.root / "isolated-git-proj"
+        with patch.dict(os.environ, {"GIT_DIR": str(other_repo / ".git"), "GIT_WORK_TREE": str(other_repo)}):
+            workspace_tracks.init_project_workspace(isolated_proj, name="Isolated", init_git=True, initial_commit=True)
+        self.assertTrue((isolated_proj / ".git").is_dir())
+        status_other = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=other_repo, capture_output=True, text=True, check=True, timeout=15.0
+        )
+        self.assertEqual(status_other.stdout.strip(), "")
+
+        # Promotion rejects nested targets, preflight-rejects symlinks cleanly for retry, preserves custom gdrive path,
+        # and filters task_date by staged_dir rather than created_at.
+        adhoc = self.root / "adhoc-edge"
+        workspace_tracks.init_adhoc_workspace(
+            adhoc,
+            name="edge-study",
+            date_str="2026-12-10",
+            cloud_mapping=workspace_tracks.CloudMapping(gdrive_rel_path="CustomArchive/Edge"),
+        )
+        with self.assertRaises(ValueError):
+            workspace_tracks.promote_adhoc_to_project(adhoc, adhoc / "nested-proj", init_git=False)
+
+        bad_link = adhoc / "bad_link.txt"
+        bad_link.symlink_to(self.root / "nonexistent")
+        retry_target = self.root / "retry-proj"
+        with self.assertRaises(ValueError):
+            workspace_tracks.promote_adhoc_to_project(adhoc, retry_target, init_git=False)
+        self.assertFalse((retry_target / "workspace_manifest.json").exists())
+        bad_link.unlink()
+
+        (adhoc / "deliverables" / "2026-12-09" / "v1_old").mkdir(parents=True, exist_ok=True)
+        (adhoc / "deliverables" / "2026-12-09" / "v1_old" / "old.md").write_text("old", encoding="utf-8")
+        (adhoc / "deliverables" / "2026-12-10" / "v1_new").mkdir(parents=True, exist_ok=True)
+        (adhoc / "deliverables" / "2026-12-10" / "v1_new" / "new.md").write_text("new", encoding="utf-8")
+        adhoc_ledger = json.loads((adhoc / "ledger.json").read_text(encoding="utf-8"))
+        adhoc_ledger["deliveries"] = [
+            {
+                "delivery_id": "d-old",
+                "staged_dir": "deliverables/2026-12-09/v1_old",
+                "created_at": "2026-12-10T01:00:00Z",
+            },
+            {
+                "delivery_id": "d-new",
+                "staged_dir": "deliverables/2026-12-10/v1_new",
+                "created_at": "2026-12-10T02:00:00Z",
+            },
+        ]
+        state_files.atomic_write_json(adhoc / "ledger.json", adhoc_ledger)
+
+        promoted = workspace_tracks.promote_adhoc_to_project(
+            adhoc, retry_target, task_date="2026-12-10", init_git=False
+        )
+        self.assertEqual(promoted.cloud_mapping.gdrive_rel_path, "CustomArchive/Edge")
+        self.assertEqual(promoted.ledger_entries_migrated, 1)
+        migrated_ledger = json.loads((retry_target / "ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(migrated_ledger["deliveries"][0]["delivery_id"], "d-new")
 
 
 if __name__ == "__main__":
