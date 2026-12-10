@@ -228,44 +228,42 @@ class DirectFeishuClientTests(unittest.TestCase):
 
     def test_surges_discovered_after_startup_failure_and_gateway_replies(self):
         pool_type = feishu_direct._Urllib3Pool if feishu_direct._urllib3 else feishu_direct._StdlibHTTPSPool
-        response = _json_response({"code": 0, "data": {"message_id": "om_card"}})
+        response, surge = _json_response({"code": 0, "data": {"message_id": "om_card"}}), feishu_direct._SURGE_URL
         for failure in (TimeoutError(), (502, b""), (503, b""), (504, b"")):
+            clock = [10.0]
+            tick = lambda d: clock.__setitem__(0, clock[0] + d)  # noqa: E731
             with (
                 self.subTest(failure=repr(failure)),
-                mock.patch.object(
-                    feishu_direct, "fallback_proxy_url", side_effect=[None, feishu_direct._SURGE_URL]
-                ) as discover,
+                mock.patch.object(feishu_direct.time, "monotonic", side_effect=lambda: clock[0]),
+                mock.patch.object(feishu_direct.time, "sleep", side_effect=tick),
+                mock.patch.object(feishu_direct.random, "random", return_value=0.5),
+                mock.patch.object(feishu_direct, "fallback_proxy_url", side_effect=[None, surge]) as discover,
                 mock.patch.object(pool_type, "request", side_effect=[failure, response, response]) as request,
             ):
-                with contextlib.closing(feishu_direct.DirectFeishuClient(self._make_creds())) as client:
-                    with mock.patch.object(client, "get_tenant_access_token", return_value="token"):
-                        self.assertEqual(
-                            client.reply_message("om_parent", "text", {}, uuid="same-key"), {"message_id": "om_card"}
-                        )
-                        self.assertTrue(client._prefer_surge())
-                        self.assertEqual(client.patch_card("om_card", {}), {"message_id": "om_card"})
+                client = feishu_direct.DirectFeishuClient(self._make_creds(), clock_fn=lambda: clock[0])
+                with contextlib.closing(client), mock.patch.object(client, "get_tenant_access_token", return_value="t"):
+                    reply = client.reply_message("om_parent", "text", {}, uuid="same-key")
+                    self.assertEqual((reply, client._prefer_surge()), ({"message_id": "om_card"}, True))
+                    self.assertEqual(client.patch_card("om_card", {}), {"message_id": "om_card"})
                 self.assertEqual(discover.call_count, 2)
                 first, second = request.call_args_list[:2]
-                self.assertEqual(first.args, second.args)
-                self.assertEqual(first.kwargs["body"], second.kwargs["body"])
+                self.assertEqual((first.args, first.kwargs["body"]), (second.args, second.kwargs["body"]))
                 self.assertGreater(first.kwargs["timeout"], second.kwargs["timeout"])
 
     def test_unavailable_surge_is_reprobed_after_cooldown_even_on_healthy_direct(self):
-        clock = [10.0]
+        clock, surge = [10.0], feishu_direct._SURGE_URL
         pool_type = feishu_direct._Urllib3Pool if feishu_direct._urllib3 else feishu_direct._StdlibHTTPSPool
         with (
-            mock.patch.object(
-                feishu_direct, "fallback_proxy_url", side_effect=[None, feishu_direct._SURGE_URL]
-            ) as discover,
+            mock.patch.object(feishu_direct, "fallback_proxy_url", side_effect=[None, surge]) as discover,
             mock.patch.object(pool_type, "request", return_value=(200, b"ok")),
-        ):
-            with contextlib.closing(
+            contextlib.closing(
                 feishu_direct.DirectFeishuClient(self._make_creds(), clock_fn=lambda: clock[0])
-            ) as client:
-                for stamp in (11, 39, 40):
-                    clock[0] = stamp
-                    client._request_transport("GET", "/", headers={}, body=None, timeout=1)
-                self.assertEqual(client._proxy_url, feishu_direct._SURGE_URL)
+            ) as client,
+        ):
+            for stamp in (11, 39, 40):
+                clock[0] = stamp
+                client._request_transport("GET", "/", headers={}, body=None, timeout=1)
+            self.assertEqual(client._proxy_url, surge)
         self.assertEqual(discover.call_count, 2)
 
     def test_transport_fallbacks_share_one_time_budget(self):

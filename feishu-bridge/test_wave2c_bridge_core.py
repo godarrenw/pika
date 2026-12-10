@@ -1099,13 +1099,13 @@ assert not runtime.threads
 
     def test_unrelated_command_completes_while_same_topic_waits_for_triage(self):
         db = self.database()
-        wake = threading.Event()
-        self.enter(patch.object(bridge, "finish_typing"))
-        self.enter(patch.object(bridge, "acknowledge_queued"))
-        self.enter(patch.object(bridge, "notice"))
+        wake, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        for attr in ("finish_typing", "acknowledge_queued", "notice"):
+            self.enter(patch.object(bridge, attr))
 
         def slow_model(_):
-            time.sleep(2.5)
+            release.wait(4)
             return "ignore"
 
         model = self.enter(patch.object(bridge.triage, "_model_decision", side_effect=slow_model))
@@ -1123,18 +1123,16 @@ assert not runtime.threads
         ]
         with db:
             for i, event in enumerate(events):
-                db.execute(
-                    "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')",
-                    (str(i), event["message_id"], json.dumps(event)),
-                )
+                sql = "INSERT INTO inbox(ticket,mid,event,state) VALUES (?,?,?,'queued')"
+                db.execute(sql, (str(i), event["message_id"], json.dumps(event)))
                 bridge.conversation.register(db, str(i), event, bridge.OWNER_SCOPE)
         with bridge.RoutingQueue(wake, workers=1, capacity=1) as routing:
             started = time.perf_counter()
             bridge.deliver(db, self.cfg, routing=routing)
             self.assertLess(time.perf_counter() - started, 0.050)
-            self.assertEqual(
-                db.execute("SELECT state FROM inbox ORDER BY rowid").fetchall(), [("queued",), ("queued",), ("done",)]
-            )
+            states = db.execute("SELECT state FROM inbox ORDER BY rowid").fetchall()
+            self.assertEqual(states, [("queued",), ("queued",), ("done",)])
+            release.set()
             self.assertTrue(wake.wait(4))
             bridge.deliver(db, self.cfg, routing=routing)
         self.assertEqual(db.execute("SELECT DISTINCT state FROM inbox").fetchall(), [("done",)])

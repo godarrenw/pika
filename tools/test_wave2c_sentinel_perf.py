@@ -222,6 +222,7 @@ class SentinelRegressionTests(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
 
     def test_jev_eight_second_budget_and_durable_replay_without_source_rows(self):
+        self.assertEqual((watcher.JEV_TRIAGE_BUDGET, watcher.JEV_CALL_TIMEOUT, watcher.JEV_CONCURRENCY), (8.0, 2.0, 4))
         source = "lark_brain_freshness"
         stamp = 1_700_000_000
         rows = [
@@ -230,23 +231,37 @@ class SentinelRegressionTests(unittest.TestCase):
         ]
         page = {"groups": [{"kind": "messages", "items": rows, "chat_id": "oc_test"}]}
         lock = threading.Lock()
-        active = peak = 0
+        active = peak = calls = 0
         timeouts = []
+        first_wave = threading.Barrier(watcher.JEV_CONCURRENCY, timeout=2.0)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        self.addCleanup(first_wave.abort)
 
         def decide(**options):
-            nonlocal active, peak
+            nonlocal active, peak, calls
             with lock:
+                calls += 1
+                call_no = calls
                 active += 1
                 peak = max(active, peak)
                 timeouts.append(options["timeout"])
-            time.sleep(min(1.25, options["timeout"]))
-            with lock:
-                active -= 1
+            try:
+                if call_no <= watcher.JEV_CONCURRENCY:
+                    first_wave.wait()
+                else:
+                    stop.wait(min(0.2, options["timeout"]))
+            finally:
+                with lock:
+                    active -= 1
             return {"actionable": True}
 
         with closing(watcher.open_db(self.path)) as db, db:
             watcher._store_cursor(db, source, {"messages": stamp}, stamp)
         with (
+            patch.object(watcher, "JEV_TRIAGE_BUDGET", 0.45),
+            patch.object(watcher, "JEV_CALL_TIMEOUT", 0.2),
+            patch.object(watcher, "JEV_TIMEOUT_GRACE", 0.05),
             patch.dict(watcher.SOURCES, {source: watcher._brain}, clear=True),
             patch.object(patrol, "_brain_request", return_value={"messages": stamp + 1}),
             patch.object(watcher, "_catch_up", return_value=page),
@@ -258,8 +273,8 @@ class SentinelRegressionTests(unittest.TestCase):
         self.assertEqual(first["errors"][source], "JevBudgetExceeded")
         self.assertEqual(peak, 4)
         self.assertGreater(min(timeouts), 0)
-        self.assertLessEqual(max(timeouts), 2.0)
-        self.assertLess(elapsed, 8.5)  # includes SQLite opens and event serialization
+        self.assertLessEqual(max(timeouts), 0.2)
+        self.assertLess(elapsed, 1.5)  # includes SQLite opens and event serialization
         with closing(watcher.open_db(self.path)) as db:
             saved = db.execute("SELECT COUNT(*) FROM triage_candidates").fetchone()[0]
             self.assertGreater(saved, 0)

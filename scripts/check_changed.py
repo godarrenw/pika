@@ -1,8 +1,6 @@
 """Run the local checks affected by changes since a Git merge base."""
 
 import argparse
-import ast
-import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -17,9 +15,19 @@ import sys
 import tempfile
 import tomllib
 
+if __package__:
+    from . import import_graph
+else:
+    import import_graph
+
 
 CACHE = Path(".cache/check_changed.json")
-TEST_DIRS = ("feishu-bridge", "tools", "scripts")
+TEST_DIRS = import_graph.TEST_DIRS
+TIMED_SUITES = import_graph.TIMED_SUITES
+module_names = import_graph.module_names
+imported_modules = import_graph.imported_modules
+plan_test_selection = import_graph.plan_test_selection
+select_tests = import_graph.select_tests
 _GIT_REPO_ENV_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -55,7 +63,7 @@ def _snapshot_env():
     return {key: value for key, value in os.environ.items() if key not in _GIT_REPO_ENV_VARS}
 
 
-def merge_base(root, requested):
+def merge_base(root, requested, head="HEAD"):
     if requested is None:
         origin_main = "refs/remotes/origin/main"
         lookup = subprocess.run(
@@ -65,12 +73,24 @@ def merge_base(root, requested):
         )
         if lookup.returncode not in (0, 1):
             lookup.check_returncode()
-        requested = origin_main if lookup.returncode == 0 else "HEAD"
-    ref = git(root, "rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}").decode().strip()
-    return git(root, "merge-base", ref, "HEAD").decode().strip()
+        requested = origin_main if lookup.returncode == 0 else head
+    base_ref = git(root, "rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}").decode().strip()
+    head_ref = git(root, "rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}").decode().strip()
+    return git(root, "merge-base", base_ref, head_ref).decode().strip()
 
 
-def changed_files(root, base):
+def resolve_diff_base(root, requested, head="HEAD", *, event_name=None):
+    if event_name == "pull_request":
+        parents = git(root, "rev-list", "--parents", "-n", "1", head).decode().strip().split()
+        if len(parents) >= 3:
+            return parents[1]
+    return merge_base(root, requested, head=head)
+
+
+def changed_files(root, base, head=None):
+    if head is not None:
+        tracked = git(root, "diff", "--name-only", "--no-renames", "-z", base, head, "--")
+        return sorted({Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name})
     tracked = git(root, "diff", "--name-only", "--no-renames", "-z", base, "--")
     untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
     return sorted({Path(os.fsdecode(name)) for name in (tracked + untracked).split(b"\0") if name})
@@ -125,101 +145,15 @@ def mypy_commands(root, changed, python_files):
     return []
 
 
-def module_names(path):
-    parts = list(path.with_suffix("").parts)
-    if parts[-1] == "__init__":
-        parts.pop()
-    names = {".".join(parts)} if parts else set()
-    # The bridge and tool entry points put these directories on sys.path.
-    if len(parts) > 1 and parts[0] in TEST_DIRS:
-        names.add(".".join(parts[1:]))
-    return names
-
-
-def imported_modules(test, tree):
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            prefix = list(test.parents[node.level - 1].parts) if 0 < node.level <= len(test.parents) else []
-            if node.module:
-                prefix.append(node.module)
-            package = ".".join(prefix)
-            if package:
-                yield package
-            for alias in node.names:
-                yield f"{package}.{alias.name}" if package else alias.name
-
-
-def select_tests(root, changed):
-    sources = [path for path in changed if path.suffix == ".py"]
-    selected = {path for path in sources if path.match("test_*.py") and (root / path).is_file()}
-    if not sources:
-        return []
-    names = {name for path in sources for name in module_names(path)}
-    for directory in TEST_DIRS:
-        for file in (root / directory).glob("test_*.py"):
-            test = file.relative_to(root)
-            if test in selected:
-                continue
-            tree = ast.parse(file.read_bytes(), filename=str(test))
-            for name in imported_modules(test, tree):
-                parts = name.split(".")
-                if any(".".join(parts[:end]) in names for end in range(1, len(parts) + 1)):
-                    selected.add(test)
-                    break
-    return sorted(selected)
-
-
-def pass_hash(root, base, paths, runtime):
-    # The base pins unchanged inputs. Path + working bytes cover the rest,
-    # including configuration, tests, and ratchet baselines outside scripts/.
-    digest = hashlib.sha256()
-    digest.update(json.dumps([1, base, runtime]).encode())
-    for path in sorted(paths):
-        file = root / path
-        digest.update(b"\0" + os.fsencode(path) + b"\0")
-        if file.is_file():
-            with file.open("rb") as stream:
-                digest.update(b"file" + hashlib.file_digest(stream, "sha256").digest())
-        else:
-            digest.update(b"missing")
-    return digest.hexdigest()
-
-
-def read_pass(root):
-    try:
-        data = json.loads((root / CACHE).read_text())
-    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
-        return None
-    return data.get("hash") if isinstance(data, dict) else None
-
-
-def write_pass(root, key):
-    path = root / CACHE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
-        json.dump({"hash": key}, tmp)
-        tmp.write("\n")
-    os.replace(tmp.name, path)
-
-
-def installed_version(package):
-    try:
-        return importlib.metadata.version(package)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
-def pytest_commands(tests, use_xdist):
+def pytest_commands(tests, use_xdist, *, workers="2"):
     command = [sys.executable, "-m", "pytest"]
-    if use_xdist:
+    worker_arg = import_graph.normalize_workers(workers)
+    if use_xdist and worker_arg != "1":
         # These suites measure millisecond deadlines. Give them an idle runner.
-        timed_suites = {"test_wave2c_bridge_core.py", "test_wave2c_sentinel_perf.py"}
-        parallel = [path for path in tests if path.name not in timed_suites]
+        parallel = [path for path in tests if path.name not in TIMED_SUITES]
         if len(parallel) > 1:
-            yield [*command, "-n", "2", "--dist=loadfile", "--", *map(str, parallel)]
-            tests = [path for path in tests if path.name in timed_suites]
+            yield [*command, "-n", worker_arg, "--dist=loadfile", "--", *map(str, parallel)]
+            tests = [path for path in tests if path.name in TIMED_SUITES]
     if tests:
         yield [*command, "--", *map(str, tests)]
 
@@ -415,8 +349,49 @@ def install_hooks(root, force=False):
     )
 
 
-def run_checks(root, base, force=False):
-    changed = changed_files(root, base)
+pass_hash = import_graph.pass_hash
+read_pass = import_graph.read_pass
+write_pass = import_graph.write_pass
+
+
+def installed_version(package):
+    try:
+        return importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _xdist_available():
+    return bool(installed_version("pytest-xdist")) and not os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+
+
+def build_selection_payload(root, base, head=None, *, force_full=False, fail_closed_on_empty=False):
+    return import_graph.build_selection_payload(
+        root,
+        base,
+        changed_files(root, base, head=head) if not force_full else (),
+        head=head,
+        force_full=force_full,
+        fail_closed_on_empty=fail_closed_on_empty,
+    )
+
+
+def run_tests_only(root, base, head=None, *, force_full=False, fail_closed_on_empty=False, workers="2"):
+    payload = build_selection_payload(
+        root, base, head=head, force_full=force_full, fail_closed_on_empty=fail_closed_on_empty
+    )
+    tests = [Path(item) for item in payload["tests"]]
+    mode = "full" if payload["full_suite"] else "selected"
+    print(f"Selected {len(tests)} test file(s) ({mode}: {payload['reason']})", flush=True)
+    if not tests:
+        return
+    for command in pytest_commands(tests, _xdist_available(), workers=workers):
+        print(f"$ {shlex.join(command)}", flush=True)
+        subprocess.run(command, cwd=root, check=True, timeout=1800)
+
+
+def run_checks(root, base, force=False, *, head=None, force_full=False, workers="2"):
+    changed = changed_files(root, base, head=head)
     python_files = [str(path) for path in changed if path.suffix == ".py" and (root / path).is_file()]
     mypy_cmds = mypy_commands(root, changed, python_files)
     xdist = installed_version("pytest-xdist")
@@ -430,6 +405,8 @@ def run_checks(root, base, force=False):
         installed_version("lark-oapi"),
         autoload_disabled,
         os.environ.get("PYTEST_ADDOPTS"),
+        workers,
+        force_full,
     ]
     if python_files:
         runtime.append(subprocess.check_output([resolve_ruff(), "--version"], cwd=root, text=True, timeout=30).strip())
@@ -437,44 +414,36 @@ def run_checks(root, base, force=False):
         runtime.append(subprocess.check_output([*resolve_mypy(), "--version"], cwd=root, text=True, timeout=30).strip())
     key = pass_hash(root, base, changed, runtime)
     print(f"{len(changed)} changed paths against {base[:12]}", flush=True)
-    if not force and read_pass(root) == key:
+    if head is None and not force and read_pass(root) == key:
         # The cache hashes working files. A staged credential can differ from those bytes.
         privacy = Path(__file__).resolve().parent / "ratchets/check_privacy_ratchet.py"
         subprocess.run([sys.executable, privacy], cwd=root, check=True, timeout=180)
         print("Cached pass. Use --force to rerun.")
         return
-
-    commands = ruff_commands(python_files)
-    commands.extend(mypy_cmds)
-    commands.append([sys.executable, "scripts/ratchets/run_all.py"])
-    tests = select_tests(root, changed)
-    commands.extend(pytest_commands(tests, xdist and not autoload_disabled))
-
+    commands = [*ruff_commands(python_files), *mypy_cmds, [sys.executable, "scripts/ratchets/run_all.py"]]
+    tests = list(plan_test_selection(root, changed, force_full=force_full).tests)
+    commands.extend(pytest_commands(tests, xdist and not autoload_disabled, workers=workers))
     for command in commands:
         print(f"$ {shlex.join(command)}", flush=True)
         subprocess.run(command, cwd=root, check=True, timeout=1800)
-    if pass_hash(root, base, changed_files(root, base), runtime) == key:
+    if head is None and pass_hash(root, base, changed_files(root, base), runtime) == key:
         write_pass(root, key)
     print("Preflight passed.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--base", help="compare with the merge base of this ref and HEAD (default: origin/main or HEAD)"
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="ignore a cached pass, or override existing Git hooks with --install-hooks",
-    )
+    parser.add_argument("--base", "--base-ref", dest="base", help="merge base ref against head (default: origin/main)")
+    parser.add_argument("--head-ref", help="compare against this commit ref instead of the working tree")
+    parser.add_argument("--event-name", help="CI event name (e.g. pull_request for merge-ref HEAD^1 base)")
+    parser.add_argument("--workers", default="2", help="pytest-xdist worker count or 'auto' (default: 2)")
+    parser.add_argument("--all-tests", action="store_true", help="select the full test suite")
+    parser.add_argument("--force", action="store_true", help="ignore cache, or override hooks with --install-hooks")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--staged", action="store_true", help="run fast checks on staged files only (for pre-commit)")
-    mode.add_argument(
-        "--install-hooks",
-        action="store_true",
-        help="configure repo-local core.hooksPath to .githooks without touching global git config",
-    )
+    mode.add_argument("--install-hooks", action="store_true", help="configure repo-local core.hooksPath to .githooks")
+    mode.add_argument("--tests-only", action="store_true", help="run only selected/full pytest suites")
+    mode.add_argument("--select-json", action="store_true", help="print test selection plan as JSON")
     args = parser.parse_args()
     try:
         root = Path(os.fsdecode(git(Path.cwd(), "rev-parse", "--show-toplevel")).rstrip("\n"))
@@ -483,7 +452,29 @@ def main():
         elif args.staged:
             run_staged_checks(root)
         else:
-            run_checks(root, merge_base(root, args.base), args.force)
+            head_ref = args.head_ref or "HEAD"
+            full_ci = args.all_tests and (args.tests_only or args.select_json)
+            base = "HEAD" if full_ci else resolve_diff_base(root, args.base, head=head_ref, event_name=args.event_name)
+            fail_closed = args.event_name == "pull_request"
+            if args.select_json:
+                print(
+                    json.dumps(
+                        build_selection_payload(
+                            root, base, head=args.head_ref, force_full=args.all_tests, fail_closed_on_empty=fail_closed
+                        )
+                    )
+                )
+            elif args.tests_only:
+                run_tests_only(
+                    root,
+                    base,
+                    head=args.head_ref,
+                    force_full=args.all_tests,
+                    fail_closed_on_empty=fail_closed,
+                    workers=args.workers,
+                )
+            else:
+                run_checks(root, base, args.force, head=args.head_ref, force_full=args.all_tests, workers=args.workers)
     except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
         sys.exit(f"Preflight failed: {error}")
 

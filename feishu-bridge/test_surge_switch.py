@@ -202,8 +202,8 @@ class SurgeSwitchUnitTests(unittest.TestCase):
         self.addCleanup(proxy_server.server_close)
         self.addCleanup(redirect_server.shutdown)
         self.addCleanup(redirect_server.server_close)
-        threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
-        threading.Thread(target=redirect_server.serve_forever, daemon=True).start()
+        threading.Thread(target=proxy_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        threading.Thread(target=redirect_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
         class Handler(BaseHTTPRequestHandler):
             redirect_once = False
@@ -234,7 +234,7 @@ class SurgeSwitchUnitTests(unittest.TestCase):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
         proxy_url = f"http://127.0.0.1:{proxy_server.server_address[1]}"
         env = {**self.base_env, "PIKA_SURGE_API_URL": f"http://127.0.0.1:{server.server_address[1]}"}
