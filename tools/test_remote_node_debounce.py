@@ -11,9 +11,9 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-import event_watcher as nerve  # noqa: E402
-import health_watchdog as watchdog  # noqa: E402
-import remote_node_debounce as debounce  # noqa: E402
+import event_watcher as nerve
+import health_watchdog as watchdog
+import remote_node_debounce as debounce
 
 
 class RemoteNodeDebounceTests(unittest.TestCase):
