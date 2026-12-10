@@ -178,7 +178,7 @@ class StageThreeIntegrationTest(unittest.TestCase):
             patch.object(bridge.doc_comments, "fetch_comment_detail", return_value=detail) as fetch,
             patch.object(bridge.doc_comments, "reply_to_doc_comment", return_value={"state": "sent"}) as send,
         ):
-            for guest in (bridge.DELEGATE, "ou_member"):
+            for guest in ("ou_guest_stranger", "ou_member"):
                 self.assertIsNone(bridge.handle_doc_comment(dict(payload, event=dict(event, user_id=guest)), answer))
             fetch.assert_not_called()
             self.assertEqual(bridge.handle_doc_comment(payload, answer), {"state": "sent"})
