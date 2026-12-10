@@ -493,7 +493,7 @@ def cli_network_failure(exc):
 
 def _mark_pre_connect(exc: BaseException) -> None:
     try:
-        exc._pre_connect = True
+        setattr(exc, "_pre_connect", True)
     except (AttributeError, TypeError):
         pass
 
