@@ -1582,9 +1582,7 @@ class SentinelTests(unittest.TestCase):
         transient = [
             ("feishu_bridge", "pump_stalled"),
             ("sentinel", "heartbeat_stale"),
-            ("remote_nodes", "unreachable:japan"),
             ("workers", "unknown_time:w1"),
-            ("remote_nodes", "probe:remote_nodes:URLError"),
         ]
         read_only = [("lark_brain", "stale:docs"), ("lark_brain", "service_unreachable")]
         for heal in (False, True):
@@ -1618,7 +1616,6 @@ class SentinelTests(unittest.TestCase):
                     with patch.object(watchdog, "inspect_all", return_value={name: failed}):
                         _, items = nerve._health(None, 1000, heal)
                     self.assertEqual([item["kind"] for item in items], ["health_failure"])
-                    self.assertEqual(items[0]["signature"], f"{name}:{signature}")
 
     def test_low_risk_health_failure_dispatches_background_repair_without_card(self):
         stale = nerve.health_watchdog.Result(

@@ -63,7 +63,14 @@ if __package__:
         patrol_engine,
         project_state,
     )
-    from . import dream_memory, runtime_hygiene, session_error_recovery, triage_prefilter, workspace_atlas
+    from . import (
+        dream_memory,
+        remote_node_debounce,
+        runtime_hygiene,
+        session_error_recovery,
+        triage_prefilter,
+        workspace_atlas,
+    )
     from .worker_delivery import is_worker_delivered_in_feishu
 else:
     import pika_observability
@@ -77,6 +84,7 @@ else:
     import open_loops
     import patrol_engine
     import project_state
+    import remote_node_debounce
     import runtime_hygiene
     import session_error_recovery
     import triage_prefilter
@@ -1770,31 +1778,19 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
         if name == "feishu_bridge" and feishu_offline and result.status not in ("ok", "healed"):
             continue
         if result.status in ("ok", "healed"):
-            active = {}
+            active_issues = []
         else:
-            active = {
-                issue.signature: issue
-                for issue in result.issues
-                if name != "workers" or not issue.signature.startswith("failed:")
-            }
-        unavailable = any(signature.startswith("probe:") for signature in active)
+            active_issues = [
+                issue for issue in result.issues if name != "workers" or not issue.signature.startswith("failed:")
+            ]
+        active = remote_node_debounce.group_active_issues(name, active_issues)
+        unavailable = any(issue.signature.startswith("probe:") for issue in active_issues)
         records = history.setdefault(name, {})
-        for signature, record in list(records.items()):
-            if signature in active or not record["active"]:
-                continue
-            if unavailable and not signature.startswith("probe:"):
-                continue
-            if record["announced"]:
-                items.append(
-                    event(
-                        "health_alerts",
-                        "health_recovery",
-                        [name, signature, record["generation"]],
-                        f"{name} 已恢复（{signature}）",
-                        check_name=name,
-                    )
-                )
-            records[signature] = {**record, "active": False, "announced": False, "streak": 0}
+        items.extend(
+            remote_node_debounce.reconcile_missing_records(
+                name, records, active, result, unavailable=unavailable, event_fn=event
+            )
+        )
         if not active and name in repairs:
             repair = repairs[name]
             if name in verified and now - repair["dispatched_at"] < AUTO_REPAIR_COOLDOWN:
@@ -1802,21 +1798,20 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
             else:
                 repairs.pop(name, None)
         ready_low_risk = []
-        for signature, issue in active.items():
-            record = records.get(signature, {"generation": 0, "last_sent": None, "active": False, "streak": 0})
-            if not record["active"]:
-                record = {
-                    **record,
-                    "active": True,
-                    "announced": False,
-                    "generation": record["generation"] + 1,
-                    "streak": 1,
-                }
-            else:
-                record = {**record, "streak": record.get("streak", 1) + 1}
-            records[signature] = record
-            required_streak = TRANSIENT_CONFIRMATIONS if _is_transient_health_issue(name, signature, heal=heal) else 1
-            if record["streak"] < required_streak:
+        for key, issue in active.items():
+            signature = issue.signature
+            _, record, suppressed = remote_node_debounce.evaluate_health_record(
+                records,
+                signature,
+                now,
+                name,
+                default_streak=TRANSIENT_CONFIRMATIONS,
+                is_transient_fn=lambda c, s: _is_transient_health_issue(c, s, heal=heal),
+                is_transient_probe_fn=health_watchdog.is_transient_probe_signature,
+                diag_fn=_diagnostic,
+                record_key=key,
+            )
+            if suppressed:
                 continue
             priority = (
                 "p0"
@@ -1830,7 +1825,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                         event(
                             "health_alerts",
                             "health_failure",
-                            [name, signature, record["generation"]],
+                            [name, key, record["generation"]],
                             issue.message,
                             check_name=name,
                             signature=f"{name}:{signature}",
@@ -1838,7 +1833,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                             priority=priority,
                         )
                     )
-                    records[signature] = {**record, "announced": True, "last_sent": now}
+                    records[key] = {**record, "announced": True, "last_sent": now}
                 continue
             needs_owner, escalation_reason, attempted_actions = _classify_health_issue(name, issue, result)
             if not attempted_actions:
@@ -1853,7 +1848,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                         event(
                             "health_alerts",
                             "health_failure",
-                            [name, signature, record["generation"]],
+                            [name, key, record["generation"]],
                             issue.message,
                             check_name=name,
                             signature=f"{name}:{signature}",
@@ -1865,27 +1860,37 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                             attempted_actions=attempted_actions,
                         )
                     )
-                    records[signature] = {**record, "announced": True, "last_sent": now}
+                    records[key] = {**record, "announced": True, "last_sent": now}
             else:
-                ready_low_risk.append((signature, issue, record, attempted_actions, priority))
+                ready_low_risk.append((key, signature, issue, record, attempted_actions, priority))
 
         if heal and ready_low_risk:
             repair = repairs.get(name)
             cooldown_since = _repair_cooldown_since(repair)
             in_cooldown = cooldown_since is not None and now - cooldown_since < AUTO_REPAIR_COOLDOWN
             verifying = name in verified and not repair.get("escalated")
-            if not in_cooldown:
-                if any(not rec["announced"] for _, _, rec, _, _ in ready_low_risk):
-                    sigs = sorted(f"{name}:{sig}" for sig, _, _, _, _ in ready_low_risk)
-                    gens = [rec["generation"] for _, _, rec, _, _ in ready_low_risk]
-                    attempted = list(dict.fromkeys(act for _, _, _, acts, _ in ready_low_risk for act in acts))
+            handoff = remote_node_debounce.repair_handoff_kind(
+                name,
+                repair,
+                verifying=verifying,
+                in_cooldown=in_cooldown,
+                now=now,
+                ready_items=[(key, rec) for key, _, _, rec, _, _ in ready_low_risk],
+                cooldown=AUTO_REPAIR_COOLDOWN,
+                verify_grace=AUTO_REPAIR_VERIFY_GRACE,
+            )
+            if handoff == "new_repair":
+                if any(not rec["announced"] for _, _, _, rec, _, _ in ready_low_risk):
+                    sigs = sorted(f"{name}:{sig}" for _, sig, _, _, _, _ in ready_low_risk)
+                    gens = [rec["generation"] for _, _, _, rec, _, _ in ready_low_risk]
+                    attempted = list(dict.fromkeys(act for _, _, _, _, acts, _ in ready_low_risk for act in acts))
                     issue_rows = [
                         {"signature": f"{name}:{sig}", "message": iss.message, "command": iss.command}
-                        for sig, iss, _, _, _ in ready_low_risk
+                        for _, sig, iss, _, _, _ in ready_low_risk
                     ]
-                    summary = "；".join(dict.fromkeys(iss.message for _, iss, _, _, _ in ready_low_risk))
-                    command = next((iss.command for _, iss, _, _, _ in ready_low_risk if iss.command), "")
-                    priority = "p0" if any(pri == "p0" for _, _, _, _, pri in ready_low_risk) else "normal"
+                    summary = "；".join(dict.fromkeys(iss.message for _, _, iss, _, _, _ in ready_low_risk))
+                    command = next((iss.command for _, _, iss, _, _, _ in ready_low_risk if iss.command), "")
+                    priority = "p0" if any(pri == "p0" for _, _, _, _, _, pri in ready_low_risk) else "normal"
                     repair_event = event(
                         "health_alerts",
                         "health_auto_repair",
@@ -1904,13 +1909,13 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                         "proposed_at": now,
                         "dispatched_at": None,
                         "operation_id": "pika-repair-" + repair_event["fingerprint"],
-                        "signatures": [sig for sig, _, _, _, _ in ready_low_risk],
+                        "signatures": [sig for _, sig, _, _, _, _ in ready_low_risk],
                         "recovered_after": False,
                         "escalated": False,
                         "count": (repair.get("count", 0) + 1) if repair else 1,
                     }
-            elif verifying and repair.get("recovered_after"):
-                for signature, issue, record, attempted_actions, priority in ready_low_risk:
+            elif handoff == "repair_recurred":
+                for key, signature, issue, record, attempted_actions, priority in ready_low_risk:
                     last = record["last_sent"]
                     if not record["announced"] and (last is None or now - last >= health_watchdog.COOLDOWN):
                         combined_attempts = list(
@@ -1925,7 +1930,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                             event(
                                 "health_alerts",
                                 "health_failure",
-                                [name, signature, record["generation"]],
+                                [name, key, record["generation"]],
                                 issue.message,
                                 check_name=name,
                                 signature=f"{name}:{signature}",
@@ -1936,10 +1941,10 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                                 attempted_actions=combined_attempts,
                             )
                         )
-                        records[signature] = {**record, "announced": True, "last_sent": now}
+                        records[key] = {**record, "announced": True, "last_sent": now}
                 repairs[name] = {**repair, "state": "escalated", "escalated": True, "escalated_at": now}
-            elif verifying and now - repair["dispatched_at"] >= AUTO_REPAIR_VERIFY_GRACE:
-                for signature, issue, record, attempted_actions, priority in ready_low_risk:
+            elif handoff == "repair_failed":
+                for key, signature, issue, record, attempted_actions, priority in ready_low_risk:
                     last = record["last_sent"]
                     if not record["announced"] and (last is None or now - last >= health_watchdog.COOLDOWN):
                         combined_attempts = list(
@@ -1954,7 +1959,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                             event(
                                 "health_alerts",
                                 "health_failure",
-                                [name, signature, record["generation"]],
+                                [name, key, record["generation"]],
                                 issue.message,
                                 check_name=name,
                                 signature=f"{name}:{signature}",
@@ -1965,7 +1970,7 @@ def _health(previous, now, heal, *, initializing=False, repair_runs=None):
                                 attempted_actions=combined_attempts,
                             )
                         )
-                        records[signature] = {**record, "announced": True, "last_sent": now}
+                        records[key] = {**record, "announced": True, "last_sent": now}
                 repairs[name] = {**repair, "state": "escalated", "escalated": True, "escalated_at": now}
 
     return {

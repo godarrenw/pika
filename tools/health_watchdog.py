@@ -25,7 +25,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 if __package__:
-    from . import net_resilience, private_config
+    from . import net_resilience, private_config, remote_node_debounce
     from .pika_launchagents import PYTHON_NAME, extract_script_and_subcmd
     from .pika_observability import Observability, format_json
     from .sqlite_utils import check_sqlite_runtime_safety, connect
@@ -35,6 +35,7 @@ if __package__:
 else:
     import private_config
     import net_resilience
+    import remote_node_debounce
     from pika_launchagents import PYTHON_NAME, extract_script_and_subcmd
     from pika_observability import Observability, format_json
     from sqlite_utils import check_sqlite_runtime_safety, connect
@@ -54,6 +55,8 @@ ORCA_WORKERS_TIMEOUT = 20
 ORCA_NODE_TIMEOUT = 30
 ORCA_RETRY_ATTEMPTS = 2
 ORCA_RETRY_BACKOFF = 0.5
+REMOTE_NODE_DEBOUNCE_STREAK = remote_node_debounce.REMOTE_NODE_DEBOUNCE_STREAK
+REMOTE_NODE_DEBOUNCE_SECONDS = remote_node_debounce.REMOTE_NODE_DEBOUNCE_SECONDS
 COOLDOWN = 4 * 3600
 STARTUP_GRACE = 60
 STALE_LOCK = 60
@@ -1357,6 +1360,10 @@ def is_transient_bridge_signature(signature):
     ) or (isinstance(signature, str) and signature.startswith("no_ready:"))
 
 
+def is_remote_node_transient_signature(check_name, signature):
+    return remote_node_debounce.is_remote_node_transient(check_name, signature, is_transient_probe_signature)
+
+
 def is_transient_alert_signature(check_name, signature):
     if is_transient_probe_signature(signature):
         return True
@@ -1367,7 +1374,7 @@ def is_transient_alert_signature(check_name, signature):
     if not isinstance(signature, str):
         return False
     if check_name == "remote_nodes":
-        return signature.startswith(("unknown:", "unreachable:"))
+        return signature.startswith(("unknown:", "unreachable:", "node:"))
     if check_name == "workers":
         return signature.startswith("unknown_time:")
     if check_name == "lark_brain":
@@ -1378,8 +1385,8 @@ def is_transient_alert_signature(check_name, signature):
 def _alert_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS failures (
         check_name TEXT, signature TEXT, last_sent REAL, first_seen REAL NOT NULL DEFAULT 0,
-        streak INTEGER NOT NULL DEFAULT 1,
-        PRIMARY KEY (check_name, signature))""")
+        streak INTEGER NOT NULL DEFAULT 1, confirmed_seconds REAL NOT NULL DEFAULT 0,
+        last_confirmed_at REAL, PRIMARY KEY (check_name, signature))""")
     db.execute("""CREATE TABLE IF NOT EXISTS recoveries (
         check_name TEXT, signature TEXT, recovered_at REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (check_name, signature))""")
@@ -1388,6 +1395,8 @@ def _alert_schema(db):
     for table, column, definition in (
         ("failures", "first_seen", "REAL NOT NULL DEFAULT 0"),
         ("failures", "streak", "INTEGER NOT NULL DEFAULT 1"),
+        ("failures", "confirmed_seconds", "REAL NOT NULL DEFAULT 0"),
+        ("failures", "last_confirmed_at", "REAL"),
         ("recoveries", "recovered_at", "REAL NOT NULL DEFAULT 0"),
     ):
         if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
@@ -1429,47 +1438,50 @@ class AlertState:
                 db.execute("INSERT OR REPLACE INTO observations VALUES (?, ?)", (name, observed_at))
                 if result.status == "starting":
                     continue
-                active = {issue.signature: issue for issue in result.issues}
-                previous = {
-                    signature: (sent, first_seen, streak)
-                    for signature, sent, first_seen, streak in db.execute(
-                        "SELECT signature, last_sent, first_seen, streak FROM failures WHERE check_name=?", (name,)
+                active = remote_node_debounce.group_active_issues(name, result.issues)
+                unverified = any(issue.signature.startswith("probe:") for issue in result.issues)
+                previous = remote_node_debounce.sync_alert_failures(
+                    db, name, active, result, unverified=unverified, observed_at=observed_at
+                )
+                for key, issue in active.items():
+                    signature = issue.signature
+                    sent, first_seen, streak, confirmed_seconds = remote_node_debounce.record_alert_failure(
+                        db, name, key, previous, observed_at
                     )
-                }
-                # Probe errors cannot establish that an earlier specific failure recovered.
-                unverified = any(signature.startswith("probe:") for signature in active)
-                for signature, (sent, _, _) in previous.items():
-                    if signature in active or unverified:
+                    req_streak, min_dur = remote_node_debounce.policy_for(
+                        name,
+                        signature,
+                        default_streak=2,
+                        is_transient_fn=is_transient_alert_signature,
+                        is_transient_probe_fn=is_transient_probe_signature,
+                    )
+                    suppressed, elapsed = remote_node_debounce.should_suppress(
+                        streak, first_seen, now, req_streak, min_dur, confirmed_seconds=confirmed_seconds
+                    )
+                    if suppressed:
+                        if is_remote_node_transient_signature(name, signature):
+                            remote_node_debounce.log_suppressed(signature, streak, req_streak, elapsed, min_dur)
+                            if not readonly and isinstance(self.path, Path):
+                                WatchdogLog(self.path.parent).emit(
+                                    "remote_nodes_debounced",
+                                    level="INFO",
+                                    outcome="debounced",
+                                    inputs={
+                                        "error_type": remote_node_debounce.failure_category(signature),
+                                        "count": streak,
+                                    },
+                                )
                         continue
-                    db.execute("DELETE FROM failures WHERE check_name=? AND signature=?", (name, signature))
-                    if sent is not None:
-                        db.execute("INSERT OR IGNORE INTO recoveries VALUES (?, ?, ?)", (name, signature, observed_at))
-                for signature, issue in active.items():
-                    if signature in previous:
-                        sent, first_seen, prev_streak = previous[signature]
-                        streak = max(1, int(prev_streak or 0)) + 1
-                        db.execute(
-                            "UPDATE failures SET streak=? WHERE check_name=? AND signature=?", (streak, name, signature)
-                        )
-                    else:
-                        sent, first_seen, streak = None, observed_at, 1
-                        db.execute(
-                            "INSERT OR IGNORE INTO failures (check_name, signature, last_sent, first_seen, streak) "
-                            "VALUES (?, ?, NULL, ?, ?)",
-                            (name, signature, first_seen, streak),
-                        )
-                    db.execute("DELETE FROM recoveries WHERE check_name=? AND signature=?", (name, signature))
-                    required_streak = 2 if is_transient_alert_signature(name, signature) else 1
-                    if emit and streak >= required_streak and (sent is None or now - sent >= self.cooldown):
+                    if emit and (sent is None or now - sent >= self.cooldown):
                         if commit:
                             db.execute(
                                 "UPDATE failures SET last_sent=? WHERE check_name=? AND signature=?",
-                                (now, name, signature),
+                                (now, name, key),
                             )
                         alert = {"kind": "failure", "check_name": name, **asdict(issue)}
                         if not commit:
                             alert["ack_signature"] = _alert_signature(
-                                "failure", name, signature, observed_at, first_seen, sent
+                                "failure", name, key, observed_at, first_seen, sent
                             )
                         alerts.append(alert)
             if emit:
@@ -1514,8 +1526,12 @@ def ack_alerts(db, signatures, *, now=None):
     with connection as db, db:
         db.execute("BEGIN IMMEDIATE")
         _alert_schema(db)
+        migrated = set()
         for kind, name, signature, observed_at, generation, prior_sent in receipts:
-            key = (name, signature)
+            if name not in migrated:
+                remote_node_debounce.migrate_alert_rows(db, name)
+                migrated.add(name)
+            key = (name, remote_node_debounce.state_key(name, signature))
             latest = db.execute("SELECT observed_at FROM observations WHERE check_name=?", (name,)).fetchone()
             active = db.execute(
                 "SELECT first_seen, last_sent FROM failures WHERE check_name=? AND signature=?", key
