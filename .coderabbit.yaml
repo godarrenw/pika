@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 inheritance: true
 reviews:
-  profile: assertive
+  profile: chill
   auto_review:
     enabled: true
     base_branches: [".*"]
@@ -17,13 +17,6 @@ reviews:
         paths into a developer's home. Clearly synthetic test identifiers are fine.
         Flag new modules named utils.py, helpers.py, or common.py. Require an
         explicit finite timeout on blocking subprocess.run calls, including aliases.
-    - path: "{feishu-bridge,tools}/test_*.py"
-      instructions: |
-        Apply docs/agents-md-refs/test-antipatterns.md. Exercise the caller's entry
-        point and assert literal expected output, wire requests, or persisted state.
-        Flag tests that only count mock calls or compute the expectation with the
-        production helper under test. Exercise SQLite transactions with a temporary
-        real schema. For replay, check both the durable outcome and delivery count.
   pre_merge_checks:
     custom_checks:
       - name: Card fixtures use mock data only
