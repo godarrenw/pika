@@ -19,10 +19,10 @@ Preconditions:
 - `$SANDBOX` is initialized and `pika-verify-sandbox.sh doctor "$SANDBOX"` returned exit code `0`.
 - No files exist in `"$SANDBOX/launchagents"`.
 
-- **Dry-run bootstrap.** Preview LaunchAgent rendering without modifying disk or `launchctl`. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- deploy/bootstrap.sh --dry-run --root "$SANDBOX/root" --config "$SANDBOX/pika.toml" > "$EVIDENCE/bootstrap-dry-run.txt" && cat "$EVIDENCE/bootstrap-dry-run.txt"`. Exit code `0` prints three plist lines (`local.pika.feishu.plist`, `local.pika.sentinel.plist`, `local.pika.watchdog.plist`) inside `"$SANDBOX/launchagents"` and leaves `"$SANDBOX/launchagents"` empty.
+- **Dry-run bootstrap.** Preview LaunchAgent rendering without modifying disk or `launchctl`. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" --proof "$EVIDENCE/bootstrap-dry-run" -- deploy/bootstrap.sh --dry-run --root "$SANDBOX/root" --config "$SANDBOX/pika.toml"`. Exit code `0` prints three plist lines (`local.pika.feishu.plist`, `local.pika.sentinel.plist`, `local.pika.watchdog.plist`) inside `"$SANDBOX/launchagents"`, writes `.stdout`/`.stderr`/`.exit` proof files, and leaves `"$SANDBOX/launchagents"` empty.
 - **Verify no side effects.** Confirm `"$SANDBOX/launchagents"` has zero files via `ls -A "$SANDBOX/launchagents"`.
-- **Run doctor.** Execute read-only diagnostics. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- python3 tools/pika_doctor.py --root "$SANDBOX/root" --config "$SANDBOX/pika.toml" --json > "$EVIDENCE/doctor.json"` (expect exit code `1` before plists are installed, because `local.pika.*` plist files do not exist in `"$SANDBOX/launchagents"`).
-- **Inspect doctor report.** Check `"$EVIDENCE/doctor.json"` contains checks for `python`, `sqlite`, `lark_oapi`, `urllib3`, `disk`, `private_permissions`, `sqlite_quick_check`, and the three `local.pika.*` entries, with `private_permissions` reporting `"status": "ok"`.
+- **Run doctor.** Execute read-only diagnostics. Run `.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" --proof "$EVIDENCE/doctor" -- python3 tools/pika_doctor.py --root "$SANDBOX/root" --config "$SANDBOX/pika.toml" --json` (expect exit code `1` before plists are installed, because `local.pika.*` plist files do not exist in `"$SANDBOX/launchagents"`).
+- **Inspect doctor report.** Check `"$EVIDENCE/doctor.stdout"` contains checks for `python`, `sqlite`, `lark_oapi`, `urllib3`, `disk`, `private_permissions`, `sqlite_quick_check`, and the three `local.pika.*` entries, with `private_permissions` reporting `"status": "ok"`.
 
 ## Gotchas
 

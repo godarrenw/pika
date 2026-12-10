@@ -38,8 +38,10 @@ Ready means exit code `0` and JSON output with `"status": "ok"`, `"errors": []`,
 Run every Pika CLI inside the sandbox wrapper so `HOME`, `PIKA_HOME`, `PIKA_CONFIG`, `LARKSUITE_CLI_CONFIG_DIR`, `PIKA_LAUNCHAGENTS_DIR`, and synthetic `PIKA_*` identity variables stay isolated (inherited `PIKA_*` and `LARKSUITE_*` variables are cleared before execution):
 
 ```sh
-.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" -- <command...>
+.cursor/skills/verify-pika/scripts/pika-verify-sandbox.sh run "$SANDBOX" [--proof "$EVIDENCE/<name>"] -- <command...>
 ```
+
+Passing `--proof "$EVIDENCE/<name>"` saves `.stdout`, `.stderr`, and `.exit` artifacts while preserving the command's real exit code.
 
 Follow the mapped journeys in [`features/README.md`](features/README.md):
 - [`features/bridge-cli-config.md`](features/bridge-cli-config.md) — group binding, `0600` private permissions, and `bridge.py status` JSON output.

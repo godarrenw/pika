@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -172,12 +173,18 @@ def _run_case(clock_regime: str, schedule: str, outcome_a: str, outcome_b: str) 
                     t_b.join(timeout=5.0)
                 else:
                     t_a.start()
-                    while t_a.is_alive() and not a_entered.is_set():
+                    wait_a_until = time.monotonic() + 5.0
+                    while t_a.is_alive() and not a_entered.is_set() and time.monotonic() < wait_a_until:
                         t_a.join(timeout=0.005)
+                    if t_a.is_alive() and not a_entered.is_set():
+                        scheduler_errors.append(f"caller a did not enter callback ({clock_regime}, {schedule})")
                     clock[0] = float(base_time + delta)
                     t_b.start()
-                    while t_b.is_alive() and not b_entered.is_set():
+                    wait_b_until = time.monotonic() + 5.0
+                    while t_b.is_alive() and not b_entered.is_set() and time.monotonic() < wait_b_until:
                         t_b.join(timeout=0.005)
+                    if t_b.is_alive() and not b_entered.is_set():
+                        scheduler_errors.append(f"caller b did not enter callback ({clock_regime}, {schedule})")
                     if schedule == "both_in_io_a_commits_first":
                         a_release.set()
                         t_a.join(timeout=5.0)

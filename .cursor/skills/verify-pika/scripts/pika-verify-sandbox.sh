@@ -9,7 +9,7 @@ usage() {
 Usage:
   pika-verify-sandbox.sh init <sandbox-dir>
   pika-verify-sandbox.sh doctor <sandbox-dir>
-  pika-verify-sandbox.sh run <sandbox-dir> -- <command...>
+  pika-verify-sandbox.sh run <sandbox-dir> [--proof <prefix>] -- <command...>
   pika-verify-sandbox.sh cleanup <sandbox-dir>
 EOF
 }
@@ -62,6 +62,7 @@ PY
     fi
     mkdir -p "$sandbox"
     chmod 0700 "$sandbox"
+    printf '%s\n' "$REPO_ROOT" > "$sandbox/.pika-verify-sandbox"
     mkdir -p "$sandbox/home" "$sandbox/launchagents" "$sandbox/root/.pika-feishu" \
         "$sandbox/root/memory/learnings" "$sandbox/root/memory/projects"
     chmod 0700 "$sandbox/root/.pika-feishu"
@@ -70,31 +71,35 @@ PY
         ln -sfn "$REPO_ROOT/$name" "$sandbox/root/$name"
     done
 
-    cat > "$sandbox/pika.toml" <<EOF
-[deployment]
-python = "$py_bin"
-launchagents_dir = "$sandbox/launchagents"
-min_free_mib = 128
-
-[environment]
-PIKA_FEISHU_APP_ID = "cli_verifyPikaApp"
-PIKA_BOT_OPEN_ID = "ou_verifyPikaBot"
-PIKA_OWNER_OPEN_ID = "ou_verifyPikaOwner"
-PIKA_OWNER_DM_CHAT_ID = "oc_verifyPikaDm"
-PIKA_COMMAND_CHAT_ID = "oc_verifyPikaCmd"
-PIKA_INBOX_CHAT_ID = ""
-EOF
-
-    printf '%s\n' "$REPO_ROOT" > "$sandbox/.pika-verify-sandbox"
     python3 - "$sandbox" "$REPO_ROOT" "$py_bin" <<'PY'
-import json, sys
+import json, sys, tomllib
+from pathlib import Path
+
 sandbox, repo, py_bin = sys.argv[1:4]
+cfg_path = Path(sandbox) / "pika.toml"
+content = "\n".join([
+    "[deployment]",
+    f"python = {json.dumps(py_bin)}",
+    f"launchagents_dir = {json.dumps(f'{sandbox}/launchagents')}",
+    "min_free_mib = 128",
+    "",
+    "[environment]",
+    'PIKA_FEISHU_APP_ID = "cli_verifyPikaApp"',
+    'PIKA_BOT_OPEN_ID = "ou_verifyPikaBot"',
+    'PIKA_OWNER_OPEN_ID = "ou_verifyPikaOwner"',
+    'PIKA_OWNER_DM_CHAT_ID = "oc_verifyPikaDm"',
+    'PIKA_COMMAND_CHAT_ID = "oc_verifyPikaCmd"',
+    'PIKA_INBOX_CHAT_ID = ""',
+    "",
+])
+tomllib.loads(content)
+cfg_path.write_text(content, encoding="utf-8")
 print(json.dumps({
     "status": "initialized",
     "sandbox": sandbox,
     "repo_root": repo,
     "pika_home": f"{sandbox}/root",
-    "pika_config": f"{sandbox}/pika.toml",
+    "pika_config": str(cfg_path),
     "launchagents_dir": f"{sandbox}/launchagents",
     "python": py_bin,
 }, indent=2))
@@ -154,7 +159,13 @@ cmd_run() {
     local sandbox
     sandbox="$(resolve_abs "$1")"
     shift
-    [ "$1" = "--" ] || { usage >&2; exit 2; }
+    local proof=""
+    if [ "${1:-}" = "--proof" ]; then
+        [ $# -ge 4 ] || { usage >&2; exit 2; }
+        proof="$(resolve_abs "$2")"
+        shift 2
+    fi
+    [ "${1:-}" = "--" ] || { usage >&2; exit 2; }
     shift
     [ $# -ge 1 ] || { usage >&2; exit 2; }
     require_sandbox "$sandbox"
@@ -174,6 +185,17 @@ cmd_run() {
         export PIKA_OWNER_DM_CHAT_ID="oc_verifyPikaDm"
         export PIKA_COMMAND_CHAT_ID="oc_verifyPikaCmd"
         export PIKA_INBOX_CHAT_ID=""
+        if [ -n "$proof" ]; then
+            mkdir -p "$(dirname "$proof")"
+            set +e
+            "$@" >"${proof}.stdout" 2>"${proof}.stderr"
+            rc=$?
+            set -e
+            printf '%s\n' "$rc" > "${proof}.exit"
+            cat "${proof}.stdout"
+            cat "${proof}.stderr" >&2
+            exit "$rc"
+        fi
         "$@"
     )
 }
