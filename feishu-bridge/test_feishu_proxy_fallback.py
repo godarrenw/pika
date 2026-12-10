@@ -94,6 +94,7 @@ class FeishuProxyFallbackTests(unittest.TestCase):
         argv = ["lark-cli", "im", "reactions", "create", "--message-id", "om_1"]
         with (
             feishu_direct._DEFAULT_LOCK,
+            mock.patch.object(feishu_direct, "_CLI_CIRCUITS", {}),
             mock.patch.object(feishu_direct, "_DEFAULT_CLIENT", client),
             mock.patch.object(feishu_direct, "_DEFAULT_CHECKED", True),
             mock.patch.object(feishu_direct.subprocess, "check_output", return_value=b"ok") as run,
