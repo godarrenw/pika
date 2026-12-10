@@ -97,7 +97,9 @@ class GeminiDecisionTests(unittest.TestCase):
                     "levels": ["bad"],
                     "criteria": {"a": "opt a", "b": "opt b"},
                 },
-                "q_score": {"type": "score", "instructions": "rate", "criteria": ["low", "high"]},
+                "q_score": {"type": "score", "instructions": "rate", "criteria": ["low", "high"], "extra": 1},
+                "q_bad_score": {"type": "score", "instructions": "too few", "criteria": ["only_one"]},
+                "q_box": {"type": "box", "instructions": "find box"},
                 "q_empty_choice": {"type": "choice", "instructions": "empty", "criteria": {}},
             }
         )
@@ -106,6 +108,7 @@ class GeminiDecisionTests(unittest.TestCase):
             {
                 "q_noul": {"type": "noul", "instructions": "yes or no"},
                 "q_choice": {"type": "choice", "instructions": "pick", "criteria": {"a": "opt a", "b": "opt b"}},
+                "q_score": {"type": "score", "instructions": "rate", "criteria": ["low", "high"]},
             },
         )
 
