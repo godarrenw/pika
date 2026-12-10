@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-import errno
 import http.client
 import inspect
 import math
@@ -19,7 +18,7 @@ from pathlib import Path
 import queue
 import random
 import re
-import socket
+import socket as socket
 import ssl
 import subprocess
 import sys
@@ -30,6 +29,23 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 from uuid import uuid4
 import warnings
 from bridge_settings import PRIVATE as DEFAULT_CONFIG_DIR
+from feishu_proxy import (
+    _LOOPBACK,
+    _MAX_PATH_TTL,
+    _PATH_TTL,
+    _PROXY_FAILURE_PROBE_INTERVAL,
+    _PROXY_PROBE_INTERVAL,
+    _SURGE_URL as _SURGE_URL,
+    _TRANSIENT_GATEWAY_STATUS,
+    _request_deadline,
+    bounded_timeout,
+    cli_network_failure as cli_network_failure,
+    fallback_proxy_url,
+    is_pre_connect_error as _is_pre_connect_error,
+    mark_pre_connect as _mark_pre_connect,
+    request_deadline as request_deadline,
+    rest_cli_env,
+)
 import ws_events
 
 DEFAULT_DOMAIN = "https://open.feishu.cn"
@@ -51,21 +67,6 @@ try:
 except ImportError:
     _urllib3 = None
 
-_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
-_SURGE_URL = "http://127.0.0.1:6152"
-_PATH_TTL = 100
-_PROXY_PROBE_INTERVAL = 30
-_PROXY_FAILURE_PROBE_INTERVAL = 2
-_TRANSIENT_GATEWAY_STATUS = frozenset({502, 503, 504})
-_PROXY_KEYS = ("PIKA_FEISHU_PROXY", "HTTPS_PROXY", "https_proxy")
-_CLI_NETWORK_ERROR = re.compile(
-    r"TLS handshake timeout|i/o timeout|context deadline exceeded|timed? out|connection (?:reset|refused|aborted)"
-    r"|network is unreachable|no such host|temporary failure in name resolution|unexpected EOF"
-    r"|proxyconnect tcp|network error|network_error|connection error|connect_error",
-    re.I,
-)
-_NETWORK_ERRNOS = {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH}
-_request_deadline = ContextVar("feishu_request_deadline", default=None)
 _operation = ContextVar("feishu_operation", default=None)
 _last_operation = ContextVar("feishu_last_operation", default=None)
 
@@ -73,26 +74,6 @@ _last_operation = ContextVar("feishu_last_operation", default=None)
 def last_operation_meta():
     """Return attempt metadata from the most recently completed operation_budget."""
     return dict(_last_operation.get() or {})
-
-
-@contextmanager
-def request_deadline(deadline):
-    current = _request_deadline.get()
-    token = _request_deadline.set(deadline if current is None else min(current, deadline))
-    try:
-        yield
-    finally:
-        _request_deadline.reset(token)
-
-
-def bounded_timeout(timeout):
-    deadline = _request_deadline.get()
-    if deadline is None:
-        return timeout
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Feishu request deadline expired")
-    return min(timeout, remaining)
 
 
 class DirectUnavailable(RuntimeError):
@@ -172,13 +153,14 @@ class _Operation:
 
     @property
     def remaining(self):
-        return (1 if self.kind == "unkeyed_write" else 3) - self.attempts
+        return max(0, (1 if self.kind == "unkeyed_write" else 3) - self.attempts)
 
-    def start(self, sleep, timeout):
-        if self.remaining <= 0:
+    def start(self, sleep, timeout, *, failover=False):
+        if self.remaining <= 0 and not failover:
             raise DirectFeishuError("attempt_budget_exhausted", retryable=True)
         if self.attempts and (self.kind == "keyed_write" or self.retry_after is not None):
-            delay = RETRY_BACKOFF_BASE[self.attempts - 1] * random.random()
+            backoff_index = min(self.attempts - 1, len(RETRY_BACKOFF_BASE) - 1)
+            delay = RETRY_BACKOFF_BASE[backoff_index] * random.random()
             delay = max(delay, self.retry_after or 0)
             if delay >= bounded_timeout(float("inf")):
                 raise TimeoutError("Feishu retry exceeds request deadline")
@@ -438,63 +420,14 @@ def load_bot_credentials(config_dir: Optional[os.PathLike[str] | str] = None) ->
     return None
 
 
-def fallback_proxy_url(domain: str = DEFAULT_DOMAIN, *, env=None, explicit=None) -> Optional[str]:
-    env = os.environ if env is None else env
-    if env.get("PIKA_FEISHU_DIRECT_PROXY") == "0" or urlparse(domain).hostname in _LOOPBACK:
-        return None
-    if explicit is not None:
-        return explicit.strip() or None
-    for key in _PROXY_KEYS:
-        proxy = env.get(key, "").strip()
-        if proxy:
-            return proxy
-    try:
-        with socket.create_connection(("127.0.0.1", 6152), timeout=bounded_timeout(0.2)):
-            return _SURGE_URL
-    except OSError:
-        return None
-
-
-def rest_cli_env(env: Optional[Dict[str, str]], domain: str = DEFAULT_DOMAIN, *, proxy=None) -> Dict[str, str]:
-    result = dict(os.environ if env is None else env)
-    host = urlparse(domain).hostname
-    bypass = sorted(_LOOPBACK)
-    for key in ("NO_PROXY", "no_proxy"):
-        for entry in result.get(key, "").split(","):
-            entry = entry.strip()
-            suffix = entry.lower().split(":", 1)[0].lstrip(".")
-            if proxy and host and (suffix == "*" or host == suffix or host.endswith("." + suffix)):
-                continue
-            if entry and entry not in bypass:
-                bypass.append(entry)
-    if proxy and host not in _LOOPBACK:
-        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-            result[key] = proxy
-    elif host and host not in bypass:
-        bypass.append(host)
-    result["NO_PROXY"] = result["no_proxy"] = ",".join(bypass)
-    return result
-
-
-def cli_network_failure(exc):
-    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError, ConnectionError, socket.gaierror, ssl.SSLError)):
-        return True
-    if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
-        return True
-    if isinstance(exc, subprocess.CalledProcessError):
-        for output in (exc.stderr, exc.output):
-            if isinstance(output, bytes):
-                output = output.decode(errors="replace")
-            if isinstance(output, str) and _CLI_NETWORK_ERROR.search(output):
-                return True
-    return False
-
-
 def cli_check_output(argv, env, *, timeout, domain=DEFAULT_DOMAIN):
     kind = cli_operation(argv)
     circuit = _cli_circuit(domain, env)
     with operation_budget(kind, timeout) as operation:
+        client = _DEFAULT_CLIENT if _DEFAULT_CHECKED else None
         proxy = None
+        if client is not None and client.domain == domain and client._should_prefer_surge(kind):
+            proxy = client._proxy_url or fallback_proxy_url(domain, env=env)
         while True:
             try:
                 circuit.enter()
@@ -592,7 +525,11 @@ class _StdlibHTTPSPool:
                 target = f"http://{self._host}:{self._port}{path}"
             try:
                 if conn.sock is None:
-                    conn.connect()
+                    try:
+                        conn.connect()
+                    except BaseException as exc:
+                        _mark_pre_connect(exc)
+                        raise
                 conn.sock.settimeout(bounded_timeout(min(timeout, 8.0)))
                 conn.request(method, target, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -702,6 +639,7 @@ class DirectFeishuClient:
         self._token_expires_at: float = 0.0
         self._path_lock = threading.Lock()
         self._preferred_until = 0.0
+        self._direct_fail_streak = 0
         self._proxy_url = None
         self._explicit_proxy = proxy_url
         self._max_connections = max_connections
@@ -760,6 +698,24 @@ class DirectFeishuClient:
         with self._path_lock:
             return self._clock() < self._preferred_until
 
+    def _should_prefer_surge(self, kind: Optional[str] = None) -> bool:
+        with self._path_lock:
+            if self._clock() < self._preferred_until:
+                return True
+            return kind == "unkeyed_write" and self._direct_fail_streak > 0 and "surge" in self._transports
+
+    def _record_direct_success(self) -> None:
+        with self._path_lock:
+            self._direct_fail_streak = 0
+            if self._preferred_until:
+                self._preferred_until = 0.0
+
+    def _record_direct_failure(self) -> None:
+        with self._path_lock:
+            self._direct_fail_streak += 1
+            ttl = min(_MAX_PATH_TTL, _PATH_TTL * (2 ** min(self._direct_fail_streak - 1, 6)))
+            self._preferred_until = self._clock() + ttl
+
     def _request_transport(self, method, path, *, headers, body, timeout, kind=None):
         kind = kind or _http_operation(method, path)
         if path.endswith("/tenant_access_token/internal"):
@@ -773,13 +729,18 @@ class DirectFeishuClient:
             self._discover_proxy()
             with self._path_lock:
                 preference = self._preferred_until
-            primary = "surge" if self._clock() < preference else "direct"
+                prefer_surge = self._clock() < preference or (
+                    kind == "unkeyed_write" and self._direct_fail_streak > 0 and "surge" in self._transports
+                )
+            primary = "surge" if prefer_surge else "direct"
             alternate = "direct" if primary == "surge" else "surge"
+            failover = False
             for name in (primary, alternate):
                 circuit.enter()
                 transient = None
+                pre_connect = False
                 try:
-                    call_timeout = operation.start(self._sleep, timeout)
+                    call_timeout = operation.start(self._sleep, timeout, failover=failover)
                     options = {"retry_stale": False} if isinstance(self._pools.get(name), _StdlibHTTPSPool) else {}
                     try:
                         result = self._transports[name](
@@ -787,6 +748,7 @@ class DirectFeishuClient:
                         )
                     except Exception as exc:
                         transient = True
+                        pre_connect = _is_pre_connect_error(exc)
                         failure = DirectFeishuError(f"transport_error:{type(exc).__name__}", retryable=True)
                         failure.__cause__ = exc
                     else:
@@ -798,18 +760,21 @@ class DirectFeishuClient:
                         transient = status >= 500 or limited
                         failure = None
                         if status not in _TRANSIENT_GATEWAY_STATUS:
-                            if name == alternate == "surge" and not transient and 200 <= status < 400:
-                                with self._path_lock:
-                                    self._preferred_until = self._clock() + _PATH_TTL
+                            if not transient and status < 500:
+                                if name == "direct":
+                                    self._record_direct_success()
+                                elif name == alternate == "surge":
+                                    self._record_direct_failure()
                             return result
                 finally:
                     circuit.complete(transient)
-                if name == primary and operation.remaining:
+                if name == primary and (operation.remaining or pre_connect):
                     if name == "direct":
                         self._discover_proxy(after_failure=True)
                     else:
                         self._clear_surge_preference(preference)
                     if alternate in self._transports:
+                        failover = not operation.remaining
                         continue
                 if failure is not None:
                     raise failure
@@ -819,6 +784,7 @@ class DirectFeishuClient:
         with self._path_lock:
             if self._preferred_until == preference:
                 self._preferred_until = 0.0
+                self._direct_fail_streak = 0
 
     def _fetch_tenant_token(self, timeout: float = 5.0) -> Tuple[str, float]:
         payload = json.dumps(
